@@ -241,10 +241,22 @@ def test_index_incomplete_when_global_oversized(router: MemoryRouter):
 
 
 def test_index_incomplete_when_project_oversized(router: MemoryRouter):
+    # 项目段可借用全局段空余（todo 27.3b），合计约 20KB：180 条 × ~150 字节 ≈ 27KB 才算超预算
     router.save("g-fact", "global fact", "user", "body")
-    for i in range(90):
+    for i in range(180):
         router.save(f"p-{i}", _unique_desc(i), "project", "body")
     assert router.index_is_complete() is False
+
+
+def test_project_index_borrows_unused_global_budget(router: MemoryRouter):
+    """全局库几乎空着时，项目段超出自己的份额也能完整注入（jobhunter 全量索引约 10.7KB > 项目份额 9.6KB）。"""
+    router.save("g-fact", "global fact", "user", "body")
+    for i in range(80):  # 80 × ~150 字节 ≈ 12KB：超项目份额、在借用后的预算内
+        router.save(f"p-{i}", _unique_desc(i), "project", "body")
+    index = router.get_index()
+    assert "索引已截断" not in index
+    assert all(f"[p-{i}]" in index for i in range(80))
+    assert router.index_is_complete() is True
 
 
 def test_index_complete_true_when_both_empty(router: MemoryRouter):

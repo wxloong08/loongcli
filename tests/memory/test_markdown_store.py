@@ -272,7 +272,8 @@ body content
     path.write_text(content, encoding="utf-8")
 
 
-def test_index_excludes_stale_project(tmp_path: Path):
+def test_index_includes_old_project(tmp_path: Path):
+    """旧的 project 记忆也进索引（2026-12-02 todo 27.3b：自动召回默认关，被裁掉的记忆就再也浮不出来）。"""
     from datetime import datetime, timezone, timedelta
     store = MarkdownMemoryStore(base_dir=tmp_path)
     _write_memory_file(
@@ -285,7 +286,7 @@ def test_index_excludes_stale_project(tmp_path: Path):
     )
     store._rebuild_index()
     index = (tmp_path / "MEMORY.md").read_text(encoding="utf-8")
-    assert "old-proj" not in index
+    assert "old-proj" in index
     assert "fresh" in index
 
 
@@ -334,15 +335,15 @@ def test_stale_entries_still_in_list_all(tmp_path: Path):
     assert "stale-proj" in names
 
 
-def test_stale_index_removed_when_no_fresh_entries(tmp_path: Path):
-    """When all entries are stale, the index should be removed entirely."""
+def test_index_kept_when_all_entries_old(tmp_path: Path):
+    """全是旧记忆时索引照样生成（此前会整份删掉，等于这些记忆对模型不可见）。"""
     store = MarkdownMemoryStore(base_dir=tmp_path)
     _write_memory_file(
         tmp_path / "stale.md", "stale", "only stale", "reference",
         "2020-01-01T00:00:00+00:00",
     )
     store._rebuild_index()
-    assert not (tmp_path / "MEMORY.md").exists()
+    assert "stale" in (tmp_path / "MEMORY.md").read_text(encoding="utf-8")
 
 
 # ---- index_is_complete (auto-recall gating) tests ----
@@ -359,8 +360,8 @@ def test_index_complete_when_all_fresh(tmp_path: Path):
     assert store.index_is_complete() is True
 
 
-def test_index_incomplete_when_stale_trimmed(tmp_path: Path):
-    """A stale-trimmed project memory is hidden from the index -> incomplete."""
+def test_index_complete_with_old_entries(tmp_path: Path):
+    """旧记忆不再被裁，索引仍是完整的。"""
     from datetime import datetime, timezone, timedelta
     store = MarkdownMemoryStore(base_dir=tmp_path)
     recent = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
@@ -370,7 +371,7 @@ def test_index_incomplete_when_stale_trimmed(tmp_path: Path):
         "2020-01-01T00:00:00+00:00",
     )
     store._rebuild_index()
-    assert store.index_is_complete() is False
+    assert store.index_is_complete() is True
 
 
 def test_missing_updated_at_not_stale(tmp_path: Path):

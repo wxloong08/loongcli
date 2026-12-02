@@ -122,6 +122,9 @@ class MemoryRouter:
                 + pointers
             )
 
+        # 项目段可借用全局段没用完的预算：全局库通常只有几条 user 记忆，份额大半空着，
+        # 而索引全量常驻后大项目（jobhunter 约 10.7KB）会超出自己的份额（2026-12-02，todo 27.3b）
+        project_b += max(0, global_b - len(global_seg.encode("utf-8")))
         project_seg = _strip_index_h1(self.project_store.get_index(max_bytes=project_b))
         if project_seg:
             sections.append("### 当前项目记忆\n" + project_seg)
@@ -137,10 +140,22 @@ class MemoryRouter:
         记忆本就不注入、不在 recall 职责内。
         """
         global_b, _, project_b = self._budgets(max_bytes)
+        # 与 get_index 同一份分账：项目段借用全局段空余
+        global_seg = _strip_index_h1(self.global_store.get_index(max_bytes=global_b))
+        project_b += max(0, global_b - len(global_seg.encode("utf-8")))
         return (
             self.global_store.index_is_complete(max_bytes=global_b)
             and self.project_store.index_is_complete(max_bytes=project_b)
         )
+
+    def refresh_indexes(self) -> None:
+        """按当前规则重建两库的 MEMORY.md。
+
+        启动时调一次：磁盘上的索引是上次保存记忆时生成的，2026-12-02 之前生成的都裁掉了旧记忆，
+        不重建的话要等到下次 memorize 才会变成全量。
+        """
+        self.global_store._rebuild_index()
+        self.project_store._rebuild_index()
 
     def _project_pointers(self, max_bytes: int) -> str:
         """其他项目的指针目录：每项目一行（slug / 条数 / MEMORY.md 路径）。

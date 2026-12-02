@@ -122,7 +122,9 @@ async def test_collect_with_tool_call():
     assert result.tool_calls[0]["function"]["name"] == "shell"
     assert json.loads(result.tool_calls[0]["function"]["arguments"]) == {"command": "ls"}
     # 参数流式到达时逐片报进度（界面据此显示「正在生成 shell 调用… N 字」，否则写大文件时几十秒一片静止）
-    assert events == [ToolCallProgress(tool_name="shell", chars=6), ToolCallProgress(tool_name="shell", chars=17)]
+    # 第二片到达后参数已是完整 JSON：complete=True（界面据此改成「已生成 N 个调用，继续生成中…」）
+    assert events == [ToolCallProgress(tool_name="shell", chars=6),
+                      ToolCallProgress(tool_name="shell", chars=17, calls=1, complete=True)]
 
 
 @pytest.mark.asyncio

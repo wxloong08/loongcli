@@ -116,11 +116,21 @@ class LLMClient:
                 kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
             return
 
-        if pt == "deepseek":
+        if pt == "gemini":
+            # Gemini 兼容端点：思考档走 thinking_config，不发 reasoning_effort（官方：两者同发会冲突）。
+            # 流式时打开 include_thoughts：思考摘要以 <thought>…</thought> 包在 content 里流出，
+            # 由 chat_stream 拆进 reasoning_content——否则思考期间整条流静默，TUI 看着像卡死（2026-12-02 dogfood）。
+            # Gemini 3/4 的思考关不掉，thinking=False 时（上面已 return）沿用模型默认档
+            level = {"max": "xhigh", "minimal": "low"}.get(self.reasoning_effort, self.reasoning_effort)
+            kwargs["extra_body"] = {"extra_body": {"google": {"thinking_config": {
+                "thinking_level": level, "include_thoughts": bool(stream)}}}}
+        elif pt == "deepseek":
             kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
             kwargs["reasoning_effort"] = self.reasoning_effort
         elif pt == "openai":
-            kwargs["reasoning_effort"] = self.reasoning_effort
+            # max 是 DeepSeek 专有档位；OpenAI 与 Gemini（OpenAI 兼容端点）最高只到 xhigh，发 max 会 400
+            effort = self.reasoning_effort
+            kwargs["reasoning_effort"] = "xhigh" if effort == "max" else effort
         elif pt == "anthropic":
             budget = {"low": 2048, "medium": 8192, "high": 16384, "max": 32768}
             tokens = budget.get(self.reasoning_effort, 16384)
@@ -171,6 +181,8 @@ class LLMClient:
             yielded = False
             try:
                 stream = await self.client.chat.completions.create(**kwargs)
+                if self._provider_type == "gemini":
+                    stream = _split_gemini_thoughts(stream)
                 async for chunk in stream:
                     yielded = True
                     yield chunk
@@ -191,10 +203,81 @@ class LLMClient:
         raise last_error
 
 
+_THOUGHT_OPEN, _THOUGHT_CLOSE = "<thought>", "</thought>"
+
+
+def _partial_tag_len(text: str, tag: str) -> int:
+    """text 末尾有多少字符可能是 tag 的开头（标签被切在两个分片之间时要先扣住）。"""
+    for n in range(min(len(tag) - 1, len(text)), 0, -1):
+        if text.endswith(tag[:n]):
+            return n
+    return 0
+
+
+async def _split_gemini_thoughts(stream):
+    """把 Gemini 兼容端点 content 里 <thought>…</thought> 的思考摘要挪进 delta.reasoning_content。
+
+    下游（StreamCollector）照 DeepSeek 的 reasoning_content 处理：发 ThinkingDelta 让 TUI 转圈计时，
+    不进正文、不进历史。标签可能被切在两个分片之间，末尾疑似半个标签的字符先扣住、拼到下一片再判。
+    """
+    in_thought = False
+    held = ""
+    async for chunk in stream:
+        delta = chunk.choices[0].delta if chunk.choices else None
+        text = getattr(delta, "content", None) if delta is not None else None
+        if not isinstance(text, str) or not text:
+            yield chunk
+            continue
+        buf, held = held + text, ""
+        content, thought = [], []
+        while buf:
+            tag = _THOUGHT_CLOSE if in_thought else _THOUGHT_OPEN
+            i = buf.find(tag)
+            if i >= 0:
+                (thought if in_thought else content).append(buf[:i])
+                buf, in_thought = buf[i + len(tag):], not in_thought
+                continue
+            keep = _partial_tag_len(buf, tag)
+            (thought if in_thought else content).append(buf[:len(buf) - keep])
+            held, buf = buf[len(buf) - keep:], ""
+        delta.content = "".join(content) or None
+        if thought and "".join(thought):
+            delta.reasoning_content = "".join(thought)
+        yield chunk
+    # 流结束时扣着的半截不是标签，按当前所处区段原样补发（极少见，补在最后一片后面）
+    if held:
+        from types import SimpleNamespace
+        field = "reasoning_content" if in_thought else "content"
+        yield SimpleNamespace(usage=None, choices=[SimpleNamespace(
+            finish_reason=None, delta=SimpleNamespace(**{"content": None, "reasoning_content": None,
+                                                         "tool_calls": None, field: held}))])
+
+
+def describe_error(e: Exception) -> str:
+    """LLM 调用异常的可读描述：str(e) 缺服务端原因时补上 body 里的 message。
+
+    openai SDK 只在 body 是 dict 时把原因拼进异常文本；Gemini 的错误 body 是列表
+    [{"error": {...}}]，str(e) 只剩「Error code: 400」，排障看不出是缺 thought_signature（2026-12-01）。
+    """
+    text = str(e)
+    body = getattr(e, "body", None)
+    if isinstance(body, list) and body and isinstance(body[0], dict):
+        body = body[0]
+    if isinstance(body, dict):
+        err = body.get("error", body)
+        msg = err.get("message") if isinstance(err, dict) else None
+        if isinstance(msg, str) and msg and msg not in text:
+            text = f"{text} - {msg}"
+    return text
+
+
 def _infer_provider(base_url: str) -> str:
     url = base_url.lower()
     if "deepseek" in url:
         return "deepseek"
+    # 必须在 "openai" 之前判：Gemini 兼容端点的路径里含 /openai/
+    if "generativelanguage.googleapis.com" in url:
+        return "gemini"
     if "dashscope" in url or "aliyuncs" in url:
         return "qwen"
     if "openai" in url:

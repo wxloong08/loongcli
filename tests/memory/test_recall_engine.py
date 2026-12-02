@@ -89,17 +89,13 @@ async def test_auto_recall_skips_when_index_complete(store, mock_llm):
 
 @pytest.mark.asyncio
 async def test_auto_recall_fires_when_index_incomplete(tmp_path, mock_llm):
-    """A stale-trimmed memory is hidden from the index -> auto_recall must fire."""
+    """索引显示不全（行数或字节超限）时 auto_recall 要触发。
+
+    2026-12-02 起旧记忆不再被裁出索引（todo 27.3b），不完整只剩超限一种来源，这里直接模拟该状态。
+    """
     store = MarkdownMemoryStore(base_dir=tmp_path)
     store.save("fresh-fb", "fresh feedback note", "feedback", "content")
-    (tmp_path / "stale-proj.md").write_text(
-        "---\nname: stale-proj\ndescription: old decision\ntype: project\n"
-        "created_at: 2020-01-01T00:00:00+00:00\n"
-        "updated_at: 2020-01-01T00:00:00+00:00\n---\n\nbody",
-        encoding="utf-8",
-    )
-    store._rebuild_index()
-    assert store.index_is_complete() is False
+    store.index_is_complete = lambda *a, **k: False
 
     mock_llm.chat.return_value = "fresh-fb"
     engine = RecallEngine(memory=store, llm=mock_llm)

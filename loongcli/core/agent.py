@@ -12,12 +12,12 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import AsyncIterator, Callable
 
-from loongcli.core.llm import LLMClient
+from loongcli.core.llm import LLMClient, describe_error
 from loongcli.core.events import TextDelta, ToolCallStart, ToolCallResult, AgentDone, CompactStart, CompactNotice, TaskNotification, ConfirmRequest, BatchProgress, PlanApproval, QueuedInputInjected
 from loongcli.core.stream_collector import StreamCollector
 from loongcli.core.compact import Compactor, _estimate_tokens
 from loongcli.core.messages import (
-    message_text, has_images, build_user_content, recycle_old_images, parse_image_sentinel,
+    message_text, has_images, build_user_content, recycle_old_images, parse_image_sentinel, MEMORY_REMINDER,
 )
 from loongcli.core.circuit_breaker import CompactCircuitBreaker
 from loongcli.core.telemetry import EventLogger, NULL_TELEMETRY
@@ -173,6 +173,8 @@ class AgentServices:
     auto_extractor: object | None = None
     checkpoint_manager: object | None = None
     telemetry: "EventLogger | None" = None
+    # 每条用户消息末尾附一行「对照记忆」提醒（todo 30，方案 D）。只给主代理开；子代理、测试默认关
+    memory_reminder: bool = False
 
 
 class AgentLoop:
@@ -212,6 +214,7 @@ class AgentLoop:
         self.checkpoint_manager = services.checkpoint_manager
         # 空对象兜底：埋点处直接 emit，无需 None 检查
         self.telemetry = services.telemetry or NULL_TELEMETRY
+        self.memory_reminder = services.memory_reminder
         self.cost_tracker = None
         self.plan_store = None
         self.lsp_manager = None
@@ -1056,14 +1059,18 @@ class AgentLoop:
             yield AgentDone(content=NO_VISION_MSG, failed=True)
             return
         # 有图则把 user 消息构造成多模态 list content；图片加载失败给明确错误。
+        # 方案 D（todo 30）：用户消息末尾附一行「对照记忆」。长上下文里记忆就在系统提示中却不被照做——
+        # 实测 15 万字历史下违反率 37%，附这一行降到 11%（bench/memory_adherence_eval.py）。
+        # 只追加、从不删改，前缀缓存不受影响；每轮只多几十字
+        model_input = user_input + MEMORY_REMINDER if self.memory_reminder else user_input
         if images:
             try:
-                content = build_user_content(user_input, images)
+                content = build_user_content(model_input, images)
             except (FileNotFoundError, ValueError, OSError) as e:
                 yield AgentDone(content=f"⚠ 图片加载失败：{e}", failed=True)
                 return
         else:
-            content = user_input
+            content = model_input
         # 会话开过了午夜：系统提示里的「今天日期」已过期，在用户消息之前追加一对标记
         # （append-only，不动 messages[0]，不破前缀缓存）。
         now = datetime.now()
@@ -1130,13 +1137,14 @@ class AgentLoop:
                 ):
                     yield event
             except Exception as e:
-                logger.warning("LLM call failed: %s", e)
+                err = describe_error(e)
+                logger.warning("LLM call failed: %s", err)
                 self.telemetry.emit(
                     "llm_call", role=self.role.value, model=self.llm.model,
-                    iteration=iteration, error=str(e),
+                    iteration=iteration, error=err,
                     duration_ms=int((time.monotonic() - llm_t0) * 1000),
                 )
-                yield AgentDone(content=f"⚠ LLM 调用失败: {e}", failed=True)
+                yield AgentDone(content=f"⚠ LLM 调用失败: {err}", failed=True)
                 return
 
             response = collector.response

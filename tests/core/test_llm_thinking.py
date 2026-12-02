@@ -82,3 +82,20 @@ class TestBuildThinkingParams:
         client._build_thinking_params(kwargs, stream=True)
         assert kwargs["extra_body"] == {"enable_thinking": False}
         assert "reasoning_effort" not in kwargs
+
+
+# ── max 是 DeepSeek 专有档位：openai 类型（含 Gemini 兼容端点）映射成 xhigh ──
+
+def test_openai_max_effort_maps_to_xhigh():
+    client = LLMClient(api_key="k", thinking=True, reasoning_effort="max", provider_type="openai")
+    kwargs = {}
+    client._build_thinking_params(kwargs)
+    assert kwargs["reasoning_effort"] == "xhigh"
+    assert "extra_body" not in kwargs
+
+
+def test_deepseek_max_effort_unchanged():
+    client = LLMClient(api_key="k", thinking=True, reasoning_effort="max", provider_type="deepseek")
+    kwargs = {}
+    client._build_thinking_params(kwargs)
+    assert kwargs == {"extra_body": {"thinking": {"type": "enabled"}}, "reasoning_effort": "max"}

@@ -44,6 +44,8 @@ class ModelProfile:
     api_key: str = ""
     base_url: str = "https://api.deepseek.com"
     max_tokens: int = 0  # 0 = auto-detect from model name
+    # 与 role 的 vision 同义：显式声明才放图片进来（默认 False，同 role）
+    vision: bool = False
 
     def effective_api_key(self, fallback: str) -> str:
         return self.api_key or fallback
@@ -62,6 +64,11 @@ class Config:
     mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     hooks: dict[str, Any] = field(default_factory=dict)
     skill_dirs: list[str] = field(default_factory=list)
+    # 每轮自动召回（小模型按描述挑记忆注入）。默认关：实测精度 39%，改为索引全量常驻、主模型按需 recall
+    # （2026-12-02 todo 27.3，bench/recall_c_eval.py）。设 true 可恢复旧行为
+    auto_recall: bool = False
+    # 每条用户消息末尾附一行「对照记忆」提醒（todo 30 方案 D）。默认开；记忆库为空时不附
+    memory_reminder: bool = True
     model_profiles: dict[str, ModelProfile] = field(default_factory=dict)
     providers: dict[str, Any] = field(default_factory=dict)
     role_bindings: dict[str, Any] = field(default_factory=dict)
@@ -92,6 +99,7 @@ class Config:
                 api_key=pdata.get("api_key", ""),
                 base_url=pdata.get("base_url", "https://api.deepseek.com"),
                 max_tokens=_safe_token_size(pdata.get("max_tokens", 0), f"models.{name}.max_tokens"),
+                vision=bool(pdata.get("vision", False)),
             )
 
         from loongcli.core.provider import ProviderConfig, RoleBinding
@@ -124,6 +132,8 @@ class Config:
             thinking=file_data.get("thinking", True),
             reasoning_effort=file_data.get("reasoning_effort", "max"),
             skill_dirs=file_data.get("skill_dirs", []),
+            auto_recall=bool(file_data.get("auto_recall", False)),
+            memory_reminder=bool(file_data.get("memory_reminder", True)),
             mcp_servers=file_data.get("mcpServers", {}),
             hooks=file_data.get("hooks", {}),
             model_profiles=profiles,

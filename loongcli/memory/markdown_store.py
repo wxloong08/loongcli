@@ -10,8 +10,6 @@ _INDEX_FILENAME = "MEMORY.md"
 _INDEX_MAX_LINES = 200
 _MAX_INDEX_LINE_LENGTH = 150
 _DEDUP_SIMILARITY = 0.7
-_STALE_INDEX_DAYS = 90
-_KEEP_FOREVER = ("user", "feedback")
 
 
 def _tokenize(text: str) -> set[str]:
@@ -243,34 +241,14 @@ class MarkdownMemoryStore:
 
         return results
 
-    def _is_stale_for_index(self, entry: dict) -> bool:
-        """Check if an entry is too old to appear in the index.
-
-        user and feedback memories are kept forever.
-        project and reference memories older than _STALE_INDEX_DAYS are trimmed
-        from the index (but remain on disk for recall/listing).
-        """
-        if entry["type"] in _KEEP_FOREVER:
-            return False
-        updated = entry.get("updated_at", "")
-        if not updated:
-            return False
-        try:
-            dt = datetime.fromisoformat(updated)
-            age = datetime.now(timezone.utc) - dt
-            return age.days > _STALE_INDEX_DAYS
-        except (ValueError, TypeError):
-            return False
-
     def _rebuild_index(self) -> None:
         """Rebuild MEMORY.md index from all .md files in base_dir.
 
-        Stale project/reference entries (older than _STALE_INDEX_DAYS) are
-        excluded from the index but remain on disk for recall/listing.
+        全量列出，不再裁掉旧的 project/reference 记忆（2026-12-02，todo 27.3b）：每轮自动召回实测精度只有 39%，
+        改为「索引全量常驻、主模型按需 recall」。被裁掉的旧记忆只能靠自动召回才浮出来，关掉自动召回后必须全量展示。
+        行数上限（_INDEX_MAX_LINES）和读取时的字节截断仍然保留。
         """
         entries = self.list_all()
-        # Filter out stale project/reference memories
-        entries = [e for e in entries if not self._is_stale_for_index(e)]
         if not entries:
             # Remove stale index if no memories remain
             index_path = self.base_dir / _INDEX_FILENAME
@@ -293,19 +271,14 @@ class MarkdownMemoryStore:
     def index_is_complete(self, max_bytes: int = 25_000) -> bool:
         """True when MEMORY.md lists every memory — nothing hidden from the model.
 
-        The index drops entries three ways: stale-trim (old project/reference),
-        the _INDEX_MAX_LINES cap, and byte-truncation on load. If any applies,
-        some memories are invisible in the always-loaded index, so automatic
-        semantic recall earns its keep. If none applies, the model already sees
-        every description and automatic recall is pure redundant cost.
+        The index drops entries two ways: the _INDEX_MAX_LINES cap and
+        byte-truncation on load. If either applies, some memories are invisible
+        in the always-loaded index（仅 auto_recall 开启时用到）.
         """
         entries = self.list_all()
         if not entries:
             return True
-        non_stale = [e for e in entries if not self._is_stale_for_index(e)]
-        if len(non_stale) < len(entries):
-            return False  # stale-trimmed entries missing from index
-        if len(non_stale) > _INDEX_MAX_LINES - 2:
+        if len(entries) > _INDEX_MAX_LINES - 2:
             return False  # line-capped
         index_path = self.base_dir / _INDEX_FILENAME
         if not index_path.exists() or index_path.stat().st_size > max_bytes:

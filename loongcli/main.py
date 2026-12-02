@@ -350,6 +350,20 @@ def _onboarding(console: Console, cfg: Config) -> Config:
     return Config.load()
 
 
+def _apply_profile(llm, profile, fallback_key: str) -> str:
+    """把主模型切到 --profile 指定的模型；返回错误信息，成功返回空串。
+
+    必须走 LLMClient.switch()：只改 model/client 会让 provider 类型、base_url、vision 停在主角色上，
+    发给别家的请求会带着 DeepSeek 专有参数（extra_body.thinking、effort=max）——2026-12-01 接 Gemini 时发现。
+    """
+    key = profile.effective_api_key(fallback_key)
+    # switch() 在 key 为空时沿用当前 key；跨端点时那就是把主供应商的 key 发给别家，必须拦下
+    if not key and profile.base_url.rstrip("/") != llm.base_url.rstrip("/"):
+        return f"profile 未配置 api_key，且端点与主模型不同（{profile.base_url}）"
+    llm.switch(profile.model, api_key=key or None, base_url=profile.base_url, vision=profile.vision)
+    return ""
+
+
 async def _async_main():
     args = _parse_args()
     console = Console()
@@ -395,18 +409,20 @@ async def _async_main():
         if not profile:
             console.print(f"[red]未找到 profile: {args.profile}[/red]")
             sys.exit(1)
-        from openai import AsyncOpenAI
-        llm.model = profile.model
-        llm.client = AsyncOpenAI(
-            api_key=profile.effective_api_key(cfg.api_key),
-            base_url=profile.base_url,
-        )
+        err = _apply_profile(llm, profile, cfg.api_key)
+        if err:
+            console.print(f"[red]{err}[/red]")
+            sys.exit(1)
     memory_dir = Path.home() / ".loongcli" / "memory"
     migrate_kv_to_markdown(memory_dir)
     # 两层记忆：全局库只留跨项目 user 记忆，project/feedback/reference 落当前项目库。
     # 鸭子类型兼容原 MarkdownMemoryStore 接口，下游（memorize/recall/auto_extract/
     # prompts/web/forget）全部不感知。
     memory = MemoryRouter(global_dir=memory_dir, project_dir=project_memory_dir())
+    try:
+        memory.refresh_indexes()  # 旧索引裁掉了老记忆，按全量规则重建一次（todo 27.3b）
+    except OSError as e:
+        logging.getLogger(__name__).warning("重建记忆索引失败: %s", e)
     conversation = ConversationStore()
 
     resumed = False
@@ -554,7 +570,8 @@ async def _async_main():
     if perm_mode == PermissionMode.AUTO:
         from loongcli.security.auto_review import AutoReviewer
         perm_checker.auto_reviewer = AutoReviewer(utility_llm)
-    recall_engine = RecallEngine(memory=memory, llm=utility_llm)
+    # 自动召回默认关（cfg.auto_recall）：索引全量常驻，主模型需要时自己调 recall（todo 27.3b）
+    recall_engine = RecallEngine(memory=memory, llm=utility_llm) if cfg.auto_recall else None
     auto_extractor = AutoExtractor(
         memory=memory, llm=utility_llm,
         # 溯源：lambda 晚绑定，resume 换 session 后写入的记忆仍指向正确会话
@@ -581,6 +598,7 @@ async def _async_main():
                 plan_text=session_plan_text, memory_index=session_memory_index,
             ),
             recall_engine=recall_engine,
+            memory_reminder=cfg.memory_reminder and bool(memory.list_all()),
             auto_extractor=auto_extractor,
             checkpoint_manager=checkpoint_mgr,
             telemetry=telemetry,

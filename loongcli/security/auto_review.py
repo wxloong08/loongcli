@@ -154,7 +154,13 @@ class AutoReviewer:
         except asyncio.TimeoutError:
             return ReviewResult(False, "审核失败", f"审核超时（{self.timeout:.0f} 秒），按拦下处理", failed=True)
         except Exception as e:  # noqa: BLE001 —— 任何调用失败都 fail-closed
-            return ReviewResult(False, "审核失败", f"审核调用出错（{type(e).__name__}），按拦下处理", failed=True)
+            # 写明具体原因、并说清是审核服务出错：只写类型名时，用户和模型都把它当成「命令被判危险 / 限制太严」
+            # （2026-12-02 gemini dogfood：DeepSeek 余额问题导致连续 11 次审核失败，被理解成工具限制过严）。
+            # llm.chat 内部已有 3 次退避重试，走到这里说明不是一过性的抖动
+            from loongcli.core.llm import describe_error
+            cause = f"{type(e).__name__}: {describe_error(e)[:200]}"
+            return ReviewResult(False, "审核失败",
+                                f"审核服务出错（{cause}），不是命令被判危险；审核不可用时一律按拦下处理", failed=True)
 
         result = _parse(raw)
         if result is None:
