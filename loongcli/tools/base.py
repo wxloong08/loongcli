@@ -57,6 +57,14 @@ class ToolRegistry:
             # 模型多传了参数：给出哪个参数不认识、能用哪些，而不是 Python 的 TypeError 原文（14e 真机）
             allowed = ", ".join(tool.parameters.get("properties", {}))
             return f"错误：工具 {tool.name} 不认识参数 {', '.join(unknown)}（未知参数）。可用参数：{allowed}"
+        missing = [k for k in tool.parameters.get("required", []) if k not in args]
+        if missing:
+            # 漏传必填参数：同样给可读提示（带可选值），而不是「execute() missing 1 required positional argument」
+            # 原文——ds dogfood 里 plan 提交证据时漏 operation 6 次，每次多花一轮（2026-12-02）
+            props = tool.parameters.get("properties", {})
+            hints = [f"{k}（可选值：{' / '.join(map(str, props[k]['enum']))}）" if props.get(k, {}).get("enum") else k
+                     for k in missing]
+            return f"错误：工具 {tool.name} 缺少必填参数 {', '.join(hints)}。请带上后重新调用。"
         return await tool.execute(**args)
 
 

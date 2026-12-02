@@ -24,8 +24,36 @@ class CollectedResponse:
     def to_message(self) -> dict:
         msg: dict = {"role": "assistant", "content": self.content or None}
         if self.tool_calls:
-            msg["tool_calls"] = self.tool_calls
+            msg["tool_calls"] = [_history_safe(tc) for tc in self.tool_calls]
         return msg
+
+
+def _is_complete_json(args: str) -> bool:
+    """参数是否已是完整 JSON。只在以 } 结尾时才真去解析——DeepSeek 逐片流参数，每片都整串解析是平方级开销。"""
+    if not args.rstrip().endswith("}"):
+        return False
+    try:
+        json.loads(args)
+        return True
+    except json.JSONDecodeError:
+        return False
+
+
+def _history_safe(tc: dict) -> dict:
+    """进历史的 tool_call：参数不是合法 JSON 时包成 {"_invalid_arguments": 原文}。
+
+    Gemini 会把历史里的参数解析成对象，遇到非法 JSON 一律 400，之后每次请求都带着它、会话就此卡死
+    （2026-12-01 实测；DeepSeek 不校验，所以一直没暴露）。只改进历史的副本：执行仍用原始参数，
+    照常报「参数不是合法 JSON」让模型重试；包装后模型在历史里仍能看到自己发出的原文。
+    """
+    args = tc.get("function", {}).get("arguments", "")
+    try:
+        json.loads(args or "{}")
+        return tc
+    except (json.JSONDecodeError, TypeError):
+        safe = dict(tc)
+        safe["function"] = {**tc["function"], "arguments": json.dumps({"_invalid_arguments": args}, ensure_ascii=False)}
+        return safe
 
 
 class StreamCollector:
@@ -66,6 +94,15 @@ class StreamCollector:
             if delta.tool_calls:
                 for tc_delta in delta.tool_calls:
                     idx = tc_delta.index
+                    # Gemini 的并行调用每个 delta 的 index 都是 None（各自带完整 id/name/参数）。
+                    # 按 index 归槽会把几个调用拼成一个（参数变成 {..}{..}，2026-12-01 dogfood 实际发生）：
+                    # 无 index 时按 id 分——新 id 开新槽，不带 id 的分片接续上一个
+                    if idx is None:
+                        last = max(tool_calls_by_index, default=None)
+                        if last is None or (tc_delta.id and tc_delta.id != tool_calls_by_index[last]["id"]):
+                            idx = -1 if last is None else last + 1
+                        else:
+                            idx = last
 
                     if idx not in tool_calls_by_index:
                         tool_calls_by_index[idx] = {
@@ -78,6 +115,11 @@ class StreamCollector:
 
                     if tc_delta.id:
                         tc["id"] = tc_delta.id
+                    # Gemini 的 thought_signature 挂在 extra_content 上，下一轮必须原样传回，否则 400。
+                    # 只在供应商给了才收（dict 守卫同时挡掉测试 MagicMock 的假值），DeepSeek 等结构不变
+                    extra = getattr(tc_delta, "extra_content", None)
+                    if isinstance(extra, dict):
+                        tc["extra_content"] = extra
                     if tc_delta.function:
                         if tc_delta.function.name:
                             tc["function"]["name"] = tc_delta.function.name
@@ -85,8 +127,9 @@ class StreamCollector:
                             tc["function"]["arguments"] += tc_delta.function.arguments
                     # 参数还在流：报个进度，界面据此显示「正在生成 X 调用… N 字」（否则写大文件时几十秒一片静止）
                     if tc["function"]["name"]:
-                        yield ToolCallProgress(tool_name=tc["function"]["name"],
-                                               chars=len(tc["function"]["arguments"]))
+                        args = tc["function"]["arguments"]
+                        yield ToolCallProgress(tool_name=tc["function"]["name"], chars=len(args),
+                                               calls=len(tool_calls_by_index), complete=_is_complete_json(args))
 
         sorted_tool_calls = [
             tool_calls_by_index[i]
@@ -108,3 +151,12 @@ class StreamCollector:
             details = getattr(usage, "completion_tokens_details", None)
             if details:
                 self.response.reasoning_tokens = getattr(details, "reasoning_tokens", 0) or 0
+            # Gemini 兼容端点的思考 token 不计入 completion_tokens、也没有 details，只体现在 total 里
+            # （实测 prompt 10481 + completion 4，total 26716）。按 OpenAI/DeepSeek 口径并进 completion：
+            # 思考按输出价计费，不并进去费用会严重低估（2026-12-01）。total == prompt + completion 的供应商不受影响
+            r = self.response
+            nums = (r.total_tokens, r.prompt_tokens, r.completion_tokens)
+            hidden = nums[0] - nums[1] - nums[2] if all(isinstance(n, int) for n in nums) else 0
+            if hidden > 0 and not r.reasoning_tokens:
+                r.completion_tokens += hidden
+                r.reasoning_tokens = hidden

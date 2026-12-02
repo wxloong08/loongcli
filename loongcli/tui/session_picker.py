@@ -209,7 +209,8 @@ class SessionPicker:
         lines = []
         for m in messages:
             if m.get("role") == "user":
-                text = m.get("content", "")
+                from loongcli.core.messages import strip_memory_reminder
+                text = strip_memory_reminder(m.get("content", ""))
                 preview = text if len(text) <= 60 else text[:60] + "..."
                 lines.append(f"● {preview}")
                 if len(lines) >= 5:

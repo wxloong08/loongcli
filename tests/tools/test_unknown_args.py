@@ -45,3 +45,18 @@ async def test_known_args_pass(reg):
 @pytest.mark.asyncio
 async def test_kwargs_tool_not_checked(reg):
     assert await reg.execute_by_name("passthrough", {"anything": 1}) == "ok ['anything']"
+
+
+# ── 漏传必填参数：可读提示带可选值，而不是 TypeError 原文（ds dogfood：plan 漏 operation 6 次，2026-12-02）──
+
+@pytest.mark.asyncio
+async def test_missing_required_arg_gives_readable_hint_with_enum():
+    from loongcli.plan.store import PlanStore
+    from loongcli.tools.plan_tool import PlanTool
+    import tempfile
+    from pathlib import Path
+    r = ToolRegistry()
+    r.register(PlanTool(PlanStore(project_dir=Path(tempfile.mkdtemp()))))
+    out = await r.execute_by_name("plan", {"evidence": [{"criterion": 1, "text": "x"}]})
+    assert "缺少必填参数 operation" in out and "可选值" in out and "update_step" in out
+    assert "positional argument" not in out

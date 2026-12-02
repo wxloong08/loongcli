@@ -5,7 +5,7 @@ description = "loongcli — 通用 AI Agent 运行时"
 requires-python = ">=3.12"
 dependencies = [
     "openai>=1.0.0",
-    "rich>=13.0.0",
+    "rich>=13.0.0,<15",  # rich 15.0 改了 Markdown 块间距，TUI 渲染多出空行（2026-12-01）
     "prompt_toolkit>=3.0.0",
     "mcp>=1.0.0,<2.0.0",
     "pyyaml>=6.0",

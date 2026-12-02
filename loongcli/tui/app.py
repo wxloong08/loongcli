@@ -28,7 +28,7 @@ from prompt_toolkit.patch_stdout import patch_stdout
 from loongcli.core.agent import AgentLoop, PLAN_MODE_TOOLS
 from loongcli.core.events import TextDelta, ThinkingDelta, ToolCallProgress, ToolCallStart, ToolCallResult, AgentDone, CompactStart, CompactNotice, TaskNotification, ConfirmRequest, BatchProgress, ShellOutput, PlanApproval, QueuedInputInjected
 from loongcli.core.intent import StopIntent, detect_stop_intent
-from loongcli.core.messages import message_text, extract_image_paths, is_image_file
+from loongcli.core.messages import message_text, extract_image_paths, is_image_file, strip_memory_reminder
 from loongcli.memory.markdown_store import MarkdownMemoryStore
 from loongcli.memory.conversation import ConversationStore
 from loongcli.tui.commands import CommandContext, CommandRegistry, create_default_registry
@@ -73,11 +73,18 @@ class _ToolArgsStatus(_ThinkingStatus):
         super().__init__(padding)
         self.tool_name = tool_name
         self.chars = 0
+        self.calls = 1
+        self.complete = False
 
     def _label(self) -> str:
         n = self.chars
         size = f"{n} 字" if n < 1000 else f"{n / 1000:.1f}K 字"
-        return f"正在生成 {self.tool_name} 调用… {size}"
+        if self.complete:
+            # 当前调用已完整到达、流还没结束：模型在生成下一个调用或收尾。Gemini 的调用整个一次性到达，
+            # 下一个调用生成期间没有分片——此前状态行停在上一个调用的字数上，计时一直涨，看着像卡死
+            return f"已生成 {self.calls} 个调用（最近一个 {self.tool_name} {size}），继续生成中…"
+        nth = f"第 {self.calls} 个 " if self.calls > 1 else ""
+        return f"正在生成 {nth}{self.tool_name} 调用… {size}"
 
 
 _PLAN_STATUS_ZH = {"completed": "完成", "in_progress": "进行中", "skipped": "跳过", "pending": "待办",
@@ -578,7 +585,7 @@ class TUI:
             if self._is_internal_message(content):
                 continue
             if role == "user":
-                conversations.append(("user", content or ""))
+                conversations.append(("user", strip_memory_reminder(content or "")))
             elif role == "assistant" and content:
                 conversations.append(("assistant", content))
 
@@ -962,6 +969,8 @@ class TUI:
                         st = _ToolArgsStatus(event.tool_name, self.PADDING)
                         view.status(st)
                     st.chars = event.chars
+                    st.calls = event.calls
+                    st.complete = event.complete
 
                 elif isinstance(event, CompactStart):
                     view.status(Padding(

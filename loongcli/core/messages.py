@@ -47,6 +47,16 @@ _IMG_PATH_RE = re.compile(
 )
 
 
+# 方案 D（todo 30）：每条用户消息末尾附的「对照记忆」提醒。措辞与 bench/memory_adherence_eval.py 的
+# REMIND_LINE 一致，改了要重跑评测。只发给模型；回放、会话预览、web 查看时用 strip_memory_reminder 去掉
+MEMORY_REMINDER = "\n\n（回答前对照系统提示里的记忆索引：适用的记忆必须照做，需要细节先用 recall 取正文。）"
+
+
+def strip_memory_reminder(text: str) -> str:
+    """去掉用户消息末尾的记忆提醒行（给人看的地方用）。"""
+    return text[: -len(MEMORY_REMINDER)] if isinstance(text, str) and text.endswith(MEMORY_REMINDER) else text
+
+
 def message_text(msg: dict) -> str:
     """提取一条消息的纯文本，兼容 str content 和多模态 list content。
 

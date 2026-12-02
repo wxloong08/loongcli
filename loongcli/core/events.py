@@ -19,6 +19,10 @@ class ToolCallProgress:
     写大文件时参数要流几十秒，此前这段时间没有任何事件，界面一片静止（真机：以为终端或 API 卡死）。"""
     tool_name: str
     chars: int
+    # 本次回复里已收到几个调用、当前这个的参数是否已是完整 JSON。Gemini 的调用整个一次性到达、
+    # 下一个调用生成期间没有任何分片：不区分的话状态行会停在上一个调用的字数上像卡死（2026-12-02 dogfood）
+    calls: int = 1
+    complete: bool = False
 
 
 @dataclass

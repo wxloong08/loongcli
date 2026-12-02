@@ -169,3 +169,17 @@ async def test_reviewer_receives_script_content(tmp_path):
     files = referenced_scripts("shell", {"command": "python tools/probe.py"}, root, cwd=root)
     await AutoReviewer(llm).review("shell", {"command": "python tools/probe.py"}, files=files)
     assert "keybd_event(0x11" in llm.prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_service_error_reason_names_cause_and_says_not_dangerous():
+    """审核服务出错时写明原因（如余额不足 402），并说明不是命令被判危险（2026-12-02 gemini dogfood）。"""
+    import httpx
+    import openai
+    resp = httpx.Response(402, request=httpx.Request("POST", "https://example.invalid/v1/chat/completions"))
+    err = openai.APIStatusError("Error code: 402 - Insufficient Balance", response=resp,
+                                body={"error": {"message": "Insufficient Balance"}})
+    r = await AutoReviewer(FakeLLM(err)).review("shell", {"command": "git commit -m x"})
+    assert not r.allowed and r.failed
+    assert "402" in r.reason and "Insufficient Balance" in r.reason
+    assert "审核服务出错" in r.reason and "不是命令被判危险" in r.reason
