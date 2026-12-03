@@ -61,6 +61,12 @@ def get_system_prompt(
     # MCP 工具不再在这里另列一遍描述：名字、描述、参数都已在工具定义（tools）里，每轮照发；
     # 这里再贴一遍就是同一段内容发两次（2026-12-03 todo 28.2 实测约 700 token）。
     # 「外部工具（MCP）」一节只讲通用用法，具体用法让模型看各工具自身的描述。mcp 参数保留，调用方不用改。
+    # server 自带的使用说明（initialize 返回的 instructions）不在工具定义里，要单独放进来（todo 33.1）。
+    # 和 LOONG.md 同一易变性（换 server 才变），紧跟其后。
+    if mcp:
+        mcp_section = mcp.get_instructions_section()
+        if isinstance(mcp_section, str) and mcp_section:
+            parts.append(mcp_section)
 
     if skills:
         # 带一句话描述（截 80 字符）：自主触发靠模型从清单里认出该用哪个技能，

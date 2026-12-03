@@ -283,3 +283,15 @@ def test_duplicate_active_plans_injected_once(store):
     text = store.format_for_prompt()
     assert text.count("完成，id ") == 1  # 每个计划的标题行带一次「完成，id」
     assert b.id in text  # 留最新那个
+
+
+def test_duplicate_kept_by_updated_at_not_file_mtime(store):
+    """「留最新」按计划的 updated_at，不按文件 mtime（Windows 上 mtime 可能并列）。"""
+    import os
+    a = _two_steps("同一个计划")
+    store.save(a)
+    b = _two_steps("同一个计划")
+    _save_with_age(store, b, days_ago=1)        # b 的内容更旧
+    os.utime(store._path(b.id), (2e9, 2e9))      # 但 b 的文件 mtime 更新
+    text = store.format_for_prompt()
+    assert a.id in text and b.id not in text

@@ -279,3 +279,15 @@ class TestSessionPinnedSnapshots:
         )
         assert "会话开始时的快照" in prompt and "plan get" in prompt
         assert "会话开始时的快照" in prompt and "memorize 的返回值" in prompt
+
+
+def test_prompt_includes_mcp_server_instructions_after_loong_md():
+    """server 自带的 instructions 进系统提示（todo 33.1）；mock 返回非字符串时不进。"""
+    mcp = MagicMock()
+    mcp.get_instructions_section.return_value = "# MCP 服务说明\n## searxng\n用简洁关键词"
+    prompt = get_system_prompt(model="deepseek-v4-flash", mcp=mcp, git_ctx=_CLEAN_GIT)
+    assert "## searxng\n用简洁关键词" in prompt
+    # 「# 环境」会撞上 LOONG.md 里的「## 环境与平台」，用环境段的完整开头定位
+    assert prompt.index("# MCP 服务说明") < prompt.index("\n# 环境\n- 工作目录")
+    bare = get_system_prompt(model="deepseek-v4-flash", mcp=MagicMock(), git_ctx=_CLEAN_GIT)
+    assert "# MCP 服务说明" not in bare
