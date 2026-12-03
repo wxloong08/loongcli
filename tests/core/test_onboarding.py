@@ -17,11 +17,7 @@ def fake_home(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: home)
     config_dir = home / ".loongcli"
     config_dir.mkdir(parents=True)
-    (config_dir / "config.json").write_text(json.dumps({
-        "api_key": "",
-        "model": "deepseek-v4-flash",
-        "base_url": "https://api.deepseek.com",
-    }), encoding="utf-8")
+    (config_dir / "config.json").write_text(json.dumps({"providers": {}, "roles": {}}), encoding="utf-8")
     return home
 
 
@@ -46,8 +42,8 @@ class TestOnboarding:
         }
         assert data["roles"]["sub"]["vision"] is True
         assert data["roles"]["utility"]["model"] == "deepseek-flash"
-        # 遗留顶层字段同步写（无 roles 时的回退路径）
-        assert data["api_key"] == "sk-test123"
+        # 不再写顶层旧字段：key 只在 providers 里出现一次（todo 29.2）
+        assert not any(k in data for k in ("api_key", "model", "base_url"))
         # 返回的 Config 已加载新结构
         assert "deepseek" in result.providers
         assert result.role_bindings["main"].model == "deepseek-flash"
@@ -105,20 +101,21 @@ class TestOnboarding:
         console = Console(quiet=True)
         with patch("builtins.input", side_effect=["", ""]):
             result = _onboarding(console, Config.load())
-        assert result.api_key == ""
-        assert _config_data(fake_home)["api_key"] == ""
+        # 没输 key：原样返回、配置文件不动（仍是空 providers）
+        assert result.providers == {}
+        assert _config_data(fake_home) == {"providers": {}, "roles": {}}
 
     def test_keyboard_interrupt_returns_original(self, fake_home):
         console = Console(quiet=True)
         with patch("builtins.input", side_effect=KeyboardInterrupt):
             result = _onboarding(console, Config.load())
-        assert result.api_key == ""
+        assert result.providers == {}
 
     def test_eof_returns_original(self, fake_home):
         console = Console(quiet=True)
         with patch("builtins.input", side_effect=EOFError):
             result = _onboarding(console, Config.load())
-        assert result.api_key == ""
+        assert result.providers == {}
 
     def test_invalid_choice_defaults_to_deepseek(self, fake_home):
         console = Console(quiet=True)
@@ -146,3 +143,19 @@ def test_setup_flag_parsed(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["loongcli", "--setup"])
     args = _parse_args()
     assert args.setup is True
+
+
+def test_setup_strips_legacy_top_level_fields(fake_home):
+    """--setup 也是旧配置的迁移入口：旧配置读不通（Config.load 报错），向导照样能跑，写完旧字段消失、能正常加载。"""
+    from loongcli.core.config import ConfigError
+    path = fake_home / ".loongcli" / "config.json"
+    path.write_text(json.dumps({"api_key": "sk-old", "model": "deepseek-v4-flash", "base_url": "https://api.deepseek.com",
+                                "skill_dirs": ["D:/skills"]}), encoding="utf-8")
+    with pytest.raises(ConfigError):
+        Config.load()
+    with patch("builtins.input", side_effect=["", "sk-new", "", ""]):
+        result = _onboarding(Console(quiet=True), Config())
+    data = _config_data(fake_home)
+    assert not any(k in data for k in ("api_key", "model", "base_url"))
+    assert data["skill_dirs"] == ["D:/skills"]  # 无关字段原样保留
+    assert result.providers["deepseek"].api_key == "sk-new"

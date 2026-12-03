@@ -140,15 +140,32 @@ class MCPManager:
         self._sessions[name] = session
 
         response = await session.list_tools()
-        for tool in response.tools:
-            mcp_tool = MCPTool(server_name=name, tool=tool, session=session)
-            self._tools.append(mcp_tool)
+        kept = self._add_tools(name, cfg, session, response.tools)
 
         transport_type = "HTTP" if url else "stdio"
         logger.info(
-            "Connected to MCP server '%s' (%s): %d tools",
-            name, transport_type, len(response.tools),
+            "Connected to MCP server '%s' (%s): %d tools (%d disabled)",
+            name, transport_type, kept, len(response.tools) - kept,
         )
+
+    def _add_tools(self, name: str, cfg: dict, session, tools) -> int:
+        """登记 server 给出的工具，跳过 mcpServers.<name>.disabled_tools 里列的（填原始工具名，不带 server 前缀）。
+
+        server 一次给全套工具，每个都常驻工具定义、每轮都发：searxng 的 6 个工具约 1.5K token，其中 Telegram 两个几乎不用
+        （todo 28.2 第 4 项，2026-12-03）。被禁用的工具不注册，也不进系统提示的 MCP 描述。
+        写错名字（server 根本没有这个工具）记一条警告，免得以为禁掉了其实没生效。
+        """
+        disabled = set(cfg.get("disabled_tools") or [])
+        unknown = disabled - {t.name for t in tools}
+        if unknown:
+            logger.warning("MCP server '%s' 的 disabled_tools 里有不存在的工具：%s", name, sorted(unknown))
+        kept = 0
+        for tool in tools:
+            if tool.name in disabled:
+                continue
+            self._tools.append(MCPTool(server_name=name, tool=tool, session=session))
+            kept += 1
+        return kept
 
     def register_tools(self, registry: ToolRegistry):
         for tool in self._tools:

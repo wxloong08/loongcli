@@ -18,7 +18,6 @@ raise SystemExit(
 
 import asyncio
 import json
-from pathlib import Path
 
 from openai import AsyncOpenAI
 
@@ -67,9 +66,11 @@ def cost(hit: int, miss: int) -> float:
 
 
 async def main():
-    cfg = json.loads((Path.home() / ".loongcli" / "config.json").read_text(encoding="utf-8"))
-    client = AsyncOpenAI(api_key=cfg["api_key"], base_url=cfg["base_url"])
-    model = cfg["model"]
+    from loongcli.core.config import Config
+    from loongcli.core.provider import ModelRouter
+    _main = ModelRouter.from_config(Config.load()).client("main")  # 配置只认 providers + roles（todo 29）
+    client = AsyncOpenAI(api_key=_main._api_key, base_url=_main.base_url)
+    model = _main.model
     system = get_system_prompt(model=model)
 
     messages = build_history(system)

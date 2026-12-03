@@ -161,20 +161,21 @@ class ModelCommand(SlashCommand):
                 ctx.console.print(f"[dim]✓ 已持久化到 roles.main → {p}[/dim]")
             return
 
-        if ctx.config:
-            profile = ctx.config.get_profile(name)
-            if profile:
-                llm.switch(
-                    model=profile.model,
-                    api_key=profile.effective_api_key(ctx.config.api_key),
-                    base_url=profile.base_url,
-                    vision=_vision_for_model(ctx.config, profile.model),
-                )
-                ctx.console.print(
-                    f"[green]✓ 已切换到 profile[/green] [bold cyan]{name}[/bold cyan] "
-                    f"(model={profile.model}, base_url={profile.base_url})"
-                )
+        if ctx.config and ctx.config.get_profile(name):
+            # 与 --profile 同一个解析口：key/base_url 只从引用的 provider 取，解析失败就报错、不切换。
+            # 此前这里在 profile 没配 key 时回退到顶层 api_key，再空就沿用当前 key——会把主供应商的 key 发给别家（todo 29）
+            from loongcli.core.config import ProfileError, resolve_profile
+            try:
+                p = resolve_profile(ctx.config, name)
+            except ProfileError as e:
+                ctx.console.print(f"[red]{e}[/red]")
                 return
+            llm.switch(model=p.model, api_key=p.api_key, base_url=p.base_url, vision=p.vision)
+            ctx.console.print(
+                f"[green]✓ 已切换到 profile[/green] [bold cyan]{name}[/bold cyan] "
+                f"(model={p.model}, base_url={p.base_url})"
+            )
+            return
 
         # 裸模型名：同供应商换模型（端点不动）；vision 按 roles 同名绑定解析
         llm.switch(model=name, vision=_vision_for_model(ctx.config, name))

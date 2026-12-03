@@ -304,3 +304,48 @@ async def test_mcp_tool_bad_image_degrades_to_text():
     result = await tool.execute()
     # 字节不是图片（magic 校验不过）→ 降级为错误文本，不抛异常、不产生 sentinel
     assert "图片处理失败" in result
+
+
+# ── disabled_tools：按 server 禁用个别工具（todo 28.2 第 4 项，2026-12-03）──
+
+def _fake_tools(*names):
+    tools = []
+    for n in names:
+        t = MagicMock()
+        t.name = n
+        t.description = f"{n} desc"
+        t.inputSchema = {"type": "object", "properties": {}}
+        tools.append(t)
+    return tools
+
+
+def test_disabled_tools_are_not_registered(caplog):
+    from loongcli.mcp.manager import MCPManager
+    from loongcli.tools.base import ToolRegistry
+    mgr = MCPManager()
+    tools = _fake_tools("searxng_web_search", "url_read", "telegram_search", "telegram_channel_search")
+    kept = mgr._add_tools("searxng", {"disabled_tools": ["telegram_search", "telegram_channel_search"]},
+                          MagicMock(), tools)
+    assert kept == 2
+    reg = ToolRegistry()
+    mgr.register_tools(reg)
+    names = {s["function"]["name"] for s in reg.get_tool_schemas()}
+    assert not any("telegram" in n for n in names) and any("url_read" in n for n in names)
+    desc = mgr.get_tool_descriptions()
+    assert "telegram" not in desc and "url_read" in desc
+
+
+def test_disabled_tools_unknown_name_warns(caplog):
+    import logging
+    from loongcli.mcp.manager import MCPManager
+    mgr = MCPManager()
+    with caplog.at_level(logging.WARNING, logger="loongcli.mcp.manager"):
+        kept = mgr._add_tools("searxng", {"disabled_tools": ["telegrm_search"]}, MagicMock(), _fake_tools("url_read"))
+    assert kept == 1
+    assert "telegrm_search" in caplog.text
+
+
+def test_no_disabled_tools_keeps_all():
+    from loongcli.mcp.manager import MCPManager
+    mgr = MCPManager()
+    assert mgr._add_tools("s", {}, MagicMock(), _fake_tools("a", "b")) == 2

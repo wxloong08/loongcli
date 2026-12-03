@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 from loongcli.core.config import Config
+from loongcli.core.provider import ModelRouter
 from loongcli.core.llm import LLMClient
 from loongcli.core.agent import AgentLoop
 from loongcli.core.events import TextDelta, ToolCallStart, ToolCallResult, AgentDone
@@ -41,13 +42,13 @@ async def run_test(name: str, prompt: str, agent: AgentLoop):
 
 async def main():
     cfg = Config.load()
-    if not cfg.api_key:
+    if not cfg.providers:
         print("ERROR: api_key not set in ~/.loongcli/config.json")
         sys.exit(1)
 
-    print(f"Config: model={cfg.model}, base_url={cfg.base_url}")
+    print(f"Config: model={ModelRouter.from_config(cfg).client("main").model}, base_url={ModelRouter.from_config(cfg).client("main").base_url}")
 
-    llm = LLMClient(api_key=cfg.api_key, model=cfg.model, base_url=cfg.base_url)
+    llm = ModelRouter.from_config(cfg).client("main")
     registry = ToolRegistry()
     registry.register(ReadFileTool())
     registry.register(ShellTool())

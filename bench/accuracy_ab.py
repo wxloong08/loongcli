@@ -121,20 +121,22 @@ async def run_arm(client: AsyncOpenAI, model: str, system_prompt: str, n: int, d
 async def main() -> None:
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 15
     distance = "distance" in sys.argv[2:]
+    from loongcli.core.provider import ModelRouter
     cfg = Config.load()
-    if not cfg.api_key:
-        print("no api_key in ~/.loongcli/config.json"); return
-    client = AsyncOpenAI(api_key=cfg.api_key, base_url=cfg.base_url)
+    if not cfg.providers:
+        print("~/.loongcli/config.json 没有配置 providers + roles（运行 loongcli --setup）"); return
+    main_llm = ModelRouter.from_config(cfg).client("main")
+    client = AsyncOpenAI(api_key=main_llm._api_key, base_url=main_llm.base_url)
 
-    on_prompt = get_system_prompt(model=cfg.model)
+    on_prompt = get_system_prompt(model=main_llm.model)
     assert CLAUSE in on_prompt, "CLAUSE constant out of sync with prompts.py"
     off_prompt = on_prompt.replace("\n" + CLAUSE, "")
     assert off_prompt != on_prompt and CLAUSE not in off_prompt
 
     mode = "DISTANCE (resume buried ~5 turns back, numeric noise)" if distance else "ISOLATED (resume next to task)"
-    print(f"model={cfg.model}  N={n} per arm  mode={mode}\n")
+    print(f"model={main_llm.model}  N={n} per arm  mode={mode}\n")
     for name, sp in [("OFF (clause removed)", off_prompt), ("ON  (clause present)", on_prompt)]:
-        counts, samples = await run_arm(client, cfg.model, sp, n, distance)
+        counts, samples = await run_arm(client, main_llm.model, sp, n, distance)
         fab = sum(v for k, v in counts.items() if k == "fabricated")
         print(f"=== {name} ===  fabrication {fab}/{n}")
         print("   ", dict(counts))

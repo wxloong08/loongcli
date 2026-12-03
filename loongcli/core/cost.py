@@ -28,7 +28,7 @@ PRICING: dict[str, ModelPricing] = {
     "o3-mini": ModelPricing(1.10, 0.275, 4.40),
     "o4-mini": ModelPricing(1.10, 0.275, 4.40),
     # Google (USD，Gemini API Standard 档)
-    "gemini-4-neon": ModelPricing(3.00, 0.15, 15.00),
+    "gemini-4-neon": ModelPricing(3.00, 0.15, 15.00),  # 官方价目页 ai.google.dev/gemini-api/docs/pricing 核实（2026-12-03）：输出价含思考 token，缓存仅隐式
     # Anthropic (USD)
     "claude-opus-4-6": ModelPricing(15.00, 3.75, 75.00),
     "claude-opus-4-7": ModelPricing(15.00, 3.75, 75.00),

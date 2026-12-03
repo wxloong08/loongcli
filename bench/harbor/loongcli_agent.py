@@ -97,15 +97,16 @@ class LoongcliAgent(BaseInstalledAgent):
         )
 
     async def configure(self, environment: BaseEnvironment) -> None:
+        # key 只经环境变量 DEEPSEEK_API_KEY 传入（见 run 里的 exec env），配置文件里只写变量名，
+        # 不把 key 落进容器（api_key_env，todo 29.2）
         cfg = {
-            "model": "deepseek-flash",
-            "base_url": "https://api.deepseek.com",
             "skill_dirs": self._skill_dirs,
+            "providers": {"deepseek": {"base_url": "https://api.deepseek.com", "api_key_env": "DEEPSEEK_API_KEY"}},
             "roles": {
-                "main": {"model": "deepseek-flash", "thinking": True, "reasoning_effort": self._effort,
-                         "context_window": "1M", "vision": True},
-                "sub": {"model": "deepseek-flash", "context_window": "1M"},
-                "utility": {"model": "deepseek-flash"},
+                "main": {"provider": "deepseek", "model": "deepseek-flash", "thinking": True,
+                         "reasoning_effort": self._effort, "context_window": "1M", "vision": True},
+                "sub": {"provider": "deepseek", "model": "deepseek-flash", "context_window": "1M"},
+                "utility": {"provider": "deepseek", "model": "deepseek-flash"},
             },
         }
         await self.exec_as_agent(environment, command='mkdir -p "$HOME/.loongcli"')

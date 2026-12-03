@@ -78,12 +78,10 @@ async def test_async_main_uses_module_path_import_before_memory_migration():
         image=None,
     )
     cfg = SimpleNamespace(
-        api_key="test-key",
-        providers={},
+        providers={"ds": SimpleNamespace(api_key="test-key", base_url="https://api.deepseek.com")},
         skill_dirs=[],
         mcp_servers={},
         hooks={},
-        model="test-model",
         compact_threshold=None,
     )
     router = MagicMock()

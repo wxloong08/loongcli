@@ -1,34 +1,50 @@
 {
-    "_note": "最简：只填 api_key/model/base_url 即可（单模型、无视觉）。要多 provider / 分角色 / 开视觉，用下面的 providers + roles（会覆盖上面简单形式）。开视觉：把 roles.main 换成支持图片的模型并加 vision:true，例：{provider:'qwen', model:'qwen3.7-plus', vision:true, thinking:true}（Qwen 思考模式已适配，走 dashscope 的 enable_thinking）。注意 vision 只能配在 roles 里。MCP：mcpServers.<名字>.trusted:true = 该 server 全部工具免确认，只给自建/审过源码的 server 标；不标则每个工具首次调用确认一次。",
-
-    "api_key": "your-api-key",
-    "model": "deepseek-v4-flash",
-    "base_url": "https://api.deepseek.com",
+    "_note": "复制到 ~/.loongcli/config.json 后按需删改。结构：providers（每家的 base_url + key，key 只写这一处）→ roles（各角色用哪家的哪个模型）→ models（可选的命名快捷方式，--profile / /model 用）。key 二选一：api_key 明文，或 api_key_env 指向环境变量（容器/跑分推荐，key 不落文件）。顶层的 api_key/model/base_url 等旧字段已不再支持，写了会直接报错；运行 loongcli --setup 可重新生成。详见 README「配置」一节。",
 
     "providers": {
         "deepseek": {
-            "api_key": "your-deepseek-key",
-            "base_url": "https://api.deepseek.com"
+            "base_url": "https://api.deepseek.com",
+            "api_key": "your-deepseek-key"
         },
         "qwen": {
-            "api_key": "your-dashscope-key",
-            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "api_key_env": "DASHSCOPE_API_KEY"
+        },
+        "gemini": {
+            "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "api_key": "your-gemini-key"
         }
     },
+
     "roles": {
         "main": {
             "provider": "deepseek",
-            "model": "deepseek-v4-flash",
+            "model": "deepseek-flash",
             "thinking": true,
-            "reasoning_effort": "max"
+            "reasoning_effort": "max",
+            "context_window": "1M",
+            "vision": true
         },
         "sub": {
             "provider": "deepseek",
-            "model": "deepseek-v4-flash"
+            "model": "deepseek-flash"
         },
         "utility": {
             "provider": "deepseek",
-            "model": "deepseek-v4-flash"
+            "model": "deepseek-flash"
+        }
+    },
+
+    "models": {
+        "gemini": {
+            "provider": "gemini",
+            "model": "gemini-4-neon",
+            "vision": true
+        },
+        "qwen": {
+            "provider": "qwen",
+            "model": "qwen3.7-plus",
+            "vision": true
         }
     },
 
@@ -38,7 +54,8 @@
         "searxng": {
             "command": "python",
             "args": ["path/to/your/mcp_server.py"],
-            "trusted": true
+            "trusted": true,
+            "disabled_tools": ["telegram_search"]
         }
     },
     "hooks": {}

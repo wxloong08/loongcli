@@ -79,7 +79,7 @@ class RecallEngine:
         Skips the LLM call when the always-loaded index already shows every
         memory: the model sees all descriptions and can call the recall tool on
         demand, so automatic semantic pre-selection is redundant cost. Only
-        fires once stale-trim / line-cap / byte-truncation has hidden memories
+        fires once the line cap or byte truncation has hidden memories
         from the index — exactly when surfacing them proactively has value.
         """
         if self.memory.index_is_complete():

@@ -125,8 +125,10 @@ def test_config_thinking():
     from loongcli.core.config import Config
 
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as f:
-        j.dump({"api_key": "test", "thinking": True, "reasoning_effort": "max"}, f)
+        # 思考开关和档位只在 roles 里配置（顶层 thinking/reasoning_effort 已于 2026-12-03 删除）
+        j.dump({"providers": {"ds": {"base_url": "https://api.deepseek.com", "api_key": "test"}},
+                "roles": {"main": {"provider": "ds", "model": "deepseek-flash", "thinking": True, "reasoning_effort": "max"}}}, f)
         f.flush()
         cfg = Config.load(Path(f.name))
-    assert cfg.thinking is True
-    assert cfg.reasoning_effort == "max"
+    assert cfg.role_bindings["main"].thinking is True
+    assert cfg.role_bindings["main"].reasoning_effort == "max"

@@ -73,13 +73,6 @@ class RoleBinding:
     vision: bool = False
 
 
-DEFAULT_ROLES: dict[str, RoleBinding] = {
-    "main": RoleBinding(provider="_default", model="deepseek-v4-flash", thinking=True, reasoning_effort="max"),
-    "sub": RoleBinding(provider="_default", model="deepseek-v4-flash", thinking=False),
-    "utility": RoleBinding(provider="_default", model="deepseek-v4-flash", thinking=False),
-}
-
-
 def context_window(model: str, override: int = 0) -> int:
     """Return context window for a model. Override > 0 takes precedence."""
     if override > 0:
@@ -110,15 +103,13 @@ class ModelRouter:
         if role in self._clients:
             return self._clients[role]
 
-        binding = self._roles.get(role)
+        # 没单独配置的角色（如 vision）沿用 main；不再有 _default 兜底 provider（todo 29.2）
+        binding = self._roles.get(role) or self._roles.get("main")
         if not binding:
-            binding = self._roles.get("main") or DEFAULT_ROLES["main"]
-
+            raise ValueError("未配置 roles.main")
         provider = self._providers.get(binding.provider)
-        if not provider:
-            provider = self._providers.get("_default")
-        if not provider:
-            raise ValueError(f"Provider '{binding.provider}' not found for role '{role}'")
+        if not provider:  # Config.load 已校验过引用，走到这里说明是直接构造的 router 配错了
+            raise ValueError(f"角色「{role}」引用的 provider「{binding.provider}」不存在")
 
         from loongcli.core.llm import LLMClient
         client = LLMClient(
@@ -136,60 +127,28 @@ class ModelRouter:
     def context_window_for_model(self, model: str, role: str = "main") -> int:
         """某个模型的上下文窗口。角色配置里的 context_window 只对该角色绑定的那个模型生效——
         会话中换成别的模型，就按别的模型算（否则压缩线还停在原模型的窗口上）。"""
-        binding = self._roles.get(role) or DEFAULT_ROLES.get("main")
+        binding = self._roles.get(role) or self._roles.get("main")
         override = binding.context_window if binding and binding.model == model else 0
         return context_window(model, override)
 
     def context_window_for(self, role: str = "main") -> int:
-        binding = self._roles.get(role) or DEFAULT_ROLES.get("main")
+        binding = self._roles.get(role) or self._roles.get("main")
         if not binding:
             return DEFAULT_CONTEXT_WINDOW
         return context_window(binding.model, binding.context_window)
 
     @classmethod
     def from_config(cls, cfg) -> ModelRouter:
-        """Build a ModelRouter from a Config object, with backward compatibility."""
+        """由 Config 构建。providers / roles 已在 Config.load 校验过；sub、utility 缺省时复制 main、关思考
+        （子代理和小模型调用默认不深度推理，与此前的默认值一致）。"""
+        import dataclasses
         from loongcli.core.config import Config
         assert isinstance(cfg, Config)
 
-        providers: dict[str, ProviderConfig] = {}
-        roles: dict[str, RoleBinding] = {}
-
-        if cfg.providers:
-            for name, prov in cfg.providers.items():
-                providers[name] = prov
-        if cfg.role_bindings:
-            for name, bind in cfg.role_bindings.items():
-                roles[name] = bind
-
-        if "_default" not in providers and cfg.api_key:
-            providers["_default"] = ProviderConfig(
-                name="_default",
-                api_key=cfg.api_key,
-                base_url=cfg.base_url,
-            )
-
-        for role_name, default_binding in DEFAULT_ROLES.items():
-            if role_name not in roles:
-                if role_name == "main":
-                    roles["main"] = RoleBinding(
-                        provider="_default",
-                        model=cfg.model,
-                        thinking=cfg.thinking,
-                        reasoning_effort=cfg.reasoning_effort,
-                        context_window=cfg.model_max_tokens,
-                    )
-                elif role_name == "sub" and cfg.sub_model:
-                    roles["sub"] = RoleBinding(
-                        provider="_default",
-                        model=cfg.sub_model,
-                        thinking=False,
-                    )
-                else:
-                    roles[role_name] = RoleBinding(
-                        provider=default_binding.provider,
-                        model=default_binding.model,
-                        thinking=default_binding.thinking,
-                    )
-
+        providers = dict(cfg.providers)
+        roles = dict(cfg.role_bindings)
+        main = roles.get("main")
+        if main:
+            for name in ("sub", "utility"):
+                roles.setdefault(name, dataclasses.replace(main, thinking=False))
         return cls(providers=providers, roles=roles)

@@ -14,9 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 from datetime import datetime, timezone
-from pathlib import Path
 
 from openai import AsyncOpenAI
 
@@ -111,9 +109,11 @@ async def main():
     parser.add_argument("--turns", type=int, default=10)
     args = parser.parse_args()
 
-    cfg = json.loads((Path.home() / ".loongcli" / "config.json").read_text(encoding="utf-8"))
-    client = AsyncOpenAI(api_key=cfg["api_key"], base_url=cfg["base_url"])
-    model = cfg["model"]
+    from loongcli.core.config import Config
+    from loongcli.core.provider import ModelRouter
+    _main = ModelRouter.from_config(Config.load()).client("main")  # 配置只认 providers + roles（todo 29）
+    client = AsyncOpenAI(api_key=_main._api_key, base_url=_main.base_url)
+    model = _main.model
 
     # 固定前缀：真实 system prompt（不含记忆索引，排除无关变量），只取一次
     system = get_system_prompt(model=model)

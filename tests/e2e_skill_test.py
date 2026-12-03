@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from pathlib import Path
 from loongcli.core.config import Config
+from loongcli.core.provider import ModelRouter
 from loongcli.core.llm import LLMClient
 from loongcli.core.agent import AgentLoop, AgentServices
 from loongcli.tools.base import ToolRegistry
@@ -27,7 +28,7 @@ pytestmark = pytest.mark.skip(reason="requires real DeepSeek API — run directl
 
 async def _run_skill_test(prompt: str, expect_skill: str | None):
     cfg = Config.load()
-    llm = LLMClient(api_key=cfg.api_key, model=cfg.model, base_url=cfg.base_url)
+    llm = ModelRouter.from_config(cfg).client("main")
 
     registry = ToolRegistry()
     registry.register(ReadFileTool())
@@ -75,11 +76,11 @@ async def _run_skill_test(prompt: str, expect_skill: str | None):
 
 async def main():
     cfg = Config.load()
-    if not cfg.api_key:
+    if not cfg.providers:
         print("ERROR: No API key")
         sys.exit(1)
 
-    print(f"Model: {cfg.model}\n")
+    print(f"Model: {ModelRouter.from_config(cfg).client("main").model}\n")
 
     tests = [
         ("我有个想法，做一个 CLI 工具的自动补全功能", "brainstorm"),

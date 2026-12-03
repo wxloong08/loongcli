@@ -157,9 +157,10 @@ Markdown-based persistent memory with two-scope routing:
 - **Two-layer stores** — user-scope facts live in a global store (`~/.loongcli/memory`); project/feedback/reference memories live in per-project stores (`~/.loongcli/projects/<slug>/memory`). A `MemoryRouter` routes writes by type, reads project-first with global fallback
 - **Progressive disclosure** — system prompt carries the current project's index + the global index + one-line pointers to other projects' indexes (read on demand; three-segment budget ≤25KB)
 - **Per-memory files** with YAML frontmatter (type, name, description); 4 types: user, feedback, project, reference
-- **Recall engine** — LLM-powered semantic recall (top-5); skips itself entirely when the injected index already lists every memory
+- **Full index + on-demand recall** — the index of every memory stays in the system prompt; the main model loads a memory's body with the `recall` tool when it needs it. Per-turn automatic recall (a side-query picking memories by description) is **off by default** (`"auto_recall": true` re-enables it): measured on 54 real messages its precision was 39% — mostly noise injected every turn (`bench/recall_precision_eval.py`, `bench/recall_c_eval.py`)
+- **Memory reminder** — one line appended to each user message asking the model to check the memory index (`"memory_reminder"`, on by default). In ~150K-character contexts it cut "memory in context but not followed" from 37% to 11%, and it is append-only so the prompt cache is untouched (`bench/memory_adherence_eval.py`)
 - **Auto-extraction** — fire-and-forget LLM extraction of memorable facts after each turn
-- **Dedup + aging** — Jaccard overlap merge, 90-day index hiding for project/reference types
+- **Dedup** — Jaccard overlap merge on save
 
 ### Web UI (`loongcli/web/`)
 
@@ -174,7 +175,7 @@ Local browser interface for archives — zero new dependencies (stdlib `http.ser
 
 ### Multi-Provider Support (`loongcli/core/provider.py`)
 
-- **Unified interface** for DeepSeek, OpenAI, Claude, Ollama
+- **Unified interface** for DeepSeek, Qwen, Gemini, OpenAI, Claude and local OpenAI-compatible endpoints — configured once in `providers` (see [Configuration](#configuration))
 - **3-role routing** — main, sub, utility each configurable to different provider/model
 - **Token cost tracking** — per-role pricing with built-in rate table, `/usage` command
 
@@ -201,15 +202,44 @@ pip install -e .
 loongcli
 ```
 
-On first run, `~/.loongcli/` and a default `config.json` are created automatically. Set your API key:
+On first run an interactive wizard writes `~/.loongcli/config.json` for you (re-run it any time with `loongcli --setup`).
 
-```bash
-# Option 1: Edit config file
-# Open ~/.loongcli/config.json and fill in "api_key"
+### Configuration
 
-# Option 2: Environment variable
-export DEEPSEEK_API_KEY="sk-..."
+`~/.loongcli/config.json` has three model-related sections. Each API key is written exactly once, in `providers`:
+
+```json
+{
+  "providers": {
+    "deepseek": {"base_url": "https://api.deepseek.com", "api_key": "sk-..."},
+    "gemini":   {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+                 "api_key_env": "GEMINI_API_KEY"}
+  },
+  "roles": {
+    "main":    {"provider": "deepseek", "model": "deepseek-flash", "thinking": true,
+                "reasoning_effort": "max", "context_window": "1M", "vision": true},
+    "utility": {"provider": "deepseek", "model": "deepseek-flash"}
+  },
+  "models": {
+    "gemini": {"provider": "gemini", "model": "gemini-4-neon", "vision": true}
+  }
+}
 ```
+
+- **`providers`** — endpoint + credentials per vendor. `base_url` is required. The key is *either* `api_key` (stored in the file) *or* `api_key_env` (name of an environment variable to read it from — use this in containers/CI so the key never lands in a file). Setting both, or pointing `api_key_env` at a missing/empty variable, is a startup error. Omit both for keyless local endpoints.
+- **`roles`** — which provider/model each role uses. `main` is required; `sub` (sub-agents) and `utility` (small side calls: auto-review, memory extraction) default to a copy of `main` with thinking off. Every role must reference an existing provider.
+- **`models`** — optional named shortcuts. A profile only *references* a provider (`provider` + `model` + `vision`); it never carries its own key.
+
+Switching models:
+
+- `loongcli --profile gemini` — start with the `gemini` profile as the main model.
+- `/model gemini` — same thing mid-session; `/model gemini:gemini-4-neon` switches to any `provider:model` without defining a profile.
+
+MCP servers go under `mcpServers`. A server exposes all of its tools by default, and every tool definition is sent on every request; list rarely-used ones in `"disabled_tools": ["tool_name", ...]` (raw tool names, no server prefix) to keep them out of the tool list and the system prompt. Unknown names log a warning.
+
+Both paths resolve through the same function and fail loudly — an unknown profile or provider is an error, never a silent fallback to another provider's key. See [`config.json.example`](config.json.example) for a complete file.
+
+Only this schema is accepted: the old top-level `api_key` / `model` / `base_url` fields (and implicit `DEEPSEEK_API_KEY` / `DSCLI_*` environment variables) are rejected at startup with a message naming the fields. `loongcli --setup` rewrites an old config into the new shape.
 
 ### Slash Commands
 

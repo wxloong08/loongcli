@@ -902,3 +902,27 @@ class TestSecretLeakage:
         cfg.parent.mkdir()
         cfg.write_text("{}", encoding="utf-8")
         assert self.checker.check_tool("read_file", {"path": str(cfg)})[0] == Decision.CONFIRM
+
+
+# ── web_fetch 按域名确认（todo 32 推 master 前补的安全闸，2026-12-03）──
+
+def test_web_fetch_confirms_then_remembers_domain():
+    c = PermissionChecker(PermissionMode.DEFAULT)
+    d, reason = c.check_tool("web_fetch", {"url": "https://Example.com/a?x=1"})
+    assert d == Decision.CONFIRM and "example.com" in reason
+    c.record_approval("web_fetch", {"url": "https://Example.com/a?x=1"})
+    assert c.check_tool("web_fetch", {"url": "https://example.com:8443/other"})[0] == Decision.ALLOW
+    # 别的域名、子域名都要重新确认
+    assert c.check_tool("web_fetch", {"url": "https://evil.com/?leak=example.com"})[0] == Decision.CONFIRM
+    assert c.check_tool("web_fetch", {"url": "https://sub.example.com/"})[0] == Decision.CONFIRM
+
+
+def test_web_fetch_unparseable_url_never_whitelisted():
+    c = PermissionChecker(PermissionMode.DEFAULT)
+    c.record_approval("web_fetch", {"url": "not a url"})
+    assert c.check_tool("web_fetch", {"url": "not a url"})[0] == Decision.CONFIRM
+
+
+def test_web_fetch_skip_mode_allows_and_search_never_confirms():
+    assert PermissionChecker(PermissionMode.SKIP).check_tool("web_fetch", {"url": "https://a.com"})[0] == Decision.ALLOW
+    assert PermissionChecker(PermissionMode.DEFAULT).check_tool("web_search", {"query": "x"})[0] == Decision.ALLOW

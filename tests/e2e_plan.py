@@ -7,6 +7,7 @@ import asyncio
 import sys
 
 from loongcli.core.config import Config
+from loongcli.core.provider import ModelRouter
 from loongcli.core.llm import LLMClient
 from loongcli.core.agent import AgentLoop
 from loongcli.core.events import TextDelta, ToolCallStart, ToolCallResult, AgentDone
@@ -18,13 +19,13 @@ from loongcli.security.permissions import PermissionChecker, PermissionMode
 
 async def main():
     cfg = Config.load()
-    if not cfg.api_key:
+    if not cfg.providers:
         print("ERROR: api_key not set")
         sys.exit(1)
 
-    print(f"Config: model={cfg.model}")
+    print(f"Config: model={ModelRouter.from_config(cfg).client("main").model}")
 
-    llm = LLMClient(api_key=cfg.api_key, model=cfg.model, base_url=cfg.base_url)
+    llm = ModelRouter.from_config(cfg).client("main")
     registry = ToolRegistry()
     registry.register(ReadFileTool())
     registry.register(ShellTool())
