@@ -349,3 +349,67 @@ def test_no_disabled_tools_keeps_all():
     from loongcli.mcp.manager import MCPManager
     mgr = MCPManager()
     assert mgr._add_tools("s", {}, MagicMock(), _fake_tools("a", "b")) == 2
+
+
+# ── server instructions 进系统提示（todo 33.1）与 disabled_tools 警告列出可用工具名（todo 33.2），2026-12-03 ──
+
+def test_unknown_disabled_tool_warning_lists_available_tools(caplog):
+    import logging
+    mgr = MCPManager(servers={})
+    with caplog.at_level(logging.WARNING, logger="loongcli.mcp.manager"):
+        mgr._add_tools("searxng", {"disabled_tools": ["telegrm_search"]}, MagicMock(),
+                       _fake_tools("url_read", "telegram_search"))
+    assert "telegrm_search" in caplog.text
+    assert "url_read" in caplog.text and "telegram_search" in caplog.text
+
+
+def test_instructions_section_has_disclaimer_and_server_text():
+    mgr = MCPManager(servers={})
+    mgr._record_instructions("searxng", "  用简洁关键词搜索。telegram_search 找频道。  ", kept=3)
+    section = mgr.get_instructions_section()
+    assert section.startswith("# MCP 服务说明")
+    assert "不在你工具列表中的工具已被禁用，不要调用" in section
+    assert "## searxng\n用简洁关键词搜索。telegram_search 找频道。" in section
+
+
+def test_instructions_skipped_when_empty_non_string_or_all_tools_disabled():
+    mgr = MCPManager(servers={})
+    mgr._record_instructions("a", "", kept=2)
+    mgr._record_instructions("b", None, kept=2)
+    mgr._record_instructions("c", MagicMock(), kept=2)   # 测试里 initialize() 返回的 mock
+    mgr._record_instructions("d", "有说明但工具全被禁用", kept=0)
+    assert mgr.get_instructions_section() == ""
+
+
+def test_instructions_capped_per_server():
+    from loongcli.mcp.manager import _INSTRUCTIONS_MAX_CHARS
+    mgr = MCPManager(servers={})
+    mgr._record_instructions("big", "说" * (_INSTRUCTIONS_MAX_CHARS + 500), kept=1)
+    section = mgr.get_instructions_section()
+    assert "说" * _INSTRUCTIONS_MAX_CHARS + "…（已截断）" in section
+    assert "说" * (_INSTRUCTIONS_MAX_CHARS + 1) not in section
+
+
+@pytest.mark.asyncio
+async def test_connect_server_captures_instructions():
+    from mcp import types
+
+    mock_session = AsyncMock()
+    mock_session.initialize.return_value = MagicMock(instructions="先用 url_read 读正文")
+    mock_tool = MagicMock(spec=types.Tool)
+    mock_tool.name = "url_read"
+    mock_tool.description = "读网页"
+    mock_tool.inputSchema = {"type": "object", "properties": {}}
+    mock_session.list_tools.return_value = MagicMock(tools=[mock_tool])
+
+    with patch("loongcli.mcp.manager.stdio_client") as mock_stdio:
+        mock_ctx = AsyncMock()
+        mock_ctx.__aenter__ = AsyncMock(return_value=(MagicMock(), MagicMock()))
+        mock_stdio.return_value = mock_ctx
+        with patch("loongcli.mcp.manager.ClientSession") as mock_cs:
+            mock_cs_ctx = AsyncMock()
+            mock_cs_ctx.__aenter__ = AsyncMock(return_value=mock_session)
+            mock_cs.return_value = mock_cs_ctx
+            mgr = MCPManager(servers={"s": {"command": "x"}})
+            await mgr.connect_all()
+    assert "## s\n先用 url_read 读正文" in mgr.get_instructions_section()

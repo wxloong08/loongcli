@@ -21,6 +21,8 @@ _MAX_RETRIES = 2
 _BACKOFF_BASE = 1.0
 # 单次工具调用超时：挂死的 MCP server 工具不会无限阻塞整轮 agent。
 _CALL_TIMEOUT = 120
+# 每个 server 的 instructions 进系统提示的上限（字符）：说明是 server 自己写的，不设上限一个啰嗦的 server 就能撑大每轮前缀。
+_INSTRUCTIONS_MAX_CHARS = 2000
 
 
 class MCPTool(Tool):
@@ -94,6 +96,8 @@ class MCPManager:
         self._exit_stack = AsyncExitStack()
         self._sessions: dict[str, ClientSession] = {}
         self._tools: list[MCPTool] = []
+        # server 在 initialize 时给的使用说明（MCP 规范的 InitializeResult.instructions），按 server 名存
+        self._instructions: dict[str, str] = {}
 
     async def connect_all(self) -> list[MCPTool]:
         servers = self._server_configs
@@ -135,12 +139,13 @@ class MCPManager:
         session = await self._exit_stack.enter_async_context(
             ClientSession(read_stream, write_stream)
         )
-        await session.initialize()
+        init_result = await session.initialize()
 
         self._sessions[name] = session
 
         response = await session.list_tools()
         kept = self._add_tools(name, cfg, session, response.tools)
+        self._record_instructions(name, getattr(init_result, "instructions", None), kept)
 
         transport_type = "HTTP" if url else "stdio"
         logger.info(
@@ -158,7 +163,8 @@ class MCPManager:
         disabled = set(cfg.get("disabled_tools") or [])
         unknown = disabled - {t.name for t in tools}
         if unknown:
-            logger.warning("MCP server '%s' 的 disabled_tools 里有不存在的工具：%s", name, sorted(unknown))
+            logger.warning("MCP server '%s' 的 disabled_tools 里有不存在的工具：%s；该 server 实际提供的工具：%s",
+                           name, sorted(unknown), sorted(t.name for t in tools))
         kept = 0
         for tool in tools:
             if tool.name in disabled:
@@ -166,6 +172,31 @@ class MCPManager:
             self._tools.append(MCPTool(server_name=name, tool=tool, session=session))
             kept += 1
         return kept
+
+    def _record_instructions(self, name: str, text, kept: int) -> None:
+        """存下 server 的 instructions。工具全被禁用的 server 不存——说明只会引导模型去找不存在的工具。
+
+        2026-06（40f8701）把 searxng 的具体用法从核心提示挪进了 server instructions，本意是随 MCP 流到任何 harness，
+        但 loongcli 自己一直丢掉 initialize 的返回值，这份说明从没进过提示词（todo 33.1，2026-12-03）。
+        """
+        if kept and isinstance(text, str) and text.strip():
+            self._instructions[name] = text.strip()
+
+    def get_instructions_section(self) -> str:
+        """系统提示里的「MCP 服务说明」一节；没有任何说明时返回空串。
+
+        会话开始时连接一次，之后不变，放进前缀不伤缓存。server 的说明可能提到被 disabled_tools 禁掉的工具，
+        改不了它的原文，所以加一句固定声明，防止模型去调不存在的工具。
+        """
+        if not self._instructions:
+            return ""
+        parts = ["# MCP 服务说明\n以下是已连接的 MCP server 自带的使用说明（由 server 提供）。"
+                 "说明里提到、但不在你工具列表中的工具已被禁用，不要调用。"]
+        for name, text in self._instructions.items():
+            if len(text) > _INSTRUCTIONS_MAX_CHARS:
+                text = text[:_INSTRUCTIONS_MAX_CHARS] + "…（已截断）"
+            parts.append(f"## {name}\n{text}")
+        return "\n\n".join(parts)
 
     def register_tools(self, registry: ToolRegistry):
         for tool in self._tools:

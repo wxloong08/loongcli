@@ -14,6 +14,16 @@ APPROACH_BRIEF_CHARS = 600
 PLAN_STATUSES = ("active", "completed", "abandoned")
 # 超过这么多天没更新的活跃计划不再注入系统提示（状态不变，plan get 仍可查）——todo 28.2，2026-12-03
 STALE_PLAN_DAYS = 14
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _parse_updated(plan) -> datetime | None:
+    """计划的 updated_at 解析成带时区的 datetime；解析不了返回 None（当作时间未知，不按陈旧过滤）。"""
+    try:
+        updated = datetime.fromisoformat(plan.updated_at)
+    except (TypeError, ValueError):
+        return None
+    return updated if updated.tzinfo else updated.replace(tzinfo=timezone.utc)
 
 
 @dataclass
@@ -222,16 +232,13 @@ class PlanStore:
         """
         cutoff = datetime.now(timezone.utc) - timedelta(days=STALE_PLAN_DAYS)
         picked, seen = [], set()
-        for plan in self.get_active_plans():  # 已按修改时间从新到旧
-            try:
-                updated = datetime.fromisoformat(plan.updated_at)
-            except (TypeError, ValueError):
-                updated = None
-            if updated is not None:
-                if updated.tzinfo is None:
-                    updated = updated.replace(tzinfo=timezone.utc)
-                if updated < cutoff:
-                    continue
+        # 按计划自己的 updated_at 从新到旧排，不靠 list_plans 的文件 mtime 顺序——
+        # Windows 上连续写入的两个文件 mtime 可能相同，并列时退回按 id 排，「留最新」就成了随机（2026-12-03 测试偶发失败查出）。
+        plans = sorted(self.get_active_plans(), key=lambda pl: _parse_updated(pl) or _EPOCH, reverse=True)
+        for plan in plans:
+            updated = _parse_updated(plan)
+            if updated is not None and updated < cutoff:
+                continue
             key = (plan.title, tuple(s.description for s in plan.steps))
             if key in seen:
                 continue
