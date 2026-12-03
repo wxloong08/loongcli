@@ -1,153 +1,160 @@
+"""config.json 结构（todo 29.2，2026-12-03）：只认 providers + roles（+ 引用 provider 的 models）。
+
+不做向后兼容：顶层 api_key/model/base_url 等旧字段、DEEPSEEK_API_KEY 等隐式环境变量一律不再生效，
+读到旧字段明确报错；provider 的 key 二选一——api_key 或 api_key_env（同时写、或环境变量缺失/为空都报错）。
+"""
 import json
-import os
-import pytest
 from pathlib import Path
 
-from loongcli.core.config import Config, parse_token_size
+import pytest
+
+from loongcli.core.config import LEGACY_TOP_LEVEL_KEYS, Config, ConfigError, parse_token_size
+
+DS = {"base_url": "https://api.deepseek.com", "api_key": "sk-ds"}
+MAIN = {"provider": "ds", "model": "deepseek-flash"}
 
 
-def test_defaults():
-    cfg = Config.load(path=Path("/nonexistent/config.json"))
-    assert cfg.api_key == ""
-    assert cfg.model == "deepseek-v4-flash"
-    assert cfg.base_url == "https://api.deepseek.com"
-    assert cfg.mcp_servers == {}
-
-
-def test_load_from_file(tmp_path):
+def _load(tmp_path, data) -> Config:
     p = tmp_path / "config.json"
-    p.write_text(json.dumps({
-        "api_key": "sk-file",
-        "model": "deepseek-v4-pro",
-        "base_url": "https://custom.api.com",
-        "mcpServers": {"demo": {"command": "python", "args": ["s.py"]}},
-    }), encoding="utf-8")
+    p.write_text(json.dumps(data) if not isinstance(data, str) else data, encoding="utf-8")
+    return Config.load(path=p)
 
-    cfg = Config.load(path=p)
-    assert cfg.api_key == "sk-file"
-    assert cfg.model == "deepseek-v4-pro"
-    assert cfg.base_url == "https://custom.api.com"
+
+def test_defaults_when_file_missing():
+    cfg = Config.load(path=Path("/nonexistent/config.json"))
+    assert cfg.providers == {} and cfg.role_bindings == {} and cfg.mcp_servers == {}
+
+
+def test_load_providers_roles_and_mcp(tmp_path):
+    cfg = _load(tmp_path, {
+        "providers": {"ds": DS},
+        "roles": {"main": {**MAIN, "thinking": True, "reasoning_effort": "high", "context_window": "1M", "vision": True}},
+        "mcpServers": {"demo": {"command": "python", "args": ["s.py"]}},
+    })
+    assert cfg.providers["ds"].api_key == "sk-ds"
+    m = cfg.role_bindings["main"]
+    assert (m.provider, m.model, m.thinking, m.reasoning_effort, m.context_window, m.vision) == (
+        "ds", "deepseek-flash", True, "high", 1_000_000, True)
     assert "demo" in cfg.mcp_servers
 
 
-def test_role_vision_parsed(tmp_path):
-    p = tmp_path / "config.json"
-    p.write_text(json.dumps({
-        "api_key": "sk-x",
-        "roles": {
-            "main": {"provider": "_default", "model": "qwen3.7-plus", "vision": True},
-            "utility": {"provider": "_default", "model": "deepseek-v4-flash"},
-        },
-    }), encoding="utf-8")
-
-    cfg = Config.load(path=p)
-    assert cfg.role_bindings["main"].vision is True
-    # 未配置 vision 的 role 默认 False
+def test_role_vision_defaults_false(tmp_path):
+    cfg = _load(tmp_path, {"providers": {"ds": DS}, "roles": {"main": MAIN, "utility": MAIN}})
     assert cfg.role_bindings["utility"].vision is False
 
 
-def test_env_overrides_file(tmp_path, monkeypatch):
-    p = tmp_path / "config.json"
-    p.write_text(json.dumps({
-        "api_key": "sk-file",
-        "model": "file-model",
-        "base_url": "https://file.api.com",
-    }), encoding="utf-8")
-
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-env")
-    monkeypatch.setenv("DSCLI_MODEL", "env-model")
-    monkeypatch.setenv("DSCLI_BASE_URL", "https://env.api.com")
-
-    cfg = Config.load(path=p)
-    assert cfg.api_key == "sk-env"
-    assert cfg.model == "env-model"
-    assert cfg.base_url == "https://env.api.com"
-
-
-def test_invalid_json(tmp_path):
-    p = tmp_path / "config.json"
-    p.write_text("{broken", encoding="utf-8")
-    cfg = Config.load(path=p)
-    assert cfg.model == "deepseek-v4-flash"
+def test_invalid_json_fails_fast(tmp_path):
+    """坏 JSON 不再静默当成空配置（否则会被当成首次运行、向导整份覆盖）。"""
+    with pytest.raises(ConfigError, match="不是合法 JSON"):
+        _load(tmp_path, "{broken")
 
 
 def test_malformed_token_size_does_not_crash(tmp_path):
-    """畸形 token 字段（如 context_window: "abc"）按 0 处理，不击穿启动。"""
-    p = tmp_path / "config.json"
-    p.write_text(json.dumps({
-        "api_key": "sk-test",
-        "model_max_tokens": "not-a-number",
-        "roles": {"main": {"model": "x", "context_window": "abc"}},
-    }), encoding="utf-8")
-    cfg = Config.load(path=p)  # 不抛
-    assert cfg.model_max_tokens == 0
+    cfg = _load(tmp_path, {"providers": {"ds": DS}, "roles": {"main": {**MAIN, "context_window": "abc"}}})
     assert cfg.role_bindings["main"].context_window == 0
 
 
-def test_sub_model_default():
-    cfg = Config.load(path=Path("/nonexistent/config.json"))
-    assert cfg.sub_model == ""
+@pytest.mark.parametrize("key", LEGACY_TOP_LEVEL_KEYS)
+def test_legacy_top_level_keys_rejected(tmp_path, key):
+    with pytest.raises(ConfigError, match=key):
+        _load(tmp_path, {key: "x", "providers": {"ds": DS}, "roles": {"main": MAIN}})
 
 
-def test_sub_model_from_file(tmp_path):
-    p = tmp_path / "config.json"
-    p.write_text(json.dumps({
-        "api_key": "sk-test",
-        "model": "deepseek-v4-pro",
-        "sub_model": "deepseek-v4-flash",
-    }), encoding="utf-8")
-    cfg = Config.load(path=p)
-    assert cfg.sub_model == "deepseek-v4-flash"
+def test_implicit_env_vars_no_longer_read(tmp_path, monkeypatch):
+    """DEEPSEEK_API_KEY / DSCLI_MODEL 不再隐式生效：要从环境变量读 key 就显式写 api_key_env。"""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-env")
+    monkeypatch.setenv("DSCLI_MODEL", "env-model")
+    cfg = _load(tmp_path, {"providers": {"ds": DS}, "roles": {"main": MAIN}})
+    assert cfg.providers["ds"].api_key == "sk-ds"
+    assert cfg.role_bindings["main"].model == "deepseek-flash"
 
 
-def test_sub_model_from_env(tmp_path, monkeypatch):
-    p = tmp_path / "config.json"
-    p.write_text(json.dumps({"api_key": "sk-test"}), encoding="utf-8")
-    monkeypatch.setenv("DSCLI_SUB_MODEL", "deepseek-v4-flash")
-    cfg = Config.load(path=p)
-    assert cfg.sub_model == "deepseek-v4-flash"
+# ── providers：base_url 必填；key 二选一 ──
+
+def test_api_key_env_reads_from_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("MY_DS_KEY", "sk-from-env")
+    cfg = _load(tmp_path, {"providers": {"ds": {"base_url": "https://api.deepseek.com", "api_key_env": "MY_DS_KEY"}},
+                           "roles": {"main": MAIN}})
+    assert cfg.providers["ds"].api_key == "sk-from-env"
+
+
+@pytest.mark.parametrize("env_value", [None, "", "   "])
+def test_api_key_env_missing_or_empty_fails(tmp_path, monkeypatch, env_value):
+    if env_value is None:
+        monkeypatch.delenv("MY_DS_KEY", raising=False)
+    else:
+        monkeypatch.setenv("MY_DS_KEY", env_value)
+    with pytest.raises(ConfigError, match="MY_DS_KEY.*不存在或为空"):
+        _load(tmp_path, {"providers": {"ds": {"base_url": "https://x", "api_key_env": "MY_DS_KEY"}},
+                         "roles": {"main": MAIN}})
+
+
+def test_api_key_and_api_key_env_mutually_exclusive(tmp_path, monkeypatch):
+    monkeypatch.setenv("MY_DS_KEY", "sk-env")
+    with pytest.raises(ConfigError, match="不能同时写 api_key 和 api_key_env"):
+        _load(tmp_path, {"providers": {"ds": {"base_url": "https://x", "api_key": "sk", "api_key_env": "MY_DS_KEY"}},
+                         "roles": {"main": MAIN}})
+
+
+def test_api_key_env_blank_name_fails(tmp_path):
+    with pytest.raises(ConfigError, match="非空的环境变量名"):
+        _load(tmp_path, {"providers": {"ds": {"base_url": "https://x", "api_key_env": ""}}, "roles": {"main": MAIN}})
+
+
+def test_provider_without_key_allowed_for_local_endpoints(tmp_path):
+    cfg = _load(tmp_path, {"providers": {"ds": {"base_url": "http://localhost:11434/v1"}}, "roles": {"main": MAIN}})
+    assert cfg.providers["ds"].api_key == ""
+
+
+def test_provider_missing_base_url_fails(tmp_path):
+    with pytest.raises(ConfigError, match="providers.ds 缺少 base_url"):
+        _load(tmp_path, {"providers": {"ds": {"api_key": "sk"}}, "roles": {"main": MAIN}})
+
+
+# ── roles：main 必填；每个角色必须引用存在的 provider ──
+
+@pytest.mark.parametrize("role,needle", [
+    ({"model": "m"}, "缺少 provider"),
+    ({"provider": "nope", "model": "m"}, "provider「nope」不存在"),
+    ({"provider": "ds"}, "缺少 model"),
+])
+def test_role_errors(tmp_path, role, needle):
+    with pytest.raises(ConfigError, match=needle):
+        _load(tmp_path, {"providers": {"ds": DS}, "roles": {"main": role}})
+
+
+def test_providers_without_main_role_fails(tmp_path):
+    with pytest.raises(ConfigError, match="缺少 roles.main"):
+        _load(tmp_path, {"providers": {"ds": DS}, "roles": {"utility": MAIN}})
+
+
+def test_compact_threshold_from_string(tmp_path):
+    cfg = _load(tmp_path, {"providers": {"ds": DS}, "roles": {"main": MAIN}, "compact_threshold": "128k"})
+    assert cfg.compact_threshold == 128000
 
 
 class TestAutoCreateConfig:
-    def test_creates_dir_and_file(self, tmp_path, monkeypatch):
+    def test_creates_template_without_legacy_fields(self, tmp_path, monkeypatch):
         fake_home = tmp_path / "home"
         monkeypatch.setattr(Path, "home", lambda: fake_home)
-
-        config_path = fake_home / ".loongcli" / "config.json"
-        assert not config_path.exists()
-
-        cfg = Config.load()
-
-        assert config_path.exists()
-        data = json.loads(config_path.read_text(encoding="utf-8"))
-        assert "api_key" in data
-        assert data["model"] == "deepseek-v4-flash"
+        Config.load()
+        data = json.loads((fake_home / ".loongcli" / "config.json").read_text(encoding="utf-8"))
+        assert data["providers"] == {} and data["roles"] == {}
+        assert not any(k in data for k in LEGACY_TOP_LEVEL_KEYS)
 
     def test_does_not_overwrite_existing(self, tmp_path, monkeypatch):
         fake_home = tmp_path / "home"
         monkeypatch.setattr(Path, "home", lambda: fake_home)
-
-        config_dir = fake_home / ".loongcli"
-        config_dir.mkdir(parents=True)
-        config_path = config_dir / "config.json"
-        config_path.write_text(json.dumps({"api_key": "sk-existing"}), encoding="utf-8")
-
+        path = fake_home / ".loongcli" / "config.json"
+        path.parent.mkdir(parents=True)
+        original = {"providers": {"ds": DS}, "roles": {"main": MAIN}}
+        path.write_text(json.dumps(original), encoding="utf-8")
         cfg = Config.load()
-
-        assert cfg.api_key == "sk-existing"
-        data = json.loads(config_path.read_text(encoding="utf-8"))
-        assert data["api_key"] == "sk-existing"
+        assert cfg.providers["ds"].api_key == "sk-ds"
+        assert json.loads(path.read_text(encoding="utf-8")) == original
 
     def test_custom_path_skips_creation(self):
-        cfg = Config.load(path=Path("/nonexistent/config.json"))
-        assert cfg.api_key == ""
-
-    def test_default_template_is_valid_json(self):
-        from loongcli.core.config import _DEFAULT_CONFIG
-        data = json.loads(_DEFAULT_CONFIG)
-        assert isinstance(data, dict)
-        assert "api_key" in data
-        assert "mcpServers" in data
+        assert Config.load(path=Path("/nonexistent/config.json")).providers == {}
 
 
 class TestParseTokenSize:
@@ -192,27 +199,3 @@ class TestParseTokenSize:
             parse_token_size("1X")
 
 
-class TestConfigTokenSizeParsing:
-    def test_model_max_tokens_from_string(self, tmp_path):
-        p = tmp_path / "config.json"
-        p.write_text(json.dumps({
-            "api_key": "sk-test",
-            "model_max_tokens": "1M",
-        }), encoding="utf-8")
-        cfg = Config.load(path=p)
-        assert cfg.model_max_tokens == 1_000_000
-
-    def test_compact_threshold_from_string(self, tmp_path):
-        p = tmp_path / "config.json"
-        p.write_text(json.dumps({
-            "api_key": "sk-test",
-            "compact_threshold": "128k",
-        }), encoding="utf-8")
-        cfg = Config.load(path=p)
-        assert cfg.compact_threshold == 128000
-
-    def test_model_max_tokens_zero_means_auto(self, tmp_path):
-        p = tmp_path / "config.json"
-        p.write_text(json.dumps({"api_key": "sk-test"}), encoding="utf-8")
-        cfg = Config.load(path=p)
-        assert cfg.model_max_tokens == 0

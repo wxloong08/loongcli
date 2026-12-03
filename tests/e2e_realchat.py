@@ -6,7 +6,6 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from loongcli.core.config import Config
-from loongcli.core.llm import LLMClient
 from loongcli.core.agent import AgentLoop, AgentServices
 from loongcli.core.compact import Compactor
 from loongcli.core.prompts import get_system_prompt
@@ -26,15 +25,16 @@ from loongcli.core.events import (
 
 async def main():
     cfg = Config.load()
-    if not cfg.api_key:
-        print("ERROR: No API key. Set DEEPSEEK_API_KEY or ~/.loongcli/config.json")
+    if not cfg.providers:
+        print("ERROR: ~/.loongcli/config.json 没有配置 providers + roles（运行 loongcli --setup）")
         sys.exit(1)
 
-    print(f"Model: {cfg.model}")
-    print(f"Base URL: {cfg.base_url}")
+    from loongcli.core.provider import ModelRouter
+    llm = ModelRouter.from_config(cfg).client("main")
+    print(f"Model: {llm.model}")
+    print(f"Base URL: {llm.base_url}")
     print()
 
-    llm = LLMClient(api_key=cfg.api_key, model=cfg.model, base_url=cfg.base_url)
     registry = ToolRegistry()
     registry.register(ReadFileTool())
     registry.register(WriteFileTool())
@@ -44,7 +44,7 @@ async def main():
     registry.register(GrepTool())
 
     security = PermissionChecker(PermissionMode.SKIP)
-    system_prompt = get_system_prompt(model=cfg.model)
+    system_prompt = get_system_prompt(model=llm.model)
     compactor = Compactor(llm=llm, threshold=cfg.compact_threshold)
 
     agent = AgentLoop(

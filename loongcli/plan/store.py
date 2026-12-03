@@ -2,7 +2,7 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import dataclass, field, asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from loongcli.memory.conversation import _path_to_slug, _projects_root
@@ -12,6 +12,8 @@ STEP_STATUSES = ("pending", "in_progress", "completed", "skipped")
 # 常驻/重挂用的紧凑版里方案只给开头这么多字：重挂整段预算 2000 字，要先保住步骤
 APPROACH_BRIEF_CHARS = 600
 PLAN_STATUSES = ("active", "completed", "abandoned")
+# 超过这么多天没更新的活跃计划不再注入系统提示（状态不变，plan get 仍可查）——todo 28.2，2026-12-03
+STALE_PLAN_DAYS = 14
 
 
 @dataclass
@@ -196,10 +198,49 @@ class PlanStore:
         return plans
 
     def get_active_plans(self) -> list[Plan]:
-        return self.list_plans(status="active")
+        """活跃计划。步骤全部完成/跳过、却一直没被 plan complete 关掉的计划，在这里自动标为 completed 并落盘。
+
+        模型做完最后一步后会话就结束、没调 plan complete 的情况很常见，这类计划此前永远是 active，
+        每个会话都被当成「未完成的工作」注入系统提示（2026-12-03 实测 loongcli 项目里挂着 7 月的 2 个）。
+        自动关闭是安全的：步骤标 completed 时就已校验过证据，全部完成即已过证据闸。
+        """
+        active = []
+        for plan in self.list_plans(status="active"):
+            done, total = plan.progress()
+            if total and done == total:
+                plan.status = "completed"
+                self.save(plan)
+                continue
+            active.append(plan)
+        return active
+
+    def _plans_for_prompt(self) -> list[Plan]:
+        """注入系统提示的计划：活跃、近期动过、不重复。
+
+        - 超过 STALE_PLAN_DAYS 没更新的不注入（状态不改，plan get 仍查得到）——几个月前的计划不该被当成「继续推进」的工作；
+        - 标题和步骤完全相同的只注入最新一个（/goal 规划重试会重复创建同一个计划）。
+        """
+        cutoff = datetime.now(timezone.utc) - timedelta(days=STALE_PLAN_DAYS)
+        picked, seen = [], set()
+        for plan in self.get_active_plans():  # 已按修改时间从新到旧
+            try:
+                updated = datetime.fromisoformat(plan.updated_at)
+            except (TypeError, ValueError):
+                updated = None
+            if updated is not None:
+                if updated.tzinfo is None:
+                    updated = updated.replace(tzinfo=timezone.utc)
+                if updated < cutoff:
+                    continue
+            key = (plan.title, tuple(s.description for s in plan.steps))
+            if key in seen:
+                continue
+            seen.add(key)
+            picked.append(plan)
+        return picked
 
     def format_for_prompt(self, max_chars: int = 2000) -> str:
-        active = self.get_active_plans()
+        active = self._plans_for_prompt()
         if not active:
             return ""
         lines: list[str] = []

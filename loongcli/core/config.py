@@ -40,27 +40,65 @@ def parse_token_size(value: Any) -> int:
 
 @dataclass
 class ModelProfile:
+    """命名快捷方式（config.json 的 models 段）：引用 providers 里的一个 provider + 模型名 + vision。
+
+    key 和 base_url 只写在 providers 里一次，profile 不再自带（2026-12-03 todo 29：同一个 key 曾在
+    providers、顶层、profile 里各写一份；profile 缺 key 时还会沿用当前 key 发给别家端点）。
+    """
     model: str
-    api_key: str = ""
-    base_url: str = "https://api.deepseek.com"
-    max_tokens: int = 0  # 0 = auto-detect from model name
+    provider: str = ""
     # 与 role 的 vision 同义：显式声明才放图片进来（默认 False，同 role）
     vision: bool = False
+    # 读配置时发现的问题（如 profile 里直接写了 api_key/base_url），用到这个 profile 时明确报错
+    error: str = ""
 
-    def effective_api_key(self, fallback: str) -> str:
-        return self.api_key or fallback
+
+class ProfileError(ValueError):
+    """profile 无法解析：不存在、没写 provider、引用的 provider 不存在或没有 key。"""
+
+
+@dataclass(frozen=True)
+class ResolvedProfile:
+    model: str
+    api_key: str
+    base_url: str
+    vision: bool
+
+
+def resolve_profile(cfg: "Config", name: str) -> ResolvedProfile:
+    """把 profile 名解析成可直接用于 LLMClient.switch 的参数。
+
+    --profile 和 TUI 的 /model <profile> 都走这里。任何一处对不上都抛 ProfileError，
+    绝不回退到默认 provider 或当前 key——回退正是此前把 DeepSeek 的 key 发给别家端点的根源。
+    """
+    profile = cfg.get_profile(name)
+    if profile is None:
+        raise ProfileError(f"未找到 profile「{name}」（已配置：{', '.join(cfg.list_profiles()) or '无'}）")
+    if profile.error:
+        raise ProfileError(f"profile「{name}」配置有误：{profile.error}")
+    if not profile.provider:
+        raise ProfileError(f"profile「{name}」缺少 provider 字段：profile 必须引用 providers 段里的一个 provider")
+    prov = cfg.providers.get(profile.provider)
+    if prov is None:
+        raise ProfileError(f"profile「{name}」引用的 provider「{profile.provider}」不存在"
+                           f"（已配置的 provider：{', '.join(cfg.providers) or '无'}）")
+    if not prov.api_key:
+        raise ProfileError(f"provider「{profile.provider}」没有配置 api_key")
+    return ResolvedProfile(model=profile.model, api_key=prov.api_key, base_url=prov.base_url, vision=profile.vision)
+
+
+class ConfigError(ValueError):
+    """config.json 结构不合法：旧字段、provider/role 引用对不上、key 的写法冲突等。启动时直接报错退出。"""
+
+
+# 2026-12-03 起不再支持的顶层字段（todo 29.2，用户决定不做向后兼容）：模型与 key 一律写在 providers + roles 里。
+# 读到就明确报错，不静默忽略——「看着像生效、其实不生效」正是要消灭的混乱
+LEGACY_TOP_LEVEL_KEYS = ("api_key", "model", "base_url", "sub_model", "model_max_tokens", "thinking", "reasoning_effort")
 
 
 @dataclass
 class Config:
-    api_key: str = ""
-    model: str = "deepseek-v4-flash"
-    sub_model: str = ""
-    base_url: str = "https://api.deepseek.com"
-    model_max_tokens: int = 0  # 0 = auto-detect from model name
     compact_threshold: int = 0  # 0 = auto (model context - 13K summary reserve)
-    thinking: bool = True
-    reasoning_effort: str = "max"
     mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     hooks: dict[str, Any] = field(default_factory=dict)
     skill_dirs: list[str] = field(default_factory=list)
@@ -81,6 +119,14 @@ class Config:
 
     @classmethod
     def load(cls, path: Path | None = None) -> Config:
+        """读取并校验 config.json。结构不合法时抛 ConfigError（消息写明哪个字段、怎么改），不静默兜底。
+
+        结构（todo 29，2026-12-03）：
+          providers.<名字> = {base_url, api_key 或 api_key_env 二选一}
+          roles.<main|sub|utility|…> = {provider, model, thinking, reasoning_effort, context_window, vision}
+          models.<profile 名> = {provider, model, vision}   # 命名快捷方式，--profile / /model 用
+        roles.main 必填；sub、utility 缺省时沿用 main 的 provider 和模型、关思考。
+        """
         default = path is None
         path = path or Path.home() / ".loongcli" / "config.json"
         if default:
@@ -89,48 +135,57 @@ class Config:
         if path.exists():
             try:
                 file_data = json.loads(path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                pass
+            except (json.JSONDecodeError, OSError) as e:
+                # 此前静默当成空配置——坏掉的配置会被当成「首次运行」，向导再整份覆盖掉
+                raise ConfigError(f"{path} 读取失败或不是合法 JSON：{e}") from e
 
-        profiles: dict[str, ModelProfile] = {}
-        for name, pdata in file_data.get("models", {}).items():
-            profiles[name] = ModelProfile(
-                model=pdata.get("model", name),
-                api_key=pdata.get("api_key", ""),
-                base_url=pdata.get("base_url", "https://api.deepseek.com"),
-                max_tokens=_safe_token_size(pdata.get("max_tokens", 0), f"models.{name}.max_tokens"),
-                vision=bool(pdata.get("vision", False)),
-            )
+        legacy = [k for k in LEGACY_TOP_LEVEL_KEYS if k in file_data]
+        if legacy:
+            raise ConfigError(
+                f"{path} 顶层的 {', '.join(legacy)} 已不再支持：模型和 key 一律写在 providers + roles 里。"
+                "运行 loongcli --setup 可重新生成，或按 README「配置」一节手改")
 
         from loongcli.core.provider import ProviderConfig, RoleBinding
         providers: dict[str, ProviderConfig] = {}
-        for name, pdata in file_data.get("providers", {}).items():
-            providers[name] = ProviderConfig(
-                name=name,
-                api_key=pdata.get("api_key", ""),
-                base_url=pdata.get("base_url", "https://api.deepseek.com"),
-            )
+        for name, pdata in (file_data.get("providers") or {}).items():
+            providers[name] = _parse_provider(name, pdata)
 
         role_bindings: dict[str, RoleBinding] = {}
-        for name, rdata in file_data.get("roles", {}).items():
+        for name, rdata in (file_data.get("roles") or {}).items():
+            if not isinstance(rdata, dict):
+                raise ConfigError(f"roles.{name} 必须是对象")
+            prov, model = rdata.get("provider"), rdata.get("model")
+            if not prov:
+                raise ConfigError(f"roles.{name} 缺少 provider 字段")
+            if prov not in providers:
+                raise ConfigError(f"roles.{name} 引用的 provider「{prov}」不存在"
+                                  f"（已配置的 provider：{', '.join(providers) or '无'}）")
+            if not model:
+                raise ConfigError(f"roles.{name} 缺少 model 字段")
             role_bindings[name] = RoleBinding(
-                provider=rdata.get("provider", "_default"),
-                model=rdata.get("model", "deepseek-v4-flash"),
+                provider=prov,
+                model=model,
                 thinking=rdata.get("thinking", False),
                 reasoning_effort=rdata.get("reasoning_effort", "max"),
                 context_window=_safe_token_size(rdata.get("context_window", 0), f"roles.{name}.context_window"),
                 vision=rdata.get("vision", False),
             )
+        if providers and "main" not in role_bindings:
+            raise ConfigError("已配置 providers，但缺少 roles.main：主模型必须指定 provider 和 model")
+
+        profiles: dict[str, ModelProfile] = {}
+        for name, pdata in (file_data.get("models") or {}).items():
+            stray = [k for k in ("api_key", "base_url") if k in pdata]
+            profiles[name] = ModelProfile(
+                model=pdata.get("model", name),
+                provider=pdata.get("provider", ""),
+                vision=bool(pdata.get("vision", False)),
+                error=(f"profile 里不能写 {'/'.join(stray)}，请写到 providers 段，profile 用 provider 字段引用"
+                       if stray else ""),
+            )
 
         return cls(
-            api_key=os.environ.get("DEEPSEEK_API_KEY") or file_data.get("api_key", ""),
-            model=os.environ.get("DSCLI_MODEL") or file_data.get("model", "deepseek-v4-flash"),
-            sub_model=os.environ.get("DSCLI_SUB_MODEL") or file_data.get("sub_model", ""),
-            base_url=os.environ.get("DSCLI_BASE_URL") or file_data.get("base_url", "https://api.deepseek.com"),
-            model_max_tokens=_safe_token_size(file_data.get("model_max_tokens", 0), "model_max_tokens"),
             compact_threshold=_safe_token_size(file_data.get("compact_threshold", 0), "compact_threshold"),
-            thinking=file_data.get("thinking", True),
-            reasoning_effort=file_data.get("reasoning_effort", "max"),
             skill_dirs=file_data.get("skill_dirs", []),
             auto_recall=bool(file_data.get("auto_recall", False)),
             memory_reminder=bool(file_data.get("memory_reminder", True)),
@@ -149,14 +204,36 @@ class Config:
             config_path.write_text(_DEFAULT_CONFIG, encoding="utf-8")
 
 
+def _parse_provider(name: str, pdata: Any):
+    """providers.<name>：base_url 必填；key 二选一——api_key（明文写在配置里）或 api_key_env（从环境变量读）。
+
+    api_key_env 给容器、跑分这类场合用：key 只经环境变量传入，不落进配置文件（Harbor 适配器就是这样跑的）。
+    两者同时写、或 api_key_env 指向的环境变量不存在 / 为空，都明确报错。两者都不写也允许（本地模型等不需要 key 的端点）。
+    """
+    from loongcli.core.provider import ProviderConfig
+    if not isinstance(pdata, dict):
+        raise ConfigError(f"providers.{name} 必须是对象")
+    base_url = pdata.get("base_url")
+    if not base_url:
+        raise ConfigError(f"providers.{name} 缺少 base_url")
+    has_key = bool(pdata.get("api_key"))
+    env_var = pdata.get("api_key_env")
+    if has_key and env_var:
+        raise ConfigError(f"providers.{name} 不能同时写 api_key 和 api_key_env，二选一")
+    if env_var is not None:
+        if not isinstance(env_var, str) or not env_var.strip():
+            raise ConfigError(f"providers.{name}.api_key_env 必须是非空的环境变量名")
+        key = os.environ.get(env_var, "").strip()
+        if not key:
+            raise ConfigError(f"providers.{name} 指定从环境变量 {env_var} 读取 key，但该环境变量不存在或为空")
+    else:
+        key = pdata.get("api_key", "")
+    return ProviderConfig(name=name, api_key=key, base_url=base_url)
+
+
 _DEFAULT_CONFIG = json.dumps({
-    "api_key": "",
-    "model": "deepseek-v4-flash",
-    "base_url": "https://api.deepseek.com",
-    "thinking": True,
-    "reasoning_effort": "max",
-    "mcpServers": {},
-    "hooks": {},
     "providers": {},
     "roles": {},
+    "mcpServers": {},
+    "hooks": {},
 }, indent=2, ensure_ascii=False) + "\n"

@@ -10,7 +10,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.panel import Panel
 
-from loongcli.core.config import Config
+from loongcli.core.config import LEGACY_TOP_LEVEL_KEYS, Config, ConfigError, ProfileError, resolve_profile
 from loongcli.core.agent import AgentLoop, AgentServices
 from loongcli.core.compact import Compactor
 from loongcli.core.prompts import get_system_prompt
@@ -237,7 +237,8 @@ def _onboarding(console: Console, cfg: Config) -> Config:
     """首次运行 / --setup 的配置向导，写出 providers+roles 规范结构。
 
     设计取向：DeepSeek-first——回车到底即用；第二供应商（如视觉模型）是可选支线
-    不是必答题。同时写遗留顶层字段（api_key/base_url/model）兼容无 roles 的回退路径。
+    不是必答题。只写 providers + roles（2026-12-03 起不再写顶层 api_key/base_url/model），
+    并顺手删掉旧配置里遗留的顶层字段——--setup 因此也是旧配置的迁移入口。
     """
     config_path = Path.home() / ".loongcli" / "config.json"
 
@@ -330,10 +331,8 @@ def _onboarding(console: Console, cfg: Config) -> Config:
         data = {}
     data["providers"] = {**data.get("providers", {}), **providers}
     data["roles"] = {**data.get("roles", {}), **roles}
-    # 遗留顶层字段：无 roles 配置时 ModelRouter 用它们构建 _default 回退
-    data["api_key"] = api_key
-    data["base_url"] = base_url
-    data["model"] = model
+    for k in LEGACY_TOP_LEVEL_KEYS:  # 旧版顶层字段已不再支持，留着会让 Config.load 报错
+        data.pop(k, None)
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(
         json.dumps(data, indent=2, ensure_ascii=False) + "\n",
@@ -347,20 +346,26 @@ def _onboarding(console: Console, cfg: Config) -> Config:
         summary += f"   vision: {roles['vision']['provider']}:{roles['vision']['model']}"
     console.print(summary)
 
-    return Config.load()
+    try:
+        return Config.load()
+    except ConfigError as e:  # 向导只管 providers/roles，配置里别处仍有问题时照样报出来
+        console.print(f"[red]配置已写入，但仍有问题：{e}[/red]")
+        return Config()
 
 
-def _apply_profile(llm, profile, fallback_key: str) -> str:
+def _apply_profile(llm, cfg: Config, name: str) -> str:
     """把主模型切到 --profile 指定的模型；返回错误信息，成功返回空串。
 
+    profile 一律经 resolve_profile 解析：key 和 base_url 只从它引用的 provider 取，对不上就明确报错，
+    不回退到当前 key（回退会把主供应商的 key 发给别家端点，todo 29）。
     必须走 LLMClient.switch()：只改 model/client 会让 provider 类型、base_url、vision 停在主角色上，
     发给别家的请求会带着 DeepSeek 专有参数（extra_body.thinking、effort=max）——2026-12-01 接 Gemini 时发现。
     """
-    key = profile.effective_api_key(fallback_key)
-    # switch() 在 key 为空时沿用当前 key；跨端点时那就是把主供应商的 key 发给别家，必须拦下
-    if not key and profile.base_url.rstrip("/") != llm.base_url.rstrip("/"):
-        return f"profile 未配置 api_key，且端点与主模型不同（{profile.base_url}）"
-    llm.switch(profile.model, api_key=key or None, base_url=profile.base_url, vision=profile.vision)
+    try:
+        p = resolve_profile(cfg, name)
+    except ProfileError as e:
+        return str(e)
+    llm.switch(p.model, api_key=p.api_key, base_url=p.base_url, vision=p.vision)
     return ""
 
 
@@ -373,7 +378,16 @@ async def _async_main():
         from loongcli.migrate_cc import run_migration
         sys.exit(run_migration(console))
 
-    cfg = Config.load()
+    # --setup 强制重跑向导；否则仅在完全未配置时首跑触发
+    setup_requested = getattr(args, "setup", False)
+    try:
+        cfg = Config.load()
+    except ConfigError as e:
+        # 配置不合法：明确报错退出。唯一例外是 --setup——向导重写配置（顺带清掉旧字段），不需要先读通旧的
+        if not setup_requested:
+            console.print(f"[red]配置有误：{e}[/red]")
+            sys.exit(1)
+        cfg = Config()
 
     prompt = _build_prompt(args)
     # --image 也触发非交互模式（哪怕没有文本 prompt，只发图也走一次性问答）
@@ -381,19 +395,17 @@ async def _async_main():
     if noninteractive and prompt is None:
         prompt = ""
 
-    # --setup 强制重跑向导；否则仅在完全未配置时首跑触发
-    setup_requested = getattr(args, "setup", False)
     if setup_requested:
         if not sys.stdin.isatty():
             console.print("[red]--setup 需要交互式终端[/red]")
             sys.exit(1)
         cfg = _onboarding(console, cfg)
 
-    if not cfg.api_key and not cfg.providers:
+    if not cfg.providers:
         if sys.stdin.isatty() and not noninteractive and not setup_requested:
             cfg = _onboarding(console, cfg)
-        if not cfg.api_key and not cfg.providers:
-            console.print("[red]未配置 API Key[/red]，请编辑 ~/.loongcli/config.json 或设置 DEEPSEEK_API_KEY 环境变量")
+        if not cfg.providers:
+            console.print("[red]未配置模型供应商[/red]：运行 loongcli --setup，或按 README「配置」一节编辑 ~/.loongcli/config.json")
             sys.exit(1)
 
     router = ModelRouter.from_config(cfg)
@@ -405,11 +417,7 @@ async def _async_main():
     sub_llm = router.client("sub")
 
     if args.profile:
-        profile = cfg.get_profile(args.profile)
-        if not profile:
-            console.print(f"[red]未找到 profile: {args.profile}[/red]")
-            sys.exit(1)
-        err = _apply_profile(llm, profile, cfg.api_key)
+        err = _apply_profile(llm, cfg, args.profile)
         if err:
             console.print(f"[red]{err}[/red]")
             sys.exit(1)
@@ -479,6 +487,10 @@ async def _async_main():
     plan_store = PlanStore(project_dir=Path.cwd())
     plan_tool = PlanTool(plan_store)
     registry.register(plan_tool)
+    # 联网搜索 / 读网页：DeepSeek Search & Fetch，key 复用 providers.deepseek；没配 deepseek 就不注册（todo 32）
+    from loongcli.tools.web_search import build_web_tools
+    for web_tool in build_web_tools(cfg.providers):
+        registry.register(web_tool)
 
     mcp = MCPManager(servers=cfg.mcp_servers)
     mcp_status = ""
@@ -557,7 +569,7 @@ async def _async_main():
     session_memory_index = memory.get_index(max_bytes=25_000)
 
     # 系统提示词的模型身份必须用实际生效的 main client（roles.main），
-    # 顶层 cfg.model 只是无 roles 配置时的回退字段——读它会把身份告诉错（如 qwen 被告知自己是 deepseek）。
+    # 身份按实际在用的 llm.model 告诉模型（曾读顶层 cfg.model，会把身份说错，如 qwen 被告知自己是 deepseek；该字段已于 2026-12-03 删除）
     system_prompt = get_system_prompt(model=llm.model, memory=memory, mcp=mcp, plan_store=plan_store,
                                       skills=skill_registry, git_ctx=session_git_ctx,
                                       plan_text=session_plan_text, memory_index=session_memory_index)

@@ -12,6 +12,7 @@ import asyncio
 from pathlib import Path
 
 from loongcli.core.config import Config
+from loongcli.core.provider import ModelRouter
 from loongcli.core.llm import LLMClient
 from loongcli.memory.markdown_store import MarkdownMemoryStore
 from loongcli.memory.recall_engine import RecallEngine
@@ -46,13 +47,12 @@ async def _run_case(engine: RecallEngine, query: str) -> list[str]:
 
 async def main() -> None:
     cfg = Config.load()
-    if not cfg.api_key:
+    if not cfg.providers:
         print("no api_key in ~/.loongcli/config.json"); return
 
     store = MarkdownMemoryStore(base_dir=Path.home() / ".loongcli" / "memory")
     total = len(store.list_all())
-    llm = LLMClient(api_key=cfg.api_key, model="deepseek-v4-flash",
-                    base_url=cfg.base_url, thinking=False)
+    llm = ModelRouter.from_config(cfg).client("utility")
     engine = RecallEngine(memory=store, llm=llm)
 
     print(f"store: {total} memories  model: deepseek-v4-flash (utility)\n")

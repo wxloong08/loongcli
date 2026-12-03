@@ -5,6 +5,7 @@ import shlex
 import subprocess
 from enum import Enum
 from pathlib import Path
+from urllib.parse import urlparse
 
 from loongcli.core.subproc import isolated_console_kwargs
 
@@ -345,6 +346,15 @@ def _write_pattern(path: str) -> str:
     return f"write:{parent}"
 
 
+def _fetch_key(url: str) -> str | None:
+    """web_fetch 的会话白名单 key：按主机名（小写，不含端口），取不到主机名返回 None（每次都确认）。"""
+    try:
+        host = (urlparse((url or "").strip()).hostname or "").lower()
+    except ValueError:
+        host = ""
+    return f"fetch:{host}" if host else None
+
+
 class PermissionChecker:
     def __init__(
         self,
@@ -397,6 +407,9 @@ class PermissionChecker:
         if tool_name == "read_file":
             return self._check_file_read(args.get("path", ""))
 
+        if tool_name == "web_fetch":
+            return self._check_web_fetch(args.get("url", ""))
+
         if is_mcp:
             if self.mode == PermissionMode.SKIP:
                 return Decision.ALLOW, ""
@@ -410,6 +423,18 @@ class PermissionChecker:
             return Decision.CONFIRM, "MCP 外部工具"
 
         return Decision.ALLOW, ""
+
+    def _check_web_fetch(self, url: str) -> tuple[Decision, str]:
+        """web_fetch 按域名确认：URL 会原样发给 DeepSeek 服务端去抓，被注入的模型可以把
+        机密拼进查询串带出去（和 shell 里 curl 同一风险，curl 要确认，这里也要）。
+        批准一次后本会话内同域名不再询问；web_search 只发搜索词，不在此列。"""
+        if self.mode == PermissionMode.SKIP:
+            return Decision.ALLOW, ""
+        key = _fetch_key(url)
+        if key and key in self._session_allowed:
+            return Decision.ALLOW, ""
+        host = key.split(":", 1)[1] if key else "无法识别域名"
+        return Decision.CONFIRM, f"读取外部网页（{host}）：URL 会发给 DeepSeek 服务端抓取"
 
     def _check_shell(self, command: str) -> tuple[Decision, str]:
         for pattern, reason in CATASTROPHIC_PATTERNS:
@@ -530,6 +555,8 @@ class PermissionChecker:
                 if pattern.search(path):
                     return None
             return _write_pattern(path)
+        if tool_name == "web_fetch":
+            return _fetch_key(args.get("url", ""))
         # MCP 由调用方显式告知（工具实例的 is_mcp），不再按名字前缀猜——
         # 真实 MCP 工具名形如 server__tool，永不以 "mcp_" 开头。key 与
         # check_tool 的 is_mcp 分支保持一致，批准才能被正确记住。

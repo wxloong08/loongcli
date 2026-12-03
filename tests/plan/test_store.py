@@ -227,3 +227,59 @@ def test_closure_problems():
     assert "步骤 2 判据 2 没有证据" in problems[0]    # 对外编号从 1 起
     assert "步骤 3 标了跳过但没写理由" in problems[1]
     assert "步骤 4 未完成" in problems[2]
+
+
+# ── 活跃计划注入的清理（todo 28.2 第 1 项，2026-12-03）──
+# 实测 loongcli 项目每个会话都注入 4 个 7 月的过时计划：2 个步骤全完成却一直是 active，2 个是同一任务重复创建
+
+
+def _save_with_age(store, plan, days_ago: float):
+    """save() 会把 updated_at 刷成现在，这里写完再改回去，模拟很久没动过的计划。"""
+    from datetime import datetime, timedelta, timezone
+    import json
+    store.save(plan)
+    path = store._path(plan.id)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["updated_at"] = (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def _two_steps(title, statuses=("pending", "pending")):
+    return Plan(title=title, steps=[PlanStep(index=i, description=f"{title} 第 {i + 1} 步", status=st)
+                                    for i, st in enumerate(statuses)])
+
+
+def test_finished_active_plan_is_auto_completed(store):
+    done = _two_steps("统计行数", ("completed", "skipped"))
+    store.save(done)
+    assert store.get_active_plans() == []
+    assert store.load(done.id).status == "completed"  # 落盘了，不只是这次不显示
+    assert store.format_for_prompt() == ""
+
+
+def test_empty_plan_is_not_auto_completed(store):
+    """没有步骤的计划不算「全部完成」。"""
+    empty = Plan(title="空计划")
+    store.save(empty)
+    assert [p.id for p in store.get_active_plans()] == [empty.id]
+
+
+def test_stale_plan_not_injected_but_still_active(store):
+    old = _two_steps("五个月前的计划")
+    _save_with_age(store, old, days_ago=150)
+    fresh = _two_steps("今天的计划")
+    store.save(fresh)
+    text = store.format_for_prompt()
+    assert "今天的计划" in text and "五个月前的计划" not in text
+    # 不改状态：plan get 仍能查到，不丢东西
+    assert {p.id for p in store.get_active_plans()} == {old.id, fresh.id}
+
+
+def test_duplicate_active_plans_injected_once(store):
+    a = _two_steps("统计 loongcli 行数")
+    _save_with_age(store, a, days_ago=1)
+    b = _two_steps("统计 loongcli 行数")
+    store.save(b)
+    text = store.format_for_prompt()
+    assert text.count("完成，id ") == 1  # 每个计划的标题行带一次「完成，id」
+    assert b.id in text  # 留最新那个

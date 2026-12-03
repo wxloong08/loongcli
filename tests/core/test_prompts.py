@@ -58,11 +58,13 @@ def test_prompt_includes_memory():
     assert "记忆索引" in prompt
 
 
-def test_prompt_includes_mcp():
+def test_prompt_does_not_duplicate_mcp_tool_descriptions():
+    """MCP 工具的描述已在工具定义里，系统提示不再另列一遍（todo 28.2 去重）；通用用法一节仍在。"""
     mcp = MagicMock()
-    mcp.get_tool_descriptions.return_value = "MCP: searxng tools available"
+    mcp.get_tool_descriptions.return_value = "MCP 工具：\n- **searxng__url_read**: 读网页"
     prompt = get_system_prompt(model="deepseek-v4-flash", mcp=mcp)
-    assert "searxng" in prompt
+    assert "searxng__url_read" not in prompt
+    assert "# 外部工具（MCP）" in prompt
 
 
 def test_prompt_includes_skills_listing():
@@ -93,7 +95,7 @@ def test_prompt_skills_section_position():
     skills.build_listing.return_value = "- debug: 调试工作流\n- tdd: 测试驱动开发"
     prompt = get_system_prompt(model="deepseek-v4-flash", memory=memory, mcp=mcp, skills=skills,
                                git_ctx=_CLEAN_GIT)
-    assert prompt.index("searxng") < prompt.index("# 可用技能") < prompt.index("记忆索引")
+    assert prompt.index("# 可用技能") < prompt.index("记忆索引")
 
 
 def test_prompt_no_memory_when_empty():
@@ -175,7 +177,20 @@ def test_prompt_plan_usage():
     assert "计划（Plan）使用" in prompt
     assert "步骤粒度" in prompt
     assert "plan(complete)" in prompt
-    assert "step_output" in prompt
+
+
+def test_plan_field_rules_live_in_tool_schema_not_prompt():
+    """判据、证据、跳过理由的逐字段写法只写在 plan 工具的参数说明里，系统提示只指过去（todo 28.2 去重）。"""
+    from loongcli.tools.plan_tool import PlanTool
+    props = PlanTool.parameters["properties"]
+    crit = props["steps"]["items"]["properties"]["criteria"]["description"]
+    assert "用户回复验收通过" in crit                       # 用户验收的写法
+    assert "不能拿相邻的事实充数" in props["evidence"]["items"]["properties"]["text"]["description"]
+    assert "跳过理由" in props["step_output"]["description"]
+    section = get_system_prompt(model="deepseek-v4-flash").split("# 计划（Plan）使用", 1)[1].split("\n# ", 1)[0]
+    for dup in ("用户回复验收通过", "不能拿相邻的事实充数", "step_output"):
+        assert dup not in section, f"「{dup}」又在系统提示里重复了一遍"
+    assert "criteria 字段" in section and "evidence 字段" in section  # 指向字段说明
 
 
 # ── 会话级快照族：前缀缓存的承重不变量 ────────────

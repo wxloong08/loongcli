@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import random
 import sys
 import tempfile
@@ -85,9 +84,10 @@ def build_project(root: Path):
 
 
 def load_llm():
-    from loongcli.core.llm import LLMClient
-    cfg = json.loads((Path.home() / ".loongcli" / "config.json").read_text(encoding="utf-8"))
-    return LLMClient(api_key=cfg["api_key"], base_url=cfg["base_url"], model=cfg["model"])
+    from loongcli.core.config import Config
+    from loongcli.core.provider import ModelRouter
+    _main = ModelRouter.from_config(Config.load()).client("main")  # 配置只认 providers + roles（todo 29）
+    return _main
 
 
 async def run_once(turns: int, threshold: int, reinject: bool) -> dict:

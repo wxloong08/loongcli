@@ -1,7 +1,7 @@
 import pytest
 from loongcli.core.provider import (
     ProviderConfig, RoleBinding, ModelRouter, context_window,
-    DEFAULT_CONTEXT_WINDOW, DEFAULT_ROLES,
+    DEFAULT_CONTEXT_WINDOW,
 )
 
 
@@ -52,7 +52,11 @@ class TestModelRouter:
         providers = {
             "_default": ProviderConfig(name="_default", api_key="sk-test", base_url="https://api.deepseek.com"),
         }
-        roles = dict(DEFAULT_ROLES)
+        roles = {  # 测试用默认角色（provider 名沿用 "_default" 只是个名字，产品里已无兜底语义）
+            "main": RoleBinding(provider="_default", model="deepseek-v4-flash", thinking=True, reasoning_effort="max"),
+            "sub": RoleBinding(provider="_default", model="deepseek-v4-flash"),
+            "utility": RoleBinding(provider="_default", model="deepseek-v4-flash"),
+        }
         roles.update(role_overrides)
         return ModelRouter(providers=providers, roles=roles)
 
@@ -130,43 +134,37 @@ class TestMultiProvider:
 
 
 class TestFromConfig:
-    def test_backward_compat_no_providers(self):
-        from loongcli.core.config import Config
-        cfg = Config(
-            api_key="sk-test",
-            model="deepseek-v4-pro",
-            sub_model="deepseek-v4-flash",
-            thinking=True,
-            reasoning_effort="high",
-        )
-        router = ModelRouter.from_config(cfg)
-        main = router.client("main")
-        sub = router.client("sub")
-        utility = router.client("utility")
+    """2026-12-03 todo 29.2：不再有顶层字段拼出来的 _default provider；sub、utility 缺省时复制 main、关思考。"""
 
-        assert main.model == "deepseek-v4-pro"
-        assert main.thinking is True
-        assert main.reasoning_effort == "high"
-        assert sub.model == "deepseek-v4-flash"
-        assert utility.model == "deepseek-v4-flash"
+    def _cfg(self, **roles):
+        from loongcli.core.config import Config
+        return Config(
+            providers={"ds": ProviderConfig(name="ds", api_key="sk-ds", base_url="https://api.deepseek.com")},
+            role_bindings=roles,
+        )
 
     def test_with_providers_and_roles(self):
-        from loongcli.core.config import Config
-        from loongcli.core.provider import ProviderConfig, RoleBinding
-
-        cfg = Config(
-            api_key="sk-fallback",
-            providers={
-                "ds": ProviderConfig(name="ds", api_key="sk-ds", base_url="https://api.deepseek.com"),
-            },
-            role_bindings={
-                "main": RoleBinding(provider="ds", model="deepseek-v4-pro", thinking=True),
-                "utility": RoleBinding(provider="ds", model="deepseek-v4-flash"),
-            },
-        )
-        router = ModelRouter.from_config(cfg)
+        router = ModelRouter.from_config(self._cfg(
+            main=RoleBinding(provider="ds", model="deepseek-v4-pro", thinking=True),
+            utility=RoleBinding(provider="ds", model="deepseek-flash"),
+        ))
         assert router.client("main").model == "deepseek-v4-pro"
-        assert router.client("utility").model == "deepseek-v4-flash"
+        assert router.client("utility").model == "deepseek-flash"
+
+    def test_sub_and_utility_default_to_main_without_thinking(self):
+        router = ModelRouter.from_config(self._cfg(
+            main=RoleBinding(provider="ds", model="deepseek-flash", thinking=True, reasoning_effort="max", vision=True),
+        ))
+        for role in ("sub", "utility"):
+            c = router.client(role)
+            assert (c.model, c.thinking, c._api_key) == ("deepseek-flash", False, "sk-ds")
+        assert router.client("main").thinking is True
+
+    def test_no_default_provider_fallback(self):
+        """没有 main 时直接报错，不再拿顶层字段拼一个 _default 出来。"""
+        router = ModelRouter.from_config(self._cfg())
+        with pytest.raises(ValueError, match="roles.main"):
+            router.client("main")
 
 
 def test_current_model_names_get_real_context_window():

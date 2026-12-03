@@ -176,17 +176,16 @@ class Tui:
         (home / ".loongcli").mkdir(parents=True)
         self.cwd.mkdir()
         (self.root / "local").mkdir()
-        cfg = {"api_key": "fake", "model": "fake-model", "base_url": llm.base_url, "thinking": False,
-               "mcpServers": {}, "hooks": {}, "providers": {}, "roles": {}, **(config_extra or {})}
+        cfg = {"providers": {"fake": {"api_key": "fake", "base_url": llm.base_url}},
+               "roles": {"main": {"provider": "fake", "model": "fake-model", "thinking": False}},
+               "mcpServers": {}, "hooks": {}, **(config_extra or {})}
         (home / ".loongcli" / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         for name, content in (files or {}).items():
             (self.cwd / name).write_text(content, encoding="utf-8")
 
         env = dict(os.environ)
         env.update(USERPROFILE=str(home), HOME=str(home), LOCALAPPDATA=str(self.root / "local"),
-                   DSCLI_BASE_URL=llm.base_url, PYTHONIOENCODING="utf-8")
-        for k in ("DEEPSEEK_API_KEY", "DSCLI_MODEL", "DSCLI_SUB_MODEL"):
-            env.pop(k, None)
+                   PYTHONIOENCODING="utf-8")
         self.rows, self.cols = rows, cols
         self.screen = pyte.HistoryScreen(cols, rows, history=20000)
         self.stream = pyte.Stream(self.screen)
