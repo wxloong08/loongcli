@@ -57,6 +57,19 @@ def strip_memory_reminder(text: str) -> str:
     return text[: -len(MEMORY_REMINDER)] if isinstance(text, str) and text.endswith(MEMORY_REMINDER) else text
 
 
+# 提醒行的开头几个字：会话标题是截断过的（换行变空格、只留 60 字），整句提醒匹配不上，按开头定位
+_REMINDER_HEAD = MEMORY_REMINDER.strip()[:6]
+
+
+def strip_reminder_from_title(title: str) -> str:
+    """会话标题里去掉提醒行的残片（2026-12-06 发现：会话列表标题都带着「（回答前对照系统提示里的记忆索引…」）。
+    新会话在 save 时就去掉了；这个给磁盘上已有的旧标题用。"""
+    if not isinstance(title, str):
+        return title
+    i = title.find(_REMINDER_HEAD)
+    return title[:i].rstrip() if i > 0 else title
+
+
 def message_text(msg: dict) -> str:
     """提取一条消息的纯文本，兼容 str content 和多模态 list content。
 

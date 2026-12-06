@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from loongcli.core.messages import message_text
+from loongcli.core.messages import message_text, strip_memory_reminder, strip_reminder_from_title
 
 
 def _path_to_slug(project_dir: Path) -> str:
@@ -118,6 +118,7 @@ def list_project_sessions(slug: str, limit: int = 50, projects_root: Path | None
             data = json.loads(f.read_text(encoding="utf-8"))
             meta = dict(data["meta"])
             meta["file_size"] = f.stat().st_size
+            meta["title"] = strip_reminder_from_title(meta.get("title", ""))   # 旧会话的标题里带着提醒残片
             sessions.append(meta)
         except (json.JSONDecodeError, KeyError, OSError):
             continue
@@ -132,9 +133,13 @@ def load_session(slug: str, session_id: str, projects_root: Path | None = None) 
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
+    meta = data.get("meta") if isinstance(data, dict) else None
+    if isinstance(meta, dict):
+        meta["title"] = strip_reminder_from_title(meta.get("title", ""))   # web 会话详情的标题，同列表
+    return data
 
 
 class ConversationStore:
@@ -199,7 +204,8 @@ class ConversationStore:
             for m in messages:
                 if m.get("role") == "user":
                     # content 可能是多模态 list，经 message_text 取纯文本作标题
-                    text = message_text(m)
+                    # 先去掉记忆提醒行再截标题：提醒是每条用户消息末尾自动加的，不是用户写的（截断后整句匹配不上）
+                    text = strip_memory_reminder(message_text(m))
                     self._meta["title"] = text.replace("\n", " ").strip()[:60]
                     break
 
@@ -284,6 +290,7 @@ class ConversationStore:
                 data = json.loads(f.read_text(encoding="utf-8"))
                 meta = data["meta"]
                 meta["file_size"] = f.stat().st_size
+                meta["title"] = strip_reminder_from_title(meta.get("title", ""))   # 旧会话的标题里带着提醒残片
                 sessions.append(meta)
             except (json.JSONDecodeError, KeyError):
                 continue
