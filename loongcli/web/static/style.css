@@ -222,6 +222,10 @@ body {
   user-select: none;
 }
 
+.brand-glyph svg {
+  display: block;
+}
+
 .brand-name {
   grid-column: 2;
   grid-row: 1;
@@ -1276,6 +1280,12 @@ input[readonly]:focus {
     height: 30px;
     border-radius: 8px;
     font-size: 15px;
+  }
+
+  /* 手机端方块只有 30px，标志按比例缩到 19px */
+  .brand-glyph svg {
+    width: 19px;
+    height: 19px;
   }
 
   .brand-name {
