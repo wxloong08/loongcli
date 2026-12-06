@@ -630,6 +630,8 @@ def guard_model_picker(llm: FakeLLM, t: Tui):
     t.type("neon")
     # 过滤后主模型那一项（默认（roles.main））不在列表里；不能用 fake-model 判断——底部状态行也有它
     t.wait_for(lambda: "gemini-4-neon" in t.text() and "默认（roles.main）" not in t.text(), 5, "按 neon 过滤")
+    # 选择器自带搜索光标「█」，终端光标不能再挂在页脚末尾（用户 2026-12-06 真机看到「…再回来切换|」）
+    t.wait_for(lambda: t.screen.cursor.hidden, 3, "选择器打开时终端光标隐藏")
     for _ in range(3):
         t.send(right)
     t.wait_for("[xhigh]", 5, "档位到 xhigh")
@@ -639,6 +641,7 @@ def guard_model_picker(llm: FakeLLM, t: Tui):
     t.wait_for("已切换到", 10, "切换完成")
     screen = t.text()
     assert "gemini-4-neon" in screen and "思考 xhigh" in screen, "没有切到 gemini-4-neon / xhigh"
+    t.wait_for(lambda: not t.screen.cursor.hidden, 5, "选择器关闭后输入框光标恢复")
 
 
 guard_model_picker.config_extra = {"models": {"neon": {"provider": "fake", "model": "gemini-4-neon"},

@@ -154,6 +154,10 @@ class ConversationStore:
     ):
         self.base_dir = base_dir or _project_sessions_dir(project_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        if base_dir is None:
+            # slug 不可逆（vps-picker 和 vps\picker 同名），在项目目录旁记下真实路径，/web 据此显示项目名
+            from loongcli.memory.project_index import write_project_file
+            write_project_file(self.base_dir.parent, (project_dir or Path.cwd()).resolve())
         # session_id 可注入：子任务 trace 以 task_id 为文件名，与 TaskManager 对齐
         self.session_id = session_id or uuid.uuid4().hex[:12]
         self._meta: dict[str, Any] = {

@@ -271,6 +271,11 @@ class InputBar:
             input=input,
             output=output,
         )
+        # /model 选择器画在提示文字里、自带搜索光标「█」；真实输入行（空）仍接在它最后一行后面，
+        # 终端光标就挂在页脚末尾。选择器打开时把输入窗口的光标藏掉（选项框 / 提问框可能要打字，不藏）
+        for window in self.session.layout.find_all_windows():
+            if getattr(window.content, "buffer", None) is self.session.default_buffer:
+                window.always_hide_cursor = picking
         self.session.app.ttimeoutlen = 0.05
         # 多键绑定的等待：Esc 后 0.05 秒内没跟 v（Alt+V）就当单按 Esc。默认 1 秒——Esc 中断会慢一拍
         self.session.app.timeoutlen = 0.05

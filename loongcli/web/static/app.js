@@ -53,10 +53,11 @@ function fmtSize(n) {
   return `${(n / 1048576).toFixed(1)}MB`;
 }
 
-function shortSlug(slug) {
-  // "D-HKUDS-loongcli" → "loongcli"，太短就显示原样
-  const parts = slug.split("-").filter(Boolean);
-  return parts.length > 1 ? parts[parts.length - 1] : slug;
+// slug → 下拉标签（后端按真实路径算的最短唯一尾部，如 vps-picker、a2/q17）；会话列表加载时填充
+const projectLabels = {};
+
+function projectLabel(slug) {
+  return projectLabels[slug] || slug;
 }
 
 function toast(msg, isError = false) {
@@ -107,24 +108,36 @@ async function renderSessionList() {
   try { data = await api("/api/projects"); }
   catch (e) { stage.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
 
+  // 后端已排好序：当前项目 → 主组（按最近活动）→「评测 / 临时 / 已删除」组
   const projects = data.projects;
+  projects.forEach(p => { projectLabels[p.slug] = p.label; });
+  const main = projects.filter(p => p.group === "main");
+  const other = projects.filter(p => p.group !== "main");
+  const mainSlugs = main.map(p => p.slug);
+  // 记住的选择只在主组里才恢复：落进下面那组（如一次性评测目录）就退回当前项目 / 主组第一个
   const saved = localStorage.getItem("loong.project");
-  const slugs = projects.map(p => p.slug);
-  const selected = slugs.includes(saved) ? saved
-    : slugs.includes(data.current) ? data.current
-    : slugs[0];
+  const selected = mainSlugs.includes(saved) ? saved
+    : mainSlugs.includes(data.current) ? data.current
+    : (main[0] || projects[0] || {}).slug;
 
-  const options = projects.map(p =>
-    `<option value="${esc(p.slug)}"${p.slug === selected ? " selected" : ""}>` +
-    `${esc(shortSlug(p.slug))} (${p.session_count})</option>`).join("");
+  const REASON = { missing: "目录已删除", temp: "临时目录", batch: "批量评测" };
+  const option = p => {
+    const tip = (p.path || p.slug) + (p.reason ? ` · ${REASON[p.reason]}` : "");
+    const cur = p.slug === data.current ? "（当前）" : "";
+    return `<option value="${esc(p.slug)}" title="${esc(tip)}" data-path="${esc(p.path || "")}"` +
+      `${p.slug === selected ? " selected" : ""}>${esc(p.label)}${cur} (${p.session_count})</option>`;
+  };
+  const options = main.map(option).join("") + (other.length
+    ? `<optgroup label="评测 / 临时 / 已删除（${other.length}）">${other.map(option).join("")}</optgroup>` : "");
+  const tipOf = slug => { const p = projects.find(x => x.slug === slug); return p ? (p.path || p.slug) : "选择项目"; };
 
   stage.innerHTML = `
     <div class="page-head">
       <div class="page-title">会话<span class="en">SESSIONS</span></div>
-      <div class="page-sub">历史会话只读浏览 · ${projects.length} 个项目</div>
+      <div class="page-sub">历史会话只读浏览 · ${main.length} 个项目${other.length ? `（另有 ${other.length} 个评测 / 临时 / 已删除）` : ""}</div>
     </div>
     <div class="toolbar">
-      <select id="project-select" title="选择项目">${options}</select>
+      <select id="project-select" title="${esc(tipOf(selected))}">${options}</select>
       <input type="text" id="session-search" placeholder="⌕ 搜索标题…">
     </div>
     <div class="card-list" id="session-list"><div class="empty">加载中…</div></div>`;
@@ -168,6 +181,7 @@ async function renderSessionList() {
   const sel = document.getElementById("project-select");
   sel.addEventListener("change", () => {
     localStorage.setItem("loong.project", sel.value);
+    sel.title = tipOf(sel.value);
     loadSessions(sel.value);
   });
   document.getElementById("session-search").addEventListener("input", renderList);
@@ -288,7 +302,7 @@ async function renderSessionDetail(slug, id) {
   const archived = Array.isArray(data.archived_segments) ? data.archived_segments : [];
 
   stage.innerHTML = `
-    <div class="crumb"><a href="#/sessions">会话</a> / ${esc(shortSlug(slug))} / ${esc(id)}</div>
+    <div class="crumb"><a href="#/sessions">会话</a> / ${esc(projectLabel(slug))} / ${esc(id)}</div>
     <div class="page-head">
       <div class="page-title">${esc(meta.title || "(无标题)")}</div>
     </div>
