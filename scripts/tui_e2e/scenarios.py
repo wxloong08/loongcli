@@ -618,6 +618,33 @@ def guard_exit_farewell(llm: FakeLLM, t: Tui):
     t.wait_for(lambda: not t.proc.isalive(), 20, "进程退出")
 
 
+def guard_model_picker(llm: FakeLLM, t: Tui):
+    """/model 选择器（todo 37）：打开 → 输入 neon 过滤 → → 三下到 xhigh → 回车，确认切到 gemini-4-neon 且思考为 xhigh。
+    主模型 thinking=False（off）：切到关不了思考的 Gemini 4 时先就近吸附到 low，再往右三档到 xhigh。"""
+    right = "\x1b[C"
+    start(t)
+    t.type("/model")
+    t.send(ENTER)
+    t.wait_for("切换模型", 10, "选择器打开")
+    t.wait_for("(current)", 5, "当前模型标记")
+    t.type("neon")
+    # 过滤后主模型那一项（默认（roles.main））不在列表里；不能用 fake-model 判断——底部状态行也有它
+    t.wait_for(lambda: "gemini-4-neon" in t.text() and "默认（roles.main）" not in t.text(), 5, "按 neon 过滤")
+    for _ in range(3):
+        t.send(right)
+    t.wait_for("[xhigh]", 5, "档位到 xhigh")
+    OUT.mkdir(exist_ok=True)
+    (OUT / "guard_model_picker.screen.txt").write_text(t.text(), encoding="utf-8")   # 选择器屏幕快照，人工比对布局
+    t.send(ENTER)
+    t.wait_for("已切换到", 10, "切换完成")
+    screen = t.text()
+    assert "gemini-4-neon" in screen and "思考 xhigh" in screen, "没有切到 gemini-4-neon / xhigh"
+
+
+guard_model_picker.config_extra = {"models": {"neon": {"provider": "fake", "model": "gemini-4-neon"},
+                                              "carbon": {"provider": "fake", "model": "gemini-4-carbon"}}}
+
+
 SCENARIOS = {name: fn for name, fn in list(globals().items())
              if name.startswith(("bug_", "guard_", "metric_")) and callable(fn)}
 
@@ -627,7 +654,7 @@ def run(names: list[str]) -> int:
     failed = 0
     for name in names:
         llm = FakeLLM()
-        t = Tui(llm, files={"a.txt": "hello\n"})
+        t = Tui(llm, files={"a.txt": "hello\n"}, config_extra=getattr(SCENARIOS[name], "config_extra", None))
         t0 = time.monotonic()
         try:
             SCENARIOS[name](llm, t)

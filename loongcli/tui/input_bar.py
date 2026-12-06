@@ -152,6 +152,7 @@ class InputBar:
         self._renderable = None         # 动态区：Rich 可渲染对象（StreamView 的正文尾部 / 转圈状态），每次刷新重新渲染
         self._ask: tuple[str, asyncio.Future] | None = None    # 文字提问：(问题, future)
         self._choice: dict | None = None          # 选项对话框：title / options / selected / future
+        self._picker = None                       # /model 选择器：(ModelPicker, future)，见 pick_model
         self._ask_draft: Document | None = None   # 提问前输入框里的草稿，回答完放回去
         self._loop: asyncio.AbstractEventLoop | None = None
         self._pending: list[str] = []             # 待打印到输入框上方的文字（write 合批）
@@ -218,6 +219,39 @@ class InputBar:
         def _(event):
             text = event.current_buffer.text if self._editing_choice() else ""
             self._resolve_choice((self._choice["selected"], text))
+
+        # /model 选择器：打字进搜索框、↑↓ 选模型、←→ 选思考档位、回车切换、Esc 返回（_interrupt）；其它键吞掉
+        picking = Condition(lambda: self._picker is not None)
+
+        @kb.add("<any>", filter=picking)
+        def _(event):
+            ch = event.data or ""
+            if ch.isprintable():
+                self._picker[0].type(ch)
+
+        @kb.add("backspace", filter=picking, eager=True)
+        def _(event):
+            self._picker[0].backspace()
+
+        @kb.add("up", filter=picking, eager=True)
+        def _(event):
+            self._picker[0].move(-1)
+
+        @kb.add("down", filter=picking, eager=True)
+        def _(event):
+            self._picker[0].move(1)
+
+        @kb.add("left", filter=picking, eager=True)
+        def _(event):
+            self._picker[0].shift_level(-1)
+
+        @kb.add("right", filter=picking, eager=True)
+        def _(event):
+            self._picker[0].shift_level(1)
+
+        @kb.add("enter", filter=picking, eager=True)
+        def _(event):
+            self._resolve_picker(self._picker[0].result())
 
         bindings = merge_key_bindings([kb, key_bindings]) if key_bindings else kb
 
@@ -316,6 +350,8 @@ class InputBar:
                 left, right = self.status_provider()
             except Exception:
                 pass                    # 状态行是锦上添花，取值出错不能把输入框炸掉
+        if self._picker:
+            left = self._picker[0].HINT
         if self._choice:
             # 对话框的按键提示放这里：对话框最后一行后面紧跟输入行，提示没法再写在对话框里
             if self._editing_choice():
@@ -383,6 +419,11 @@ class InputBar:
                 parts.append(rendered)
         if parts:
             parts.append("")            # 动态区和输入框之间空一行（用户：贴在一起太密集）
+        if self._picker:
+            # /model 选择器和选项对话框一样占据输入框的位置
+            parts.append(self._rule())
+            parts.extend(self._picker[0].render())
+            return "\n".join(parts)
         if self._choice:
             # 选项对话框占据输入框的位置（Claude Code 式）：两条横线之间是问题 + 选项，不显示输入行
             # 输入行只能接在提示内容的最后一行后面，所以输入项放最后一项、按键提示挪到下方状态行（_toolbar）
@@ -526,6 +567,24 @@ class InputBar:
             self._restore_draft()
             self._invalidate()
 
+    async def pick_model(self, picker):
+        """/model 选择器（todo 37）：返回 picker.result()（(条目, 档位)），Esc / Ctrl+C 返回 None。草稿处理同 ask。"""
+        fut = asyncio.get_running_loop().create_future()
+        self._flush_pending()
+        self._stash_draft()
+        self._picker = (picker, fut)
+        self._invalidate()
+        try:
+            return await fut
+        finally:
+            self._picker = None
+            self._restore_draft()
+            self._invalidate()
+
+    def _resolve_picker(self, result) -> None:
+        if self._picker and not self._picker[1].done():
+            self._picker[1].set_result(result)
+
     def _editing_choice(self) -> bool:
         """光标停在输入项上（此时按键是打字，不是选项操作）。"""
         c = self._choice
@@ -537,9 +596,12 @@ class InputBar:
 
     @property
     def asking(self) -> bool:
-        return self._ask is not None or self._choice is not None
+        return self._ask is not None or self._choice is not None or self._picker is not None
 
     def _interrupt(self) -> None:
+        if self._picker:
+            self._resolve_picker(None)
+            return
         if self._choice:
             self._resolve_choice(None)
             return

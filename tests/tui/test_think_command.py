@@ -11,6 +11,9 @@ def _make_ctx(thinking=False, reasoning_effort="max"):
     agent = MagicMock()
     agent.llm.thinking = thinking
     agent.llm.reasoning_effort = reasoning_effort
+    # 档位按模型能力表校验（todo 37）：这组用例按 DeepSeek 的档位写（off/low/high/max）
+    agent.llm.model = "deepseek-flash"
+    agent.llm._provider_type = "deepseek"
     return CommandContext(console=console, agent=agent)
 
 
@@ -67,12 +70,14 @@ async def test_think_low():
 
 
 @pytest.mark.asyncio
-async def test_think_medium():
-    ctx = _make_ctx()
+async def test_think_medium_rejected_on_deepseek():
+    """DeepSeek 没有 medium（服务端会悄悄当 high）：明确拒绝并列出可选档，状态不变（todo 37，用户 2026-12-06 拍板）。"""
+    ctx = _make_ctx(thinking=True, reasoning_effort="max")
     cmd = ThinkCommand()
     await cmd.run(["medium"], ctx)
-    assert ctx.agent.llm.thinking is True
-    assert ctx.agent.llm.reasoning_effort == "medium"
+    assert ctx.agent.llm.reasoning_effort == "max"
+    out = ctx.console.file.getvalue()
+    assert "不支持" in out and "off / low / high / max" in out
 
 
 def test_think_in_registry():

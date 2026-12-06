@@ -228,12 +228,14 @@ On first run an interactive wizard writes `~/.loongcli/config.json` for you (re-
 
 - **`providers`** — endpoint + credentials per vendor. `base_url` is required. The key is *either* `api_key` (stored in the file) *or* `api_key_env` (name of an environment variable to read it from — use this in containers/CI so the key never lands in a file). Setting both, or pointing `api_key_env` at a missing/empty variable, is a startup error. Omit both for keyless local endpoints.
 - **`roles`** — which provider/model each role uses. `main` is required; `sub` (sub-agents) and `utility` (small side calls: auto-review, memory extraction) default to a copy of `main` with thinking off. Every role must reference an existing provider.
-- **`models`** — optional named shortcuts. A profile only *references* a provider (`provider` + `model` + `vision`); it never carries its own key.
+- **`models`** — optional named shortcuts. A profile only *references* a provider (`provider` + `model` + `vision`); it never carries its own key. An optional `thinking_levels` (e.g. `["off", "low", "high", "max"]`, `"off"` meaning thinking can be disabled) overrides the built-in thinking-level table for that model — useful for a model released after this version.
 
 Switching models:
 
 - `loongcli --profile gemini` — start with the `gemini` profile as the main model.
-- `/model gemini` — same thing mid-session; `/model gemini:gemini-4-neon` switches to any `provider:model` without defining a profile.
+- `/model` — opens a picker over the configured models (the `roles.main` model plus every profile): type to filter by name, model id or provider, ↑/↓ to choose a model, ←/→ to choose its thinking level, Enter to switch, Esc to cancel. Session-only; add `--save` to a direct switch to persist it.
+- `/model gemini` — same thing mid-session by name; `/model gemini-4-neon` or `/model deepseek` also work when they match exactly one configured model (several matches open the picker pre-filtered). `/model gemini:gemini-4-neon` switches to any `provider:model` without defining a profile.
+- Thinking levels follow the model: DeepSeek offers `off / low / high / max`, Gemini 4 Neon and Hydrogen `low / medium / high / xhigh` (other Gemini 4 models stop at `high`, and Gemini 3/4 cannot turn thinking off). `/think <level>` rejects a level the current model doesn't have and lists the valid ones; any switch snaps the current level to the nearest one the new model supports (`xhigh` and `max` count as the same top tier) and says so. Unknown models get a provider default marked as unverified — override it with `thinking_levels`.
 
 MCP servers go under `mcpServers`. A server exposes all of its tools by default, and every tool definition is sent on every request; list rarely-used ones in `"disabled_tools": ["tool_name", ...]` (raw tool names, no server prefix) to keep them out of the tool list and the system prompt. Unknown names log a warning.
 

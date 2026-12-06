@@ -85,9 +85,10 @@ async def test_async_main_uses_module_path_import_before_memory_migration():
         compact_threshold=None,
     )
     router = MagicMock()
+    # thinking / reasoning_effort：启动时按模型能力吸附思考档位要读它们（todo 37），真 LLMClient 总有这两个字段
     router.client.side_effect = [
-        SimpleNamespace(model="test-model"),
-        SimpleNamespace(model="test-model"),
+        SimpleNamespace(model="test-model", thinking=False, reasoning_effort="high"),
+        SimpleNamespace(model="test-model", thinking=False, reasoning_effort="high"),
     ]
 
     with (
