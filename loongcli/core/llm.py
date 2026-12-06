@@ -297,6 +297,27 @@ def describe_error(e: Exception) -> str:
     return text
 
 
+# 只提供自家模型的官方端点。在这些端点上换成别家的模型，下一次请求必然失败——/model 据此改道或拦截（todo 41）。
+# 只认这两个：DashScope 也托管 DeepSeek 等模型，OpenRouter / 代理 / 本地服务什么都可能有，一律不判。
+_SINGLE_VENDOR_HOSTS = {"api.deepseek.com": "deepseek", "generativelanguage.googleapis.com": "gemini"}
+_MODEL_FAMILIES = (("deepseek", "deepseek"), ("gemini", "gemini"), ("gemma", "gemini"), ("qwen", "qwen"), ("qwq", "qwen"))
+
+
+def endpoint_vendor(base_url: str) -> str:
+    """端点只服务哪家的模型；不是上面这种单一厂商官方端点就返回空串（= 不知道，不做判断）。"""
+    from urllib.parse import urlparse
+    host = (urlparse(base_url or "").hostname or "").lower()
+    return _SINGLE_VENDOR_HOSTS.get(host, "")
+
+
+def model_vendor(model: str) -> str:
+    """按模型名前缀认厂商；`vendor/model`（聚合商写法）和认不出的返回空串。"""
+    m = (model or "").lower()
+    if "/" in m:
+        return ""
+    return next((v for prefix, v in _MODEL_FAMILIES if m.startswith(prefix)), "")
+
+
 def _infer_provider(base_url: str) -> str:
     url = base_url.lower()
     if "deepseek" in url:

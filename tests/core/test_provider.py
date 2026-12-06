@@ -180,3 +180,10 @@ def test_current_model_names_have_pricing():
     from loongcli.core.cost import get_pricing
     assert get_pricing("deepseek-flash") == get_pricing("deepseek-v4-flash")
     assert get_pricing("gemini-4-neon") is not None
+
+
+def test_gemini_provider_type_is_gemini():
+    """Gemini 兼容端点路径含 /openai/，旧的独立判断把它判成 openai，经 roles 建的 Gemini 客户端丢了全部 Gemini 适配。"""
+    from loongcli.core.provider import ProviderConfig
+    p = ProviderConfig(name="gemini", api_key="k", base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
+    assert p.provider_type == "gemini"

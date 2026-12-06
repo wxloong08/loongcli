@@ -9,18 +9,22 @@ import re
 from pathlib import Path
 
 from loongcli.memory.conversation import (
+    _projects_root,
     current_project_slug,
     list_all_projects,
     list_project_sessions,
     load_session,
 )
+from loongcli.memory.project_index import describe_projects
 from loongcli.memory.markdown_store import MEMORY_TYPES, MarkdownMemoryStore
 from loongcli.memory.memory_router import MemoryRouter
 
 # loongcli 原生 session ID 是 12 位 hex；从 Claude Code 迁移的是完整 UUID（32 位 hex
 # 去连字符）。放宽到 12-36 位覆盖两种来源——安全校验不靠长度，slug 校验已防路径遍历。
 _SESSION_ID_RE = re.compile(r"^[0-9a-f]{12,36}$")
-_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+# \w 含中文：项目路径里有中文（如 D:\视频）时 slug 也有，ASCII 限定会让列表里的项目点开就 400。
+# 路径分隔符 / \ : 仍不在 \w 里，「..」另行拦截。
+_SLUG_RE = re.compile(r"^[\w.-]+$")
 _MEMORY_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 _MAX_DESCRIPTION_LEN = 500
@@ -47,11 +51,10 @@ class WebAPI:
     # ── 会话（只读） ──────────────────────────────────────────
 
     def get_projects(self) -> tuple[int, dict]:
-        projects = list_all_projects(self.projects_root)
-        return 200, {
-            "projects": projects,
-            "current": current_project_slug(self.current_dir),
-        }
+        current = current_project_slug(self.current_dir)
+        root = self.projects_root or _projects_root()
+        projects = describe_projects(list_all_projects(self.projects_root), root, current)
+        return 200, {"projects": projects, "current": current}
 
     def _check_slug(self, slug: str) -> tuple[int, dict] | None:
         if not _SLUG_RE.match(slug) or ".." in slug:

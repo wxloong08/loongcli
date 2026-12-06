@@ -342,3 +342,114 @@ async def test_config_command_masks_keys():
     assert "sk-3271234567890abcdefa595" not in out   # 完整密钥绝不出现
     assert "sk-32" in out and "a595" in out          # 打码形态
     assert "deepseek-v4-flash" in out                # 当前生效模型
+
+
+# ── /model 跨供应商（todo 41，2026-12-06 用户发现：/model gemini-4-hydrogen google 留在 DeepSeek 端点还打了绿勾） ──
+
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+
+
+def _ctx_with_providers(**provs):
+    from loongcli.core.config import Config
+    from loongcli.core.provider import ProviderConfig
+    ctx = _make_ctx()
+    ctx.console = Console(file=StringIO(), force_terminal=True, width=300)   # 不折行，断言整句
+    cfg = Config()
+    cfg.providers = {n: ProviderConfig(name=n, api_key=f"{n}-key", base_url=u) for n, u in provs.items()}
+    ctx.config = cfg
+    return ctx
+
+
+@pytest.mark.asyncio
+async def test_model_extra_positional_rejected():
+    ctx = _ctx_with_providers(deepseek="https://api.deepseek.com", gemini=GEMINI_URL)
+    await ModelCommand().run(["gemini-4-hydrogen", "google"], ctx)
+    out = _output(ctx)
+    assert ctx.agent.llm.model == "deepseek-v4-flash"          # 没切
+    assert "只接受一个模型参数" in out and "gemini:gemini-4-hydrogen" in out and "deepseek, gemini" in out
+
+
+@pytest.mark.asyncio
+async def test_model_unknown_flag_rejected():
+    ctx = _ctx_with_providers(deepseek="https://api.deepseek.com")
+    await ModelCommand().run(["deepseek-v4-pro", "--force"], ctx)
+    assert ctx.agent.llm.model == "deepseek-v4-flash"
+    assert "未知选项" in _output(ctx)
+
+
+@pytest.mark.asyncio
+async def test_model_save_flag_not_counted_as_positional(monkeypatch):
+    """--save 先剥掉再数位置参数：/model <模型> --save 照常工作。"""
+    import loongcli.tui.commands as cmds
+    saved = {}
+    monkeypatch.setattr(cmds, "_persist_main_role",
+                        lambda model, provider, vision, config_path=None: saved.update(model=model, provider=provider) or "p")
+    ctx = _ctx_with_providers(deepseek="https://api.deepseek.com", gemini=GEMINI_URL)
+    await ModelCommand().run(["gemini-4-hydrogen", "--save"], ctx)
+    assert ctx.agent.llm.model == "gemini-4-hydrogen"
+    assert saved == {"model": "gemini-4-hydrogen", "provider": "gemini"}
+
+
+@pytest.mark.asyncio
+async def test_model_bare_cross_provider_resolves_unique_provider():
+    ctx = _ctx_with_providers(deepseek="https://api.deepseek.com", gemini=GEMINI_URL)
+    await ModelCommand().run(["gemini-4-hydrogen"], ctx)
+    llm = ctx.agent.llm
+    assert (llm.model, llm.base_url, llm._api_key, llm._provider_type) == \
+        ("gemini-4-hydrogen", GEMINI_URL, "gemini-key", "gemini")
+    out = _output(ctx)
+    assert "按模型名匹配到 provider gemini" in out and "端点不变" not in out
+
+
+@pytest.mark.asyncio
+async def test_model_bare_cross_provider_blocked_without_provider():
+    ctx = _ctx_with_providers(deepseek="https://api.deepseek.com", qwen="https://dashscope.aliyuncs.com/compatible-mode/v1")
+    await ModelCommand().run(["gemini-4-hydrogen"], ctx)
+    llm = ctx.agent.llm
+    assert llm.model == "deepseek-v4-flash" and "deepseek" in llm.base_url
+    assert "未切换" in _output(ctx) and "✓" not in _output(ctx)
+
+
+@pytest.mark.asyncio
+async def test_model_bare_cross_provider_blocked_when_ambiguous():
+    ctx = _ctx_with_providers(deepseek="https://api.deepseek.com", g1=GEMINI_URL, g2=GEMINI_URL)
+    await ModelCommand().run(["gemini-4-hydrogen"], ctx)
+    out = _output(ctx)
+    assert ctx.agent.llm.model == "deepseek-v4-flash"
+    assert "/model g1:gemini-4-hydrogen" in out and "/model g2:gemini-4-hydrogen" in out
+
+
+@pytest.mark.asyncio
+async def test_model_bare_same_vendor_keeps_endpoint():
+    ctx = _ctx_with_providers(deepseek="https://api.deepseek.com", gemini=GEMINI_URL)
+    await ModelCommand().run(["deepseek-v4-pro"], ctx)
+    assert ctx.agent.llm.model == "deepseek-v4-pro" and "端点不变" in _output(ctx)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base_url,model", [
+    ("https://openrouter.ai/api/v1", "gemini-4-hydrogen"),                       # 聚合商：什么都可能有
+    ("https://dashscope.aliyuncs.com/compatible-mode/v1", "deepseek-v3"),         # DashScope 也托管 DeepSeek
+    ("http://127.0.0.1:8000/v1", "gemini-4-hydrogen"),                           # 本地代理
+    ("https://api.deepseek.com", "anthropic/claude-x"),                         # vendor/model 写法认不出厂商
+])
+async def test_model_unknown_side_keeps_old_behaviour(base_url, model):
+    """端点或模型有一边认不出就不判：原样切、端点不变。"""
+    ctx = _ctx_with_providers(gemini=GEMINI_URL)
+    ctx.agent.llm.switch(model="m0", base_url=base_url)
+    await ModelCommand().run([model], ctx)
+    assert ctx.agent.llm.model == model and ctx.agent.llm.base_url == base_url
+
+
+@pytest.mark.asyncio
+async def test_model_output_not_auto_highlighted():
+    """吸附提示里的 4 不能被 Rich 自动上色；模型名里的 [ 不能被当成标记。"""
+    ctx = _ctx_with_providers(deepseek="https://api.deepseek.com", gemini=GEMINI_URL)
+    ctx.agent.llm.thinking, ctx.agent.llm.reasoning_effort = True, "max"
+    await ModelCommand().run(["gemini-4-hydrogen"], ctx)
+    raw = ctx.console.file.getvalue()
+    line = next(l for l in raw.splitlines() if "思考档位" in l)
+    assert "gemini-4-hydrogen" in line                    # 整段没被数字高亮的转义码切开
+    ctx2 = _ctx_with_providers(deepseek="https://api.deepseek.com")
+    await ModelCommand().run(["deepseek-[x]"], ctx2)
+    assert "deepseek-[x]" in _output(ctx2)

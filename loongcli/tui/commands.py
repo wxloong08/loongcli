@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
+from rich.markup import escape
 from loongcli.tui.mdstream import LeftMarkdown as Markdown   # 原版 h1 套满宽盒子，拉窄窗口会碎
 from loongcli.tui.cards import section
 
@@ -123,7 +124,8 @@ def _print_snap(ctx: CommandContext, llm) -> None:
     from loongcli.core.model_caps import snap_llm
     note = snap_llm(ctx.config, llm)
     if note:
-        ctx.console.print(f"[yellow]{note}[/yellow]")
+        # highlight=False：Rich 默认把文本里的数字自动上色（gemini-4-hydrogen 的 4 变白）；escape 防模型名里的 [ 被当成标记
+        ctx.console.print(f"[yellow]{escape(note)}[/yellow]", highlight=False)
 
 
 def _switch_entry(ctx: CommandContext, entry, level: str | None = None) -> None:
@@ -135,10 +137,24 @@ def _switch_entry(ctx: CommandContext, entry, level: str | None = None) -> None:
         ctx.console.print(f"[red]{e}[/red]")
         return
     effort = llm.reasoning_effort if llm.thinking else "off"
-    ctx.console.print(f"[green]✓ 已切换到[/green] [bold cyan]{entry.label}[/bold cyan] "
-                      f"[dim]({entry.model} · {entry.provider} · 思考 {effort})[/dim]")
+    ctx.console.print(f"[green]✓ 已切换到[/green] [bold cyan]{escape(entry.label)}[/bold cyan] "
+                      f"[dim]({escape(entry.model)} · {escape(entry.provider)} · 思考 {effort})[/dim]", highlight=False)
     if note:
-        ctx.console.print(f"[yellow]{note}[/yellow]")
+        ctx.console.print(f"[yellow]{escape(note)}[/yellow]", highlight=False)
+
+
+def _switch_provider(ctx: CommandContext, prov_name: str, prov, model: str, save: bool, via: str = "") -> None:
+    """跨供应商切换：端点 / 密钥 / provider_type / vision 一起换。provider:model 和裸模型名自动改道共用。"""
+    llm = ctx.agent.llm
+    llm.switch(model=model, api_key=prov.api_key, base_url=prov.base_url,
+               vision=_vision_for_model(ctx.config, model))
+    ctx.console.print(
+        f"[green]✓ 已切换到[/green] [bold cyan]{escape(model)}[/bold cyan] "
+        f"[dim]@ {escape(prov.base_url)}{escape(via)}[/dim]", highlight=False)
+    _print_snap(ctx, llm)
+    if save:
+        p = _persist_main_role(model, prov_name, llm.vision)
+        ctx.console.print(f"[dim]✓ 已持久化到 roles.main → {escape(str(p))}[/dim]", highlight=False)
 
 
 async def _open_model_picker(ctx: CommandContext, query: str = "") -> bool:
@@ -171,14 +187,26 @@ class ModelCommand(SlashCommand):
     async def run(self, args: list[str], ctx: CommandContext) -> None:
         llm = ctx.agent.llm
         save = "--save" in args
-        args = [a for a in args if a != "--save"]
+        unknown = [a for a in args if a.startswith("--") and a != "--save"]
+        args = [a for a in args if not a.startswith("--")]
+        providers = ", ".join(ctx.config.providers) if ctx.config and ctx.config.providers else "无"
+        if unknown:
+            ctx.console.print(f"[red]未知选项：{escape(' '.join(unknown))}[/red]（/model 只认 --save）", highlight=False)
+            return
+        if len(args) > 1:
+            # 第二个词以前被静默丢掉（/model gemini-4-hydrogen google 照样留在原端点）：明确拒绝，指向已有的 provider:model 写法
+            ctx.console.print(
+                f"[red]/model 只接受一个模型参数[/red]，多出：{escape(' '.join(args[1:]))}。"
+                f"跨供应商用 /model <provider>:<model>，如 /model gemini:gemini-4-hydrogen（已配置的 provider：{escape(providers)}）",
+                highlight=False)
+            return
         if not args and ctx.config and await _open_model_picker(ctx):
             return
         if not args:
             vision_label = " [magenta](vision)[/magenta]" if getattr(llm, "vision", False) else ""
             ctx.console.print(
-                f"当前模型: [bold cyan]{llm.model}[/bold cyan]{vision_label} "
-                f"[dim]{getattr(llm, 'base_url', '')}[/dim]"
+                f"当前模型: [bold cyan]{escape(llm.model)}[/bold cyan]{vision_label} "
+                f"[dim]{escape(getattr(llm, 'base_url', ''))}[/dim]", highlight=False
             )
             if ctx.config and ctx.config.model_profiles:
                 names = ", ".join(ctx.config.list_profiles())
@@ -195,18 +223,10 @@ class ModelCommand(SlashCommand):
             prov_name, _, model = name.partition(":")
             prov = (ctx.config.providers or {}).get(prov_name) if ctx.config else None
             if not prov or not model:
-                ctx.console.print(f"[red]未配置 provider '{prov_name}'[/red]（见 config.json providers 段）")
+                ctx.console.print(f"[red]未配置 provider '{escape(prov_name)}'[/red]（见 config.json providers 段，"
+                                  f"已配置：{escape(providers)}）", highlight=False)
                 return
-            llm.switch(model=model, api_key=prov.api_key, base_url=prov.base_url,
-                       vision=_vision_for_model(ctx.config, model))
-            ctx.console.print(
-                f"[green]✓ 已切换到[/green] [bold cyan]{model}[/bold cyan] "
-                f"[dim]@ {prov.base_url}[/dim]"
-            )
-            _print_snap(ctx, llm)
-            if save:
-                p = _persist_main_role(model, prov_name, llm.vision)
-                ctx.console.print(f"[dim]✓ 已持久化到 roles.main → {p}[/dim]")
+            _switch_provider(ctx, prov_name, prov, model, save)
             return
 
         if ctx.config and ctx.config.get_profile(name):
@@ -220,8 +240,8 @@ class ModelCommand(SlashCommand):
                 return
             llm.switch(model=p.model, api_key=p.api_key, base_url=p.base_url, vision=p.vision)
             ctx.console.print(
-                f"[green]✓ 已切换到 profile[/green] [bold cyan]{name}[/bold cyan] "
-                f"(model={p.model}, base_url={p.base_url})"
+                f"[green]✓ 已切换到 profile[/green] [bold cyan]{escape(name)}[/bold cyan] "
+                f"(model={escape(p.model)}, base_url={escape(p.base_url)})", highlight=False
             )
             _print_snap(ctx, llm)
             return
@@ -236,19 +256,43 @@ class ModelCommand(SlashCommand):
                 if await _open_model_picker(ctx, query=name):
                     return
                 names = "、".join(f"{e.label}（{e.model}）" for e in found)
-                ctx.console.print(f"[yellow]「{name}」匹配到多个模型：{names}。请写得更具体些[/yellow]")
+                ctx.console.print(f"[yellow]「{escape(name)}」匹配到多个模型：{escape(names)}。请写得更具体些[/yellow]",
+                                  highlight=False)
                 return
+
+        # 裸模型名属于别家、而当前端点只服务自家模型（api.deepseek.com、Google 官方）：原样切过去下一次请求必然失败。
+        # 配置里正好一个对应的 provider 就改道过去并说明；没有或有多个就拦下、不切换。两边有一边认不出就不判（代理、聚合商、本地服务照旧）
+        from loongcli.core.llm import _infer_provider, endpoint_vendor, model_vendor
+        here, family = endpoint_vendor(getattr(llm, "base_url", "")), model_vendor(name)
+        if here and family and here != family:
+            matches = {n: p for n, p in ((ctx.config.providers or {}) if ctx.config else {}).items()
+                       if _infer_provider(p.base_url) == family}
+            if len(matches) == 1:
+                prov_name, prov = next(iter(matches.items()))
+                _switch_provider(ctx, prov_name, prov, name, save, via=f"（按模型名匹配到 provider {prov_name}）")
+                return
+            where = escape(getattr(llm, "base_url", ""))
+            if not matches:
+                ctx.console.print(
+                    f"[red]未切换：{escape(name)} 是 {family} 的模型，当前端点 {where} 只提供 {here} 的模型，"
+                    f"config 里也没有 {family} 的 provider[/red]（已配置：{escape(providers)}）", highlight=False)
+            else:
+                opts = "、".join(f"/model {n}:{name}" for n in matches)
+                ctx.console.print(
+                    f"[red]未切换：{escape(name)} 不在当前端点 {where} 上，有多个 {family} provider 可选[/red]：{escape(opts)}",
+                    highlight=False)
+            return
 
         # 裸模型名：同供应商换模型（端点不动）；vision 按 roles 同名绑定解析
         llm.switch(model=name, vision=_vision_for_model(ctx.config, name))
         ctx.console.print(
-            f"[green]✓ 模型已切换为[/green] [bold cyan]{name}[/bold cyan] "
-            f"[dim]（端点不变: {getattr(llm, 'base_url', '')}）[/dim]"
+            f"[green]✓ 模型已切换为[/green] [bold cyan]{escape(name)}[/bold cyan] "
+            f"[dim]（端点不变: {escape(getattr(llm, 'base_url', ''))}）[/dim]", highlight=False
         )
         _print_snap(ctx, llm)
         if save:
             p = _persist_main_role(name, None, llm.vision)
-            ctx.console.print(f"[dim]✓ 已持久化到 roles.main → {p}[/dim]")
+            ctx.console.print(f"[dim]✓ 已持久化到 roles.main → {escape(str(p))}[/dim]", highlight=False)
 
 
 class CompactCommand(SlashCommand):

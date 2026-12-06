@@ -45,19 +45,13 @@ class ProviderConfig:
 
     @property
     def provider_type(self) -> str:
-        """Infer provider type from base_url for parameter adaptation."""
-        url = self.base_url.lower()
-        if "deepseek" in url:
-            return "deepseek"
-        if "dashscope" in url or "aliyuncs" in url:
-            return "qwen"
-        if "openai" in url or "api.openai.com" in url:
-            return "openai"
-        if "anthropic" in url:
-            return "anthropic"
-        if "localhost" in url or "127.0.0.1" in url:
-            return "local"
-        return "openai"
+        """按 base_url 推断供应商类型，和 LLMClient 用同一个判断。
+        这里原先另写了一份且没有 Gemini 分支：Gemini 兼容端点路径含 /openai/，被判成 openai。
+        经 roles 建出来的 Gemini 客户端因此走了 openai 分支：思考参数发 reasoning_effort 而不是 thinking_config，
+        include_thoughts 没开，思考期间流里没有内容、<thought> 也不拆（12-02「像卡死」同一症状）。
+        thought_signature 回传不受影响（stream_collector 不看供应商类型），max→xhigh 也不受影响（openai 分支同样映射）。"""
+        from loongcli.core.llm import _infer_provider
+        return _infer_provider(self.base_url)
 
 
 @dataclass

@@ -226,6 +226,30 @@ class TestSessions:
         assert data["projects"][0]["session_count"] == 1
         assert "current" in data
 
+    def test_projects_carry_path_label_group(self, api, tmp_path, monkeypatch):
+        """下拉需要的字段：真实路径、唯一标签、分组；找不到目录的归到「已删除」。"""
+        # pytest 的 tmp_path 本身就在系统临时目录里，不挪开的话测试项目会被正确地判成「临时」
+        import loongcli.memory.project_index as pi
+        monkeypatch.setattr(pi.tempfile, "gettempdir", lambda: str(tmp_path / "sys-tmp"))
+        repo = tmp_path / "skills" / "vps-picker"
+        repo.mkdir(parents=True)
+        from loongcli.memory.project_index import slug_of
+        make_session(api.projects_root, slug_of(str(repo)), "d" * 12)
+        make_session(api.projects_root, "Z-gone-q17", "e" * 12)
+
+        _, data = api.get_projects()
+        by = {p["slug"]: p for p in data["projects"]}
+        live = by[slug_of(str(repo))]
+        assert (live["label"], live["path"], live["group"]) == ("vps-picker", str(repo), "main")
+        assert by["Z-gone-q17"]["group"] == "other" and by["Z-gone-q17"]["reason"] == "missing"
+
+    def test_chinese_slug_sessions_open(self, api):
+        """路径带中文（D:\\视频）的项目：列表里有，点开不能 400。"""
+        make_session(api.projects_root, "D-视频", "f" * 12, title="中文目录")
+        status, data = api.get_sessions("D-视频")
+        assert status == 200 and data["sessions"][0]["title"] == "中文目录"
+        assert api.get_sessions("D-..-x")[0] == 400
+
     def test_empty_projects_skipped(self, api):
         (api.projects_root / "empty-proj" / "sessions").mkdir(parents=True)
         (api.projects_root / "no-sessions-dir").mkdir()
@@ -262,7 +286,8 @@ class TestSessions:
         status, _ = api.get_session("proj", session_id)
         assert status == 400
 
-    @pytest.mark.parametrize("slug", ["..", "../other", "a b", "中文"])
+    # 中文不再算非法：真实项目路径可以有中文（D:\视频），见 test_chinese_slug_sessions_open
+    @pytest.mark.parametrize("slug", ["..", "../other", "a b", "a:b", "a\\b"])
     def test_invalid_slug_rejected(self, api, slug):
         status, _ = api.get_sessions(slug)
         assert status == 400
