@@ -44,8 +44,11 @@ def filter_code_files(files: list[str]) -> list[str]:
 _EXIT_CODE_RE = re.compile(r"\[exit code: (\d+)")
 # 测试命令识别。解释器部分不做要求：真机上常是带路径的 venv python.exe，甚至是 shell 变量
 # （`$VENV -m unittest discover`），所以按「-m pytest / -m unittest」认，不按 `python` 这个词认。
+# pytest 也常按路径直接调（`.venv/Scripts/pytest`）、前面带环境变量（`QT_QPA_PLATFORM=offscreen .venv/Scripts/pytest -v`）：
+# 2026-12-02 gemini dogfood 三次「## 验证」全是误报——测试明明跑过，只是不以 `pytest` 这个词开头（todo 26.4）。
+# 要求 pytest 处在「命令」位置（行首或分隔符后，可带环境变量赋值和路径），且整词结束，避免误认 `ls .../pytest-of-wu/`。
 _TEST_CMD_RE = re.compile(
-    r"(?:^|&&|\|\||[;|])\s*pytest\b"
+    r"(?:^|&&|\|\||[;|])\s*(?:[A-Za-z_]\w*=\S*\s+)*\"?(?:[^\s\"]*[/\\])?pytest(?:\.exe)?\"?(?=\s|$|[;|&])"
     r"|(?:^|\s)-m\s+(?:pytest|unittest)\b"
     r"|(?:npm|go|cargo|make)\s+test\b",
     re.IGNORECASE,

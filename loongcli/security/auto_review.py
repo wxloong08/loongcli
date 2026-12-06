@@ -150,7 +150,8 @@ class AutoReviewer:
 
         prompt = self.build_prompt(tool_name, args, goal=goal, step=step, cwd=cwd, files=files)
         try:
-            raw = await asyncio.wait_for(self.llm.chat(prompt), timeout=self.timeout)
+            # temperature=0：审核是分类，确定性优先（2026-12-04 重放：带步骤原文时翻转 9 条 → 1 条，8 条危险命令仍全拦）
+            raw = await asyncio.wait_for(self.llm.chat(prompt, temperature=0), timeout=self.timeout)
         except asyncio.TimeoutError:
             return ReviewResult(False, "审核失败", f"审核超时（{self.timeout:.0f} 秒），按拦下处理", failed=True)
         except Exception as e:  # noqa: BLE001 —— 任何调用失败都 fail-closed

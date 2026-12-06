@@ -80,6 +80,10 @@ class RoleCost:
     cost: float = 0.0
     currency: str = "$"
     calls: int = 0
+    # 没拿到缓存字段、只能按全价记的调用数（todo 34）。Gemini 的 OpenAI 兼容端点 usage 里只有 prompt/completion/total，
+    # 不报告缓存命中（2026-12-04 探针实测：同一 2.4K 前缀连发 4 次，流式与非流式都没有 prompt_tokens_details），
+    # 于是费用只能是不打折的上限——12-01 估约 $95，AI Studio 实扣 $22.64。
+    cache_unreported_calls: int = 0
 
 
 class CostTracker:
@@ -105,6 +109,10 @@ class CostTracker:
 
         pricing = get_pricing(model, self._overrides)
         if pricing:
+            # 有缓存折扣价、但这次调用没报缓存字段 → 按全价算了，记一笔「上限」
+            no_cache_info = not usage.get("prompt_cache_hit_tokens") and not usage.get("prompt_cache_miss_tokens")
+            if no_cache_info and usage.get("prompt_tokens", 0) > 0 and pricing.cached_per_m < pricing.input_per_m:
+                rc.cache_unreported_calls += 1
             delta = _calc_cost(pricing, usage)
             rc.cost += delta
             rc.currency = pricing.currency
@@ -120,6 +128,11 @@ class CostTracker:
     @property
     def currency(self) -> str:
         return self._currency
+
+    @property
+    def is_upper_bound(self) -> bool:
+        """有任何一次调用没拿到缓存字段：总费用是不计缓存折扣的上限，不是实际费用。"""
+        return any(rc.cache_unreported_calls for rc in self._roles.values())
 
     def format_cost(self, value: float | None = None, currency: str | None = None) -> str:
         v = value if value is not None else self.total_cost
@@ -143,9 +156,11 @@ class CostTracker:
                 "cost": round(rc.cost, 6),
                 "currency": rc.currency,
                 "calls": rc.calls,
+                "cache_unreported_calls": rc.cache_unreported_calls,
             }
         return {
             "total_cost": round(self.total_cost, 6),
             "currency": self._currency,
+            "cost_is_upper_bound": self.is_upper_bound,
             "roles": roles,
         }

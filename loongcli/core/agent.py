@@ -238,6 +238,7 @@ class AgentLoop:
             "reasoning_tokens": 0,
         }
         self._tool_call_count = 0
+        self._iteration_limit_hit = False
         self._recent_tool_sigs: deque[str] = deque(
             maxlen=LOOP_DETECT_THRESHOLD * LOOP_DETECT_MAX_PERIOD
         )
@@ -336,6 +337,14 @@ class AgentLoop:
     @property
     def plan_mode(self) -> bool:
         return self._plan_mode
+
+    @property
+    def run_hit_limit(self) -> bool:
+        """最近一次运行是不是被单次运行的上限截停的（迭代轮数用完，或工具调用数用完、工具被收走）。
+
+        /goal 据此区分「模型自己停下」和「被上限截停」：后者若计划有推进就该自动续跑，
+        不能把截停提示里的「输入『继续』」当成模型在等用户（2026-12-01 ds dogfood 因此停了两次，todo 26.4 候选 7）。"""
+        return self._iteration_limit_hit or self._tools_exhausted
 
     @property
     def turn_tool_calls(self) -> int:
@@ -1083,6 +1092,7 @@ class AgentLoop:
         if recycled:
             logger.info("已回收 %d 张旧图片（超出保留窗口），原图仍在本地图片库", recycled)
         self._tool_call_count = 0
+        self._iteration_limit_hit = False
         self._recent_tool_sigs.clear()
         self._tools_exhausted = False
         self._exhausted_strikes = 0
@@ -1278,6 +1288,7 @@ class AgentLoop:
 
         # 说明写进历史：此前只 yield 给界面、不入 messages——历史停在一条 tool 结果上，
         # 用户说「继续」后模型不知道上一回合是被截停的（会当成自己说完了）。
+        self._iteration_limit_hit = True
         msg = (
             f"⚠ 已达到迭代上限（{self.max_iterations}轮），自动停止。"
             "任务可能尚未完成——输入「继续」可接着做。"

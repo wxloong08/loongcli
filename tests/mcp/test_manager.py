@@ -413,3 +413,38 @@ async def test_connect_server_captures_instructions():
             mgr = MCPManager(servers={"s": {"command": "x"}})
             await mgr.connect_all()
     assert "## s\n先用 url_read 读正文" in mgr.get_instructions_section()
+
+
+# ── stdio server 继承代理变量（todo 35，2026-12-04）──
+
+def test_stdio_env_forwards_proxy_and_config_wins(monkeypatch):
+    from loongcli.mcp import manager as m
+    for n in m._PROXY_ENV_VARS:
+        monkeypatch.delenv(n, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")          # 非代理变量不能被带过去
+    env = m._stdio_env({"SEARXNG_URL": "http://x", "HTTPS_PROXY": "http://cfg:1"})
+    assert env["HTTPS_PROXY"] == "http://cfg:1"                 # config 优先
+    assert env["SEARXNG_URL"] == "http://x"
+    assert "OPENAI_API_KEY" not in env
+    env2 = m._stdio_env(None)
+    assert env2 == {"HTTPS_PROXY": "http://127.0.0.1:7890"}
+
+
+def test_stdio_env_none_when_nothing_to_add(monkeypatch):
+    from loongcli.mcp import manager as m
+    for n in m._PROXY_ENV_VARS:
+        monkeypatch.delenv(n, raising=False)
+    assert m._stdio_env(None) is None
+    assert m._stdio_env({}) is None
+
+
+def test_proxy_env_case_handling(monkeypatch):
+    from loongcli.mcp import manager as m
+    monkeypatch.setattr(m.sys, "platform", "linux")
+    fake = {"https_proxy": "http://lower:1", "NO_PROXY": "localhost"}
+    monkeypatch.setattr(m.os, "environ", fake)
+    assert m._proxy_env() == fake                               # Linux：大小写各自原样传
+    monkeypatch.setattr(m.sys, "platform", "win32")
+    monkeypatch.setattr(m.os, "environ", {"HTTPS_PROXY": "http://up:1", "https_proxy": "http://up:1"})
+    assert m._proxy_env() == {"HTTPS_PROXY": "http://up:1"}     # Windows：只传大写，避免环境块重名

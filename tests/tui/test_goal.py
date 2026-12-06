@@ -933,3 +933,105 @@ class TestGoalCommand:
         from loongcli.tui.commands import create_default_registry
         reg = create_default_registry()
         assert reg.get("goal") is not None
+
+
+class TestGoalDogfoodFixes:
+    """2026-12-04 /goal 实机复盘的三处修复（todo 26.4 候选 7、8、9）。"""
+
+    def _rig(self, tui, plan_store, steps=("做 A", "做 B", "做 C")):
+        rig = {"plan": None, "exec": [], "on_exec": []}
+
+        async def fake_handle(agent, prompt, allowed_tools=None):
+            if allowed_tools is not None and allowed_tools:
+                rig["plan"] = Plan(title="本次", steps=[PlanStep(index=i, description=d) for i, d in enumerate(steps)])
+                plan_store.save(rig["plan"])
+                return
+            rig["exec"].append(prompt)
+            if rig["on_exec"]:
+                rig["on_exec"].pop(0)(agent, rig["plan"])
+
+        tui._handle_agent_response = fake_handle
+        return rig
+
+    @staticmethod
+    def _agent():
+        agent = MagicMock()
+        agent.messages = [{"role": "assistant", "content": "⚠ 已达到迭代上限（200轮），自动停止。任务可能尚未完成——输入「继续」可接着做。"}]
+        agent.turn_tool_calls = 200
+        agent.run_hit_limit = False
+        return agent
+
+    @staticmethod
+    def _advance(n, hit_limit, plan_store, finish=False):
+        def on_exec(agent, plan):
+            todo = [s for s in plan.steps if s.status not in ("completed", "skipped")]
+            for s in todo[:n]:
+                s.status = "completed"
+            if finish:
+                plan.status = "completed"
+            plan_store.save(plan)
+            agent.run_hit_limit = hit_limit
+        return on_exec
+
+    async def _run(self, tui, agent, intent=StopIntent.NEEDS_INPUT):
+        with patch.object(tui, '_ask_plan_approval', new_callable=AsyncMock, return_value=""), \
+             patch("loongcli.tui.app.detect_stop_intent", _mock_intent(intent)) as _:
+            await tui.run_goal(agent, "按 TASK.md 完成任务")
+
+    @pytest.mark.asyncio
+    async def test_hit_limit_with_progress_continues_without_asking_user(self, tui, plan_store):
+        """候选 7：ds 两次撞 200 轮上限、计划都在推进，却因「输入继续」被判成等用户而暂停。"""
+        rig = self._rig(tui, plan_store)
+        rig["on_exec"] = [self._advance(1, True, plan_store), self._advance(1, True, plan_store),
+                          self._advance(1, False, plan_store, finish=True)]
+        agent = self._agent()
+        await self._run(tui, agent)          # 意图判断若被调用会判成 NEEDS_INPUT → 暂停；续跑说明没走它
+        assert len(rig["exec"]) == 3
+        assert tui._goal is None and "目标完成" in tui.console.file.getvalue()
+        assert "自动续跑" in tui.console.file.getvalue()
+
+    @pytest.mark.asyncio
+    async def test_hit_limit_without_progress_pauses(self, tui, plan_store):
+        rig = self._rig(tui, plan_store)
+        rig["on_exec"] = [self._advance(0, True, plan_store)]
+        agent = self._agent()
+        await self._run(tui, agent, intent=StopIntent.COMPLETED)
+        assert len(rig["exec"]) == 1
+        assert tui._goal.status == "paused" and tui._goal.pause_reason == "单次运行触顶且计划无进展"
+
+    @pytest.mark.asyncio
+    async def test_goal_state_persisted_and_events_emitted(self, tui, plan_store):
+        """候选 8 + 9：暂停时目标状态写进会话 meta；start / iteration / pause 都有 goal 事件。"""
+        rig = self._rig(tui, plan_store)
+        rig["on_exec"] = [self._advance(1, False, plan_store)]
+        agent = self._agent()
+        await self._run(tui, agent)
+        saved = agent.conversation_store.update_meta.call_args.kwargs["goal"]
+        assert saved["status"] == "paused" and saved["pause_reason"] == "等待用户输入"
+        assert saved["plan_id"] == rig["plan"].id and saved["description"] == "按 TASK.md 完成任务"
+        phases = [c.kwargs["phase"] for c in agent.telemetry.emit.call_args_list if c.args and c.args[0] == "goal"]
+        assert phases[:3] == ["start", "iteration", "pause"]
+
+    def test_restore_paused_goal_on_resume(self, tui, plan_store):
+        plan = Plan(title="本次", steps=[PlanStep(index=0, description="做 A")])
+        plan_store.save(plan)
+        agent = MagicMock()
+        agent.conversation_store.meta = {"goal": {"description": "按 TASK.md 完成任务", "plan_id": plan.id,
+                                                  "status": "running", "pause_reason": "", "iterations": 3}}
+        tui._restore_goal(agent)
+        assert tui._goal.status == "paused" and tui._goal.pause_reason == "会话中断后恢复"
+        assert tui._goal.iterations == 3
+        agent.set_goal.assert_called_once_with("按 TASK.md 完成任务", plan.id)
+        out = tui.console.file.getvalue()
+        assert "目标暂停中" in out and "回复即续跑" in out
+
+    def test_restore_skips_and_clears_when_plan_not_active(self, tui, plan_store):
+        plan = Plan(title="本次", steps=[PlanStep(index=0, description="做 A")])
+        plan.status = "completed"
+        plan_store.save(plan)
+        agent = MagicMock()
+        agent.conversation_store.meta = {"goal": {"description": "x", "plan_id": plan.id, "status": "paused"}}
+        tui._restore_goal(agent)
+        assert tui._goal is None
+        agent.conversation_store.update_meta.assert_called_once_with(goal=None)
+        agent.set_goal.assert_not_called()

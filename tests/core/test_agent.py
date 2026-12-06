@@ -157,6 +157,35 @@ async def test_agent_max_iterations():
     done_events = [e for e in events if isinstance(e, AgentDone)]
     assert len(done_events) == 1
     assert "迭代上限" in done_events[0].content
+    # /goal 靠它区分「被上限截停」和「模型自己停下」（todo 26.4 候选 7）
+    assert agent.run_hit_limit is True
+
+
+@pytest.mark.asyncio
+async def test_run_hit_limit_false_and_reset_on_normal_run():
+    """正常结束的运行 run_hit_limit 为 False；上一次截停的标记在下一次运行开始时清零。"""
+    llm = LLMClient(api_key="test")
+    registry = ToolRegistry()
+    agent = AgentLoop(llm=llm, tool_registry=registry, permission_checker=PermissionChecker(), max_iterations=3)
+    assert agent.run_hit_limit is False          # 还没跑过
+    agent._iteration_limit_hit = True             # 模拟上一次运行被截停
+    tool_chunks = _make_tool_call_chunks("call_1", "echo", {"text": "x"})
+    calls = {"n": 0}
+
+    async def once_tool_then_text(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            for c in tool_chunks:
+                yield c
+        else:
+            for c in _make_text_chunks(["完成"]):
+                yield c
+
+    llm.chat_stream = once_tool_then_text
+    registry.register(EchoTool())
+    async for _ in agent.run_stream("做一下"):
+        pass
+    assert agent.run_hit_limit is False
 
 
 class ShellTool(Tool):
