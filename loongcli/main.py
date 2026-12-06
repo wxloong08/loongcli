@@ -817,6 +817,9 @@ def main():
     if sys.argv[1:2] == ["web"]:
         _run_web()
         return
+    if sys.argv[1:2] == ["export-replay"]:
+        from loongcli.web.replay import run_export_replay
+        sys.exit(run_export_replay(sys.argv[2:]))
     sys.exit(asyncio.run(_async_main()) or 0)
 
 
