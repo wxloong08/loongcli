@@ -39,7 +39,8 @@
         "gemini": {
             "provider": "gemini",
             "model": "gemini-4-neon",
-            "vision": true
+            "vision": true,
+            "thinking_levels": ["low", "medium", "high", "xhigh"]
         },
         "qwen": {
             "provider": "qwen",

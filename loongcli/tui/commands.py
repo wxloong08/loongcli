@@ -118,6 +118,51 @@ def _persist_main_role(
     return str(path)
 
 
+def _print_snap(ctx: CommandContext, llm) -> None:
+    """切换模型后把思考档位吸附到新模型支持的档（todo 37）；调整了就提示一句。"""
+    from loongcli.core.model_caps import snap_llm
+    note = snap_llm(ctx.config, llm)
+    if note:
+        ctx.console.print(f"[yellow]{note}[/yellow]")
+
+
+def _switch_entry(ctx: CommandContext, entry, level: str | None = None) -> None:
+    from loongcli.tui.model_picker import switch_to
+    llm = ctx.agent.llm
+    try:
+        note = switch_to(entry, ctx.config, llm, level)
+    except ValueError as e:
+        ctx.console.print(f"[red]{e}[/red]")
+        return
+    effort = llm.reasoning_effort if llm.thinking else "off"
+    ctx.console.print(f"[green]✓ 已切换到[/green] [bold cyan]{entry.label}[/bold cyan] "
+                      f"[dim]({entry.model} · {entry.provider} · 思考 {effort})[/dim]")
+    if note:
+        ctx.console.print(f"[yellow]{note}[/yellow]")
+
+
+async def _open_model_picker(ctx: CommandContext, query: str = "") -> bool:
+    """有常驻输入框时打开选择器并处理结果，返回 True；没有输入框（非交互、测试）返回 False，由调用方退回文字输出。
+    只在本会话生效，不写 config（持久化走 /model <名> --save）。"""
+    tui = ctx.tui
+    if not (tui and getattr(tui, "_bar_active", False) and getattr(tui, "_bar", None)):
+        return False
+    from loongcli.core.model_caps import current_level
+    from loongcli.tui.model_picker import ModelPicker, build_entries, current_index
+    entries = build_entries(ctx.config)
+    if not entries:
+        return False
+    llm = ctx.agent.llm
+    picker = ModelPicker(entries, current=current_index(entries, llm), level=current_level(llm), query=query)
+    picked = await tui._bar.pick_model(picker)
+    if picked is None:
+        ctx.console.print("[dim]切换模型 → （Esc，未改动）[/dim]")
+        return True
+    entry, level = picked
+    _switch_entry(ctx, entry, level)
+    return True
+
+
 class ModelCommand(SlashCommand):
     name = "model"
     description = "查看或切换模型（provider:model 跨供应商；加 --save 持久化到 config）"
@@ -127,6 +172,8 @@ class ModelCommand(SlashCommand):
         llm = ctx.agent.llm
         save = "--save" in args
         args = [a for a in args if a != "--save"]
+        if not args and ctx.config and await _open_model_picker(ctx):
+            return
         if not args:
             vision_label = " [magenta](vision)[/magenta]" if getattr(llm, "vision", False) else ""
             ctx.console.print(
@@ -156,6 +203,7 @@ class ModelCommand(SlashCommand):
                 f"[green]✓ 已切换到[/green] [bold cyan]{model}[/bold cyan] "
                 f"[dim]@ {prov.base_url}[/dim]"
             )
+            _print_snap(ctx, llm)
             if save:
                 p = _persist_main_role(model, prov_name, llm.vision)
                 ctx.console.print(f"[dim]✓ 已持久化到 roles.main → {p}[/dim]")
@@ -175,7 +223,21 @@ class ModelCommand(SlashCommand):
                 f"[green]✓ 已切换到 profile[/green] [bold cyan]{name}[/bold cyan] "
                 f"(model={p.model}, base_url={p.base_url})"
             )
+            _print_snap(ctx, llm)
             return
+        # 按模型 id / 供应商名找配置里的模型：唯一匹配直接切；多个就打开选择器并把这个词预填进搜索框（todo 37）
+        if ctx.config:
+            from loongcli.tui.model_picker import build_entries, match_entries
+            found = match_entries(build_entries(ctx.config), name)
+            if len(found) == 1:
+                _switch_entry(ctx, found[0])
+                return
+            if len(found) > 1:
+                if await _open_model_picker(ctx, query=name):
+                    return
+                names = "、".join(f"{e.label}（{e.model}）" for e in found)
+                ctx.console.print(f"[yellow]「{name}」匹配到多个模型：{names}。请写得更具体些[/yellow]")
+                return
 
         # 裸模型名：同供应商换模型（端点不动）；vision 按 roles 同名绑定解析
         llm.switch(model=name, vision=_vision_for_model(ctx.config, name))
@@ -183,6 +245,7 @@ class ModelCommand(SlashCommand):
             f"[green]✓ 模型已切换为[/green] [bold cyan]{name}[/bold cyan] "
             f"[dim]（端点不变: {getattr(llm, 'base_url', '')}）[/dim]"
         )
+        _print_snap(ctx, llm)
         if save:
             p = _persist_main_role(name, None, llm.vision)
             ctx.console.print(f"[dim]✓ 已持久化到 roles.main → {p}[/dim]")
@@ -283,38 +346,43 @@ class InitCommand(SlashCommand):
         ctx.console.print("[dim]编辑此文件来配置项目指引，重启 loongcli 后生效[/dim]")
 
 
-EFFORT_LEVELS = ("low", "medium", "high", "max")
-
-
 class ThinkCommand(SlashCommand):
     name = "think"
-    description = "切换思考模式或设置强度"
-    usage = "[on|off|low|medium|high|max]"
+    description = "切换思考模式或设置强度（可选档位跟着当前模型走）"
+    usage = "[on|off|<档位>]"
 
     async def run(self, args: list[str], ctx: CommandContext) -> None:
+        # 档位按当前模型的能力表校验（todo 37）：DeepSeek 是 off/low/high/max，Gemini 4 Neon 是 low/medium/high/xhigh……
+        # 选了模型没有的档直接说清可选什么——不交给服务端悄悄映射（DeepSeek 会把 medium 当 high）
+        from loongcli.core.model_caps import apply_level, caps_for, unsupported_message
         llm = ctx.agent.llm
+        caps = caps_for(ctx.config, llm)
         if not args:
             status = "开启" if llm.thinking else "关闭"
             ctx.console.print(
                 f"思考模式: [bold cyan]{status}[/bold cyan]  "
                 f"强度: [bold cyan]{llm.reasoning_effort}[/bold cyan]"
             )
-            ctx.console.print(f"[dim]可选强度: {', '.join(EFFORT_LEVELS)}[/dim]")
+            note = "" if caps.verified else "（供应商默认、未核实；可在 config 里用 thinking_levels 覆盖）"
+            ctx.console.print(f"[dim]{llm.model} 可选档位: {' / '.join(caps.levels)}{note}[/dim]")
             return
 
         arg = args[0].lower()
         if arg == "on":
-            llm.thinking = True
-            ctx.console.print(f"[green]✓ 思考模式已开启[/green] (effort={llm.reasoning_effort})")
-        elif arg == "off":
-            llm.thinking = False
-            ctx.console.print("[green]✓ 思考模式已关闭[/green]")
-        elif arg in EFFORT_LEVELS:
-            llm.thinking = True
-            llm.reasoning_effort = arg
-            ctx.console.print(f"[green]✓ 思考模式已开启[/green] effort=[bold cyan]{arg}[/bold cyan]")
+            level = caps.snap(llm.reasoning_effort)
+            if level == "off":
+                ctx.console.print(f"[yellow]{llm.model} 没有可开启的思考档位[/yellow]")
+                return
+            apply_level(llm, level)
+            ctx.console.print(f"[green]✓ 思考模式已开启[/green] (effort={level})")
+        elif arg in caps.levels:
+            apply_level(llm, arg)
+            if arg == "off":
+                ctx.console.print("[green]✓ 思考模式已关闭[/green]")
+            else:
+                ctx.console.print(f"[green]✓ 思考模式已开启[/green] effort=[bold cyan]{arg}[/bold cyan]")
         else:
-            ctx.console.print(f"[yellow]用法: /think [on|off|{'/'.join(EFFORT_LEVELS)}][/yellow]")
+            ctx.console.print(f"[yellow]{unsupported_message(caps, llm.model, arg)}[/yellow]")
 
 
 class UsageCommand(SlashCommand):

@@ -51,6 +51,8 @@ class ModelProfile:
     vision: bool = False
     # 读配置时发现的问题（如 profile 里直接写了 api_key/base_url），用到这个 profile 时明确报错
     error: str = ""
+    # 可选：这个模型的思考档位（如 ["off", "low", "high", "max"]，"off" 表示能关思考），覆盖内置能力表（todo 37）
+    thinking_levels: tuple[str, ...] | None = None
 
 
 class ProfileError(ValueError):
@@ -95,6 +97,18 @@ class ConfigError(ValueError):
 # 读到就明确报错，不静默忽略——「看着像生效、其实不生效」正是要消灭的混乱
 LEGACY_TOP_LEVEL_KEYS = ("api_key", "model", "base_url", "sub_model", "model_max_tokens", "thinking", "reasoning_effort")
 
+
+
+def _parse_thinking_levels(profile: str, raw) -> tuple[str, ...] | None:
+    """models.<profile>.thinking_levels：非空、元素是非空字符串、不重复。写错启动就报错（和其他字段同一规矩）。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw or not all(isinstance(x, str) and x.strip() for x in raw):
+        raise ConfigError(f"models.{profile}.thinking_levels 必须是非空的字符串列表，如 [\"off\", \"low\", \"high\", \"max\"]")
+    levels = tuple(x.strip() for x in raw)
+    if len(set(levels)) != len(levels):
+        raise ConfigError(f"models.{profile}.thinking_levels 里有重复的档位：{list(levels)}")
+    return levels
 
 @dataclass
 class Config:
@@ -180,6 +194,7 @@ class Config:
                 model=pdata.get("model", name),
                 provider=pdata.get("provider", ""),
                 vision=bool(pdata.get("vision", False)),
+                thinking_levels=_parse_thinking_levels(name, pdata.get("thinking_levels")),
                 error=(f"profile 里不能写 {'/'.join(stray)}，请写到 providers 段，profile 用 provider 字段引用"
                        if stray else ""),
             )

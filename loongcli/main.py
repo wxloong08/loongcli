@@ -421,6 +421,11 @@ async def _async_main():
         if err:
             console.print(f"[red]{err}[/red]")
             sys.exit(1)
+    # 启动时的思考档位也按模型能力吸附（如 roles.main 写了 max、模型却是没有 xhigh 的 Gemini 4 Carbon），todo 37
+    from loongcli.core.model_caps import snap_llm
+    snap_note = snap_llm(cfg, llm)
+    if snap_note:
+        console.print(f"[yellow]{snap_note}[/yellow]")
     memory_dir = Path.home() / ".loongcli" / "memory"
     migrate_kv_to_markdown(memory_dir)
     # 两层记忆：全局库只留跨项目 user 记忆，project/feedback/reference 落当前项目库。
