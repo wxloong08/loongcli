@@ -173,3 +173,21 @@ def test_update_meta_writes_immediately_and_survives_resume(tmp_path):
     store.update_meta(goal=None)
     other.resume(store.session_id)
     assert other.meta["goal"] is None
+
+
+def test_title_has_no_memory_reminder(tmp_path):
+    """会话标题不带记忆提醒行：新会话在 save 时去掉；磁盘上的旧标题在列出会话时去掉（2026-12-06 web 页面发现）。"""
+    import json
+    from loongcli.core.messages import MEMORY_REMINDER
+    from loongcli.memory.conversation import ConversationStore, list_project_sessions
+    store = ConversationStore(base_dir=tmp_path / "proj" / "sessions")
+    store.save([{"role": "user", "content": "1+1 等于几？只回答数字。" + MEMORY_REMINDER}])
+    assert store.meta["title"] == "1+1 等于几？只回答数字。"
+    # 旧会话：标题里已经存着截断过的提醒残片
+    old = json.loads(store.session_path.read_text(encoding="utf-8"))
+    old["meta"]["title"] = ("1+1 等于几？只回答数字。" + MEMORY_REMINDER).replace("\n", " ").strip()[:60]
+    store.session_path.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
+    assert [s["title"] for s in store.list_sessions()] == ["1+1 等于几？只回答数字。"]          # TUI 会话选择器
+    assert [s["title"] for s in list_project_sessions("proj", projects_root=tmp_path)] == ["1+1 等于几？只回答数字。"]  # web
+    from loongcli.memory.conversation import load_session
+    assert load_session("proj", store.session_id, projects_root=tmp_path)["meta"]["title"] == "1+1 等于几？只回答数字。"  # web 详情
