@@ -170,6 +170,7 @@ Local browser interface for archives — zero new dependencies (stdlib `http.ser
 - **Memory manager** — full CRUD over the markdown memory store, with type filtering and dedup-merge feedback
 - **Two entry points** — `/web` slash command (daemon thread + auto-open browser) or standalone `loongcli web`
 - **Localhost only** — binds 127.0.0.1, path-traversal guarded, tested
+- **Offline replay export** — `loongcli export-replay <session-id> -o <dir>` writes one session as a static page (same renderer as the session view) that opens straight from disk with zero external requests. Before writing, it scans for likely-sensitive strings (paths, IPs, emails, phone numbers, keys/tokens) and asks for confirmation (`--yes` for non-interactive use); system messages are left out unless `--include-system`. The scan is a reminder, not a guarantee — names and other prose still need a human read before publishing.
 
 ![Web UI session view](assets/web-ui-session.png)
 

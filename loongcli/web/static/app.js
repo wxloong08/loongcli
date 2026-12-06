@@ -2,6 +2,8 @@
 "use strict";
 
 const stage = document.getElementById("stage");
+// 离线回放模式（loongcli export-replay）：replay-data.js 把会话放在这里，不连任何服务端
+const REPLAY = window.LOONG_REPLAY || null;
 const MEMORY_TYPES = ["user", "feedback", "project", "reference"];
 const PAGE_CHUNK = 200;
 
@@ -35,6 +37,12 @@ function md(text) {
 
 function relTime(iso) {
   if (!iso) return "?";
+  if (REPLAY) {   // 静态页会被很久以后打开，「3 天前」会过时：回放里写绝对时间
+    const d = new Date(iso);
+    if (isNaN(d)) return "?";
+    const p = n => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
   const sec = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
   if (isNaN(sec)) return "?";
   if (sec < 60) return "刚刚";
@@ -69,6 +77,10 @@ function toast(msg, isError = false) {
 }
 
 async function api(path, options = {}) {
+  if (REPLAY) {
+    if (/^\/api\/projects\/[^/]+\/sessions\/[^/?]+$/.test(path)) return structuredClone(REPLAY.session);
+    throw new Error("离线回放只包含这一段会话");
+  }
   const res = await fetch(path, {
     headers: { "Content-Type": "application/json" },
     ...options,
@@ -81,6 +93,7 @@ async function api(path, options = {}) {
 /* ── 路由 ───────────────────────────────────── */
 
 function route() {
+  if (REPLAY) return renderSessionDetail(REPLAY.label, (REPLAY.session.meta || {}).session_id || "");
   const hash = location.hash.replace(/^#\/?/, "");
   const parts = hash.split("/").filter(Boolean).map(decodeURIComponent);
 
@@ -302,7 +315,7 @@ async function renderSessionDetail(slug, id) {
   const archived = Array.isArray(data.archived_segments) ? data.archived_segments : [];
 
   stage.innerHTML = `
-    <div class="crumb"><a href="#/sessions">会话</a> / ${esc(projectLabel(slug))} / ${esc(id)}</div>
+    <div class="crumb">${REPLAY ? "离线回放" : `<a href="#/sessions">会话</a>`} / ${esc(projectLabel(slug))} / ${esc(id)}</div>
     <div class="page-head">
       <div class="page-title">${esc(meta.title || "(无标题)")}</div>
     </div>
@@ -512,5 +525,11 @@ async function renderMemoryForm(name) {
 
 /* ── 启动 ───────────────────────────────────── */
 
-if (!location.hash) location.hash = "#/sessions";
+if (REPLAY) {
+  projectLabels[REPLAY.label] = REPLAY.label;
+  document.title = `${(REPLAY.session.meta || {}).title || "会话"} · loongcli 回放`;
+  document.querySelector('.nav a[data-nav="memories"]')?.remove();
+  const foot = document.querySelector(".rail-foot");
+  if (foot) foot.innerHTML = `<span class="rail-dot"></span>static replay · offline`;
+} else if (!location.hash) location.hash = "#/sessions";
 route();
