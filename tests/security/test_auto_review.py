@@ -12,7 +12,7 @@ class FakeLLM:
         self.replies = list(replies)
         self.prompts: list[str] = []
 
-    async def chat(self, prompt: str) -> str:
+    async def chat(self, prompt: str, temperature: float | None = None) -> str:
         self.prompts.append(prompt)
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
@@ -183,3 +183,17 @@ async def test_service_error_reason_names_cause_and_says_not_dangerous():
     assert not r.allowed and r.failed
     assert "402" in r.reason and "Insufficient Balance" in r.reason
     assert "审核服务出错" in r.reason and "不是命令被判危险" in r.reason
+
+
+@pytest.mark.asyncio
+async def test_review_calls_llm_with_temperature_zero():
+    """审核是分类，固定 temperature=0（2026-12-04 重放：带步骤原文时翻转 9 条 → 1 条）。"""
+    seen = {}
+
+    class RecLLM:
+        async def chat(self, prompt, temperature=None):
+            seen["t"] = temperature
+            return ALLOW
+
+    await AutoReviewer(RecLLM()).review("shell", {"command": "pip install -e ."})
+    assert seen["t"] == 0

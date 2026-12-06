@@ -228,3 +228,36 @@ class TestPricingTable:
     def test_openai_anthropic_currency_is_usd(self):
         assert PRICING["gpt-4o"].currency == "$"
         assert PRICING["claude-opus-4-6"].currency == "$"
+
+
+# ── 拿不到缓存字段时标「上限」（todo 34，2026-12-04）────────────────
+
+
+class TestUpperBound:
+
+    def test_deepseek_reports_cache_so_not_upper_bound(self):
+        ct = CostTracker()
+        ct.record("main", "deepseek-v4-flash", {"prompt_tokens": 1000, "completion_tokens": 10,
+                                                "prompt_cache_hit_tokens": 900, "prompt_cache_miss_tokens": 100})
+        assert not ct.is_upper_bound
+        assert ct.summary_dict()["cost_is_upper_bound"] is False
+
+    def test_cache_miss_only_still_counts_as_reported(self):
+        ct = CostTracker()
+        ct.record("main", "deepseek-v4-flash", {"prompt_tokens": 100, "completion_tokens": 10,
+                                                "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 100})
+        assert not ct.is_upper_bound
+
+    def test_gemini_usage_without_cache_fields_is_upper_bound(self):
+        ct = CostTracker()
+        ct.record("main", "gemini-4-neon", {"prompt_tokens": 2451, "completion_tokens": 2})   # 12-04 探针实测的 usage 形状
+        assert ct.is_upper_bound
+        assert ct.roles["main"].cache_unreported_calls == 1
+        d = ct.summary_dict()
+        assert d["cost_is_upper_bound"] is True and d["roles"]["main"]["cache_unreported_calls"] == 1
+
+    def test_unpriced_model_or_zero_prompt_not_flagged(self):
+        ct = CostTracker()
+        ct.record("main", "some-unknown-model", {"prompt_tokens": 100, "completion_tokens": 1})
+        ct.record("sub", "gemini-4-neon", {"prompt_tokens": 0, "completion_tokens": 0})
+        assert not ct.is_upper_bound

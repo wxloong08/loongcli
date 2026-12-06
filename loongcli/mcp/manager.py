@@ -3,6 +3,8 @@ import asyncio
 import base64
 import binascii
 import logging
+import os
+import sys
 from contextlib import AsyncExitStack
 from typing import Any
 
@@ -21,6 +23,26 @@ _MAX_RETRIES = 2
 _BACKOFF_BASE = 1.0
 # 单次工具调用超时：挂死的 MCP server 工具不会无限阻塞整轮 agent。
 _CALL_TIMEOUT = 120
+# 传给 stdio MCP server 的代理变量（todo 35，2026-12-04）。MCP SDK 默认只放行少数系统变量（PATH、TEMP 等），
+# 代理不在其中：searxng 的 url_read 读境外页面时每次先等约 20 秒超时再降级（同一 t.me 页面：有代理 3.1 秒、无代理 24.3 秒）。
+# 只传代理，不传整个环境——SDK 限制默认环境是为了不把密钥泄给第三方 server。
+_PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                   "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+
+
+def _proxy_env() -> dict[str, str]:
+    """当前进程里设了的代理变量。Windows 的环境变量名不分大小写（os.environ 对 http_proxy 和 HTTP_PROXY 返回同一个值），
+    两种写法都塞进子进程会在环境块里出现重名项，所以 Windows 只传大写；Linux / WSL 区分大小写，存在哪个传哪个。"""
+    names = [n for n in _PROXY_ENV_VARS if n.isupper()] if sys.platform == "win32" else _PROXY_ENV_VARS
+    return {n: os.environ[n] for n in names if os.environ.get(n)}
+
+
+def _stdio_env(cfg_env: dict | None) -> dict | None:
+    """stdio server 的额外环境变量：代理变量 + config 里的 env（config 优先）。两者都空时返回 None，沿用 SDK 默认环境。"""
+    env = {**_proxy_env(), **(cfg_env or {})}
+    return env or None
+
+
 # 每个 server 的 instructions 进系统提示的上限（字符）：说明是 server 自己写的，不设上限一个啰嗦的 server 就能撑大每轮前缀。
 _INSTRUCTIONS_MAX_CHARS = 2000
 
@@ -126,7 +148,7 @@ class MCPManager:
             params = StdioServerParameters(
                 command=command,
                 args=cfg.get("args", []),
-                env=cfg.get("env"),
+                env=_stdio_env(cfg.get("env")),
             )
             transport = stdio_client(params)
         else:

@@ -216,6 +216,19 @@ class ConversationStore:
             json.dumps(data, ensure_ascii=False, indent=2),
         )
 
+    def update_meta(self, **fields) -> None:
+        """改 meta 并立刻落盘（不等下一次 save）。
+
+        给 /goal 状态用：暂停往往发生在一次运行收尾之后，之后可能直接退出、不会再 save，
+        等下一次 save 就丢了（todo 26.4 候选 8）。会话文件还不存在时只改内存，首次 save 会一起写。"""
+        self._meta.update(fields)
+        path = self._session_path()
+        if not path.exists():
+            return
+        data = self._read_existing()
+        data["meta"] = self._meta
+        self._atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2))
+
     def archive_segment(self, messages: list[dict], reason: str = "compact"):
         """在压缩/清空等「就地改写 messages」的操作前归档原始消息。
 

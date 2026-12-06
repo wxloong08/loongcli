@@ -61,6 +61,11 @@ class TestIsTestCommand:
         '"$VENV/Scripts/python.exe" -m unittest discover -s tests -t .',
         "VENV=.work/tools/venv/Scripts/python.exe && $VENV -m unittest discover -s tests -t . -v",
         "cd /d/proj && python -m pytest tests/",
+        # 按路径直接调、前面带环境变量（2026-12-02 gemini dogfood 真机命令，旧正则全没认出）
+        ".venv/Scripts/pytest",
+        "QT_QPA_PLATFORM=offscreen .venv/Scripts/pytest -v",
+        '"$VENV/Scripts/pytest.exe" -q',
+        "cd /d/proj && .venv\\Scripts\\pytest.exe tests/ -q 2>&1 | tail -5",
     ])
     def test_recognized(self, cmd):
         assert is_test_command(cmd)
@@ -82,6 +87,10 @@ class TestIsTestCommand:
         'powershell -NoProfile -Command "Get-Process VoiceInput"',
         "grep -m 1 unittest notes.txt",
         "python -m unittestx",
+        # pytest 出现在路径或参数里，但不是在跑测试
+        "ls /c/Users/wu/AppData/Local/Temp/pytest-of-wu/pytest-current/test_offscreen_scaled_render",
+        "cat pytest.ini",
+        "cat .venv/Scripts/pytest",
     ])
     def test_not_recognized(self, cmd):
         assert not is_test_command(cmd)

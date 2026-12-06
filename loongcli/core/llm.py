@@ -48,6 +48,12 @@ def count_and_validate_images(messages: list[dict]) -> int:
     return n
 
 
+def _rejects_temperature(e: Exception) -> bool:
+    """请求是不是因为 temperature 参数被拒（400 且报错文字提到 temperature）。"""
+    status = getattr(e, "status_code", None)
+    return status == 400 and "temperature" in str(e).lower()
+
+
 class LLMClient:
     def __init__(
         self,
@@ -72,6 +78,8 @@ class LLMClient:
         self._provider_type = provider_type or _infer_provider(base_url)
         # 该模型是否具备视觉能力（能吃图片）。由 role 配置显式传入，门控图片输入。
         self.vision = vision
+        # 这个模型拒收过 temperature 参数（如部分推理模型）：之后的 chat 不再带，免得每次先吃一个 400
+        self._temperature_unsupported = False
 
     def switch(
         self,
@@ -94,6 +102,7 @@ class LLMClient:
             self._api_key = new_key
         self.model = model
         self._provider_type = _infer_provider(self.base_url)
+        self._temperature_unsupported = False     # 换了模型，重新试
         if vision is not None:
             self.vision = vision
 
@@ -136,12 +145,19 @@ class LLMClient:
             tokens = budget.get(self.reasoning_effort, 16384)
             kwargs["extra_body"] = {"thinking": {"type": "enabled", "budget_tokens": tokens}}
 
-    async def chat(self, prompt: str) -> str:
+    async def chat(self, prompt: str, temperature: float | None = None) -> str:
+        """单轮问答（审核、意图判断、摘要等侧路调用）。
+
+        temperature：分类类调用（如自动审核）传 0 求确定性——2026-12-04 重放实验：审核带步骤原文时
+        默认温度下 43 条里 9 条判定会翻转，temperature=0 只剩 1 条。模型拒收这个参数时（400 且报错提到
+        temperature）去掉它立即重试、不占退避重试次数，并记住，之后的调用不再带。"""
         kwargs: dict = {
             "model": self.model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
         }
+        if temperature is not None and not self._temperature_unsupported:
+            kwargs["temperature"] = temperature
         self._build_thinking_params(kwargs)
         last_error: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
@@ -149,6 +165,15 @@ class LLMClient:
                 response = await self.client.chat.completions.create(**kwargs)
                 return response.choices[0].message.content or ""
             except Exception as e:
+                if "temperature" in kwargs and _rejects_temperature(e):
+                    logger.warning("模型 %s 不接受 temperature 参数，去掉后重试（之后的调用不再带）", self.model)
+                    self._temperature_unsupported = True
+                    kwargs.pop("temperature")
+                    try:
+                        response = await self.client.chat.completions.create(**kwargs)
+                        return response.choices[0].message.content or ""
+                    except Exception as e2:  # noqa: BLE001 —— 去掉参数后仍失败：按普通失败走退避重试
+                        e = e2
                 last_error = e
                 logger.warning("LLM chat failed (attempt %d/%d): %s", attempt, self.max_retries, e)
                 if attempt < self.max_retries:

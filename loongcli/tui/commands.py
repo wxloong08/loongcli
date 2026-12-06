@@ -337,12 +337,14 @@ class UsageCommand(SlashCommand):
         ct = ctx.agent.cost_tracker
         if ct and ct.total_cost > 0:
             lines.append("")
-            lines.append(f"  [bold yellow]总费用: {ct.format_cost()}[/bold yellow]")
+            bound = "（未计缓存折扣，为上限）" if ct.is_upper_bound else ""
+            lines.append(f"  [bold yellow]总费用: {ct.format_cost()}{bound}[/bold yellow]")
             for role_name, rc in ct.roles.items():
                 if rc.calls > 0:
+                    role_bound = "，未报告缓存命中，为上限" if rc.cache_unreported_calls else ""
                     lines.append(
                         f"    {role_name}: {ct.format_cost(rc.cost, rc.currency)} "
-                        f"({rc.calls} calls, {rc.model})"
+                        f"({rc.calls} calls, {rc.model}{role_bound})"
                     )
 
         ctx.console.print(section("\n".join(lines), title="Token 用量"))

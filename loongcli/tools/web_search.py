@@ -84,9 +84,9 @@ class _DeepSeekToolBase(Tool):
 class WebSearchTool(_DeepSeekToolBase):
     name = "web_search"
     description = (
-        "联网搜索（DeepSeek 自研搜索引擎，中文结果好），返回标题、链接、日期和摘要。"
+        "联网搜索的默认首选（DeepSeek 自研搜索引擎，中英文都可用、结果稳定），返回标题、链接、日期和摘要。"
         "支持 site:、-site:、\"精确短语\"、lang:zh,en、after:2025-01-01、before: 语法。"
-        "要看全文用 web_fetch。需要 Google 等其他引擎的覆盖时，可改用 searxng 的搜索工具（若可用）。"
+        "要看全文用 web_fetch。本工具的结果不够时，再换其他搜索工具（若有）补充。"
     )
     parameters = {
         "type": "object",
@@ -126,7 +126,8 @@ class WebSearchTool(_DeepSeekToolBase):
 
 class WebFetchTool(_DeepSeekToolBase):
     name = "web_fetch"
-    description = "读取一个网页的正文（DeepSeek Fetch，服务端抓取并转成 Markdown）。只接受 http/https 链接；每个域名首次读取需用户确认。"
+    description = ("读取一个网页的正文（DeepSeek Fetch，服务端抓取并转成 Markdown）。只接受 http/https 链接；每个域名首次读取需用户确认。"
+                   "Telegram、X、Reddit 等社交媒体和论坛会被抓取服务拒绝，这类页面直接用其他读网页工具（若有）。")
     parameters = {
         "type": "object",
         "properties": {"url": {"type": "string", "description": "要读取的网页地址（http/https）"}},

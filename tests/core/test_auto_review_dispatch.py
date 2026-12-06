@@ -35,7 +35,7 @@ class _ReviewLLM:
         self.replies = list(replies)
         self.calls = 0
 
-    async def chat(self, prompt: str) -> str:
+    async def chat(self, prompt: str, temperature: float | None = None) -> str:
         self.calls += 1
         return self.replies.pop(0)
 

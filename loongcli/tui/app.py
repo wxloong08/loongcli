@@ -1,10 +1,11 @@
 from __future__ import annotations
 import asyncio
+import logging
 import re
 import time
 import signal
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from rich.console import Console
 from rich.cells import cell_len
@@ -243,6 +244,9 @@ class SlashCompleter(Completer):
                         start_position=-len(text),
                         display_meta=f"[skill] {desc}",
                     )
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -647,6 +651,7 @@ class TUI:
 
         if resumed:
             self.render_history(agent.messages)
+            self._restore_goal(agent)
         # 必须在 _get_bar 建 FileHistory 之前回填，否则首个 prompt 读到的还是空文件
         self._backfill_input_history(agent.conversation_store)
 
@@ -1139,7 +1144,9 @@ class TUI:
             if agent.cost_tracker:
                 turn_cost = agent.cost_tracker.total_cost - cost_before
                 if turn_cost > 0:
-                    parts.append(f"cost: {agent.cost_tracker.format_cost(turn_cost)}")
+                    # 拿不到缓存字段时是上限（todo 34），用「≤」标出来
+                    le = "≤" if agent.cost_tracker.is_upper_bound else ""
+                    parts.append(f"cost: {le}{agent.cost_tracker.format_cost(turn_cost)}")
             self.console.print(Padding(
                 Text.from_markup(f"[dim]{' | '.join(parts)}[/dim]"),
                 self.PADDING,
@@ -1538,6 +1545,8 @@ class TUI:
         self._goal_banner("执行中")
         self._goal = GoalState(description=description, plan_id=plan.id)
         agent.set_goal(description, plan.id)  # 目标原话 + 审计规则常驻系统提示，compact 不丢
+        self._persist_goal(agent)
+        self._goal_event(agent, "start")
 
         plan_hint, _ = self._get_plan_hint(plan.id)
         self._goal_planning = False          # 进入执行循环，/goal stop 改由 _goal_mode 放行
@@ -1566,27 +1575,45 @@ class TUI:
                 if i > 1:                    # 第 1 轮紧跟「执行中」那行，不再单独标
                     extra = f"（累计 {goal.iterations}）" if goal.iterations != i else ""
                     self._goal_banner(f"迭代 {i}/{self.MAX_GOAL_ITERATIONS}{extra}")
+                done_before = self._plan_done(goal.plan_id)
                 interrupted = await self._handle_agent_response(agent, prompt)
+                done_after = self._plan_done(goal.plan_id)
+                hit_limit = getattr(agent, "run_hit_limit", False) is True   # 只认真 True（测试里的 MagicMock 属性是真值）
+                self._goal_event(agent, "iteration", iteration=i, steps_done_before=done_before,
+                                 steps_done_after=done_after, tool_calls=agent.turn_tool_calls, hit_limit=hit_limit)
                 # 用户在运行中发了 /goal stop，或按了 Esc：都不能再自动续跑（此前 Esc 只停当前回合，循环照常往下走）
                 if self._goal_stop_requested:
                     self.stop_goal(agent)
                     return
                 if interrupted:
-                    self._pause_goal("用户中断")
+                    self._pause_goal("用户中断", agent)
                     return
 
                 plan_hint, plan_completed = self._get_plan_hint(goal.plan_id)
                 if plan_completed:
-                    self._end_goal(agent, "[bold green]✓ 目标完成[/bold green]（计划已完成）")
+                    self._end_goal(agent, "[bold green]✓ 目标完成[/bold green]（计划已完成）", outcome="completed")
                     return
                 plan = self.plan_store.load(goal.plan_id) if self.plan_store else None
                 if plan is not None and plan.status == "abandoned":
-                    self._end_goal(agent, "[yellow]计划已放弃，目标结束[/yellow]")
+                    self._end_goal(agent, "[yellow]计划已放弃，目标结束[/yellow]", outcome="abandoned")
+                    return
+
+                # 被单次运行的上限截停（迭代轮数或工具调用数用完）：计划有推进就自动续跑，不走停止意图判断——
+                # 截停提示里写着「输入『继续』可接着做」，意图判断会把它当成模型在等用户（ds dogfood 因此停了两次，候选 7）。
+                # 计划没推进说明是在原地打转，停下来交给用户。续跑仍计入本次迭代预算，不会无限跑。
+                if hit_limit:
+                    if done_after > done_before:
+                        self.console.print(Padding(Text.from_markup(
+                            f"[cyan]单次运行触顶，计划有推进（已完成 {done_before}→{done_after} 步），自动续跑[/cyan]"),
+                            self.PADDING))
+                        prompt = self._goal_continue_prompt(goal.description, plan_hint)
+                        continue
+                    self._pause_goal("单次运行触顶且计划无进展", agent)
                     return
 
                 # 无进展闸：一个工具都没调就不再自动续跑，也不必花一次模型调用判断意图（Codex / Claude Code 同做法）
                 if agent.turn_tool_calls == 0:
-                    self._pause_goal("本轮没有调用任何工具")
+                    self._pause_goal("本轮没有调用任何工具", agent)
                     return
 
                 intent = await detect_stop_intent(intent_llm, self._last_assistant_text(agent))
@@ -1594,15 +1621,15 @@ class TUI:
                     self.stop_goal(agent)
                     return
                 if intent == StopIntent.NEEDS_INPUT:
-                    self._pause_goal("等待用户输入")
+                    self._pause_goal("等待用户输入", agent)
                     return
                 if intent == StopIntent.STUCK:
-                    self._pause_goal("执行受阻")
+                    self._pause_goal("执行受阻", agent)
                     return
                 if intent == StopIntent.COMPLETED:
                     if plan is None or plan.current_step() is not None:
                         # 还有步骤没做完却自称完成 = 过早收尾的典型形态，交给用户裁决而不是记成完成
-                        self._pause_goal("模型认为已完成，但计划还有步骤未完成")
+                        self._pause_goal("模型认为已完成，但计划还有步骤未完成", agent)
                         return
                     # 步骤都标完了只差关闭：再续一轮让模型审计后 plan complete（关闭闸会再核一遍证据）
 
@@ -1624,14 +1651,17 @@ class TUI:
             await self._handle_agent_response(
                 agent, self._goal_wrapup_prompt(goal.description, plan_hint), allowed_tools=set(),
             )
-            self._pause_goal("迭代上限")
+            self._pause_goal("迭代上限", agent)
         finally:
             self._goal_mode = False
             self._goal_stop_requested = False
 
-    def _pause_goal(self, reason: str) -> None:
+    def _pause_goal(self, reason: str, agent: AgentLoop | None = None) -> None:
         self._goal.status = "paused"
         self._goal.pause_reason = reason
+        if agent is not None:
+            self._persist_goal(agent)
+            self._goal_event(agent, "pause", reason=reason)
         self.console.print(Padding(
             Text.from_markup(
                 f"[cyan]⏸ 目标已暂停：{reason}[/cyan][dim]。直接回复即继续；/goal stop 结束目标[/dim]"
@@ -1639,9 +1669,11 @@ class TUI:
             self.PADDING,
         ))
 
-    def _end_goal(self, agent: AgentLoop, markup: str) -> None:
+    def _end_goal(self, agent: AgentLoop, markup: str, outcome: str = "") -> None:
+        self._goal_event(agent, "end", outcome=outcome)
         self._goal = None
         agent.clear_goal()
+        self._persist_goal(agent)
         self.console.print(Padding(Text.from_markup(markup), self.PADDING))
 
     async def resume_goal(self, agent: AgentLoop, user_input: str) -> None:
@@ -1651,11 +1683,13 @@ class TUI:
         plan = self.plan_store.load(goal.plan_id) if self.plan_store else None
         if completed or plan is None or plan.status != "active":
             # 计划已不在执行态：目标收尾，这条消息按普通对话处理
-            self._end_goal(agent, "[dim]目标的计划已不在执行中，目标结束[/dim]")
+            self._end_goal(agent, "[dim]目标的计划已不在执行中，目标结束[/dim]", outcome="plan_inactive")
             await self._handle_agent_response(agent, user_input)
             return
         goal.status = "running"
         goal.pause_reason = ""
+        self._persist_goal(agent)
+        self._goal_event(agent, "resume")
         self.console.print(Padding(Text.from_markup("[dim]── 目标续跑 ──[/dim]"), self.PADDING))
         await self._goal_execute(agent, self._goal_resume_prompt(goal.description, user_input, plan_hint))
 
@@ -1671,7 +1705,64 @@ class TUI:
             plan.status = "abandoned"
             self.plan_store.save(plan)
             note = f"（计划 {plan.id} 已标为放弃）"
-        self._end_goal(agent, f"[yellow]目标已结束[/yellow]{note}")
+        self._end_goal(agent, f"[yellow]目标已结束[/yellow]{note}", outcome="stopped")
+
+    def _plan_done(self, plan_id: str) -> int:
+        """计划已完成（含跳过）的步数；读不到计划返回 0。/goal 用它判断一次运行有没有推进。"""
+        plan = self.plan_store.load(plan_id) if self.plan_store else None
+        return plan.progress()[0] if plan is not None else 0
+
+    def _persist_goal(self, agent: AgentLoop) -> None:
+        """目标状态写进会话 meta 并立即落盘：--continue / --resume 后能还原成「暂停」（todo 26.4 候选 8）。
+        目标结束时写 None。落盘失败只记日志，不影响目标本身。"""
+        store = getattr(agent, "conversation_store", None)
+        if store is None or not hasattr(store, "update_meta"):
+            return
+        try:
+            store.update_meta(goal=asdict(self._goal) if self._goal is not None else None)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("目标状态落盘失败：%s", e)
+
+    def _goal_event(self, agent: AgentLoop, phase: str, **fields) -> None:
+        """/goal 埋点（候选 9）：start / iteration / pause / resume / restore / end。
+        之前没有任何 goal 事件，复盘 dogfood 只能从消息里倒推暂停原因。"""
+        tel = getattr(agent, "telemetry", None)
+        if tel is None:
+            return
+        goal = self._goal
+        tel.emit("goal", phase=phase, plan_id=goal.plan_id if goal else "",
+                 iterations=goal.iterations if goal else 0, **fields)
+
+    def _restore_goal(self, agent: AgentLoop) -> None:
+        """恢复会话时还原上次没结束的目标，一律还原成暂停：用户回复即续跑。
+
+        计划已不在执行中（完成、放弃、被删）就不还原，并清掉 meta 里的旧记录。
+        上次是「执行中」被打断（进程退出、崩溃）的，暂停原因记为「会话中断后恢复」。"""
+        store = getattr(agent, "conversation_store", None)
+        meta = store.meta if store is not None else {}
+        saved = meta.get("goal") if isinstance(meta, dict) else None
+        if not isinstance(saved, dict) or not saved.get("plan_id"):
+            return
+        plan = self.plan_store.load(saved["plan_id"]) if self.plan_store else None
+        if plan is None or plan.status != "active":
+            try:
+                store.update_meta(goal=None)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("清除过期目标状态失败：%s", e)
+            return
+        reason = saved.get("pause_reason") if saved.get("status") == "paused" else ""
+        self._goal = GoalState(description=saved.get("description", ""), plan_id=saved["plan_id"],
+                               status="paused", pause_reason=reason or "会话中断后恢复",
+                               iterations=int(saved.get("iterations") or 0))
+        agent.set_goal(self._goal.description, self._goal.plan_id)
+        self._persist_goal(agent)
+        self._goal_event(agent, "restore", reason=self._goal.pause_reason)
+        hint, _ = self._get_plan_hint(self._goal.plan_id)
+        progress = hint.splitlines()[0] if hint else ""
+        self.console.print(Padding(Text.from_markup(
+            f"[cyan]⏸ 目标暂停中（{self._goal.pause_reason}）：{self._goal.description}[/cyan]"
+            f"{chr(10) + '[dim]' + progress + '[/dim]' if progress else ''}"
+            f"\n[dim]回复即续跑；/goal stop 结束目标[/dim]"), self.PADDING))
 
     def describe_goal(self) -> str:
         """/goal 无参数时显示的当前目标状态；没有目标返回空串。"""

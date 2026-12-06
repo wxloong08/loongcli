@@ -157,3 +157,19 @@ def test_posix_sessions_dir_stays_under_projects_root(monkeypatch, tmp_path):
     monkeypatch.setattr(c, "_path_to_slug", lambda p: c._slug_from_str("/app"))
     d = c._project_sessions_dir()
     assert d == tmp_path / "projects" / "app" / "sessions"
+
+
+def test_update_meta_writes_immediately_and_survives_resume(tmp_path):
+    """update_meta 立刻落盘（/goal 暂停后可能直接退出、不再 save），resume 后 meta 里还在（todo 26.4 候选 8）。"""
+    from loongcli.memory.conversation import ConversationStore
+    store = ConversationStore(base_dir=tmp_path)
+    store.update_meta(goal={"plan_id": "p1"})          # 会话文件还不存在：只改内存
+    assert not store.session_path.exists()
+    store.save([{"role": "user", "content": "hi"}])
+    store.update_meta(goal={"plan_id": "p1", "status": "paused"})
+    other = ConversationStore(base_dir=tmp_path)
+    other.resume(store.session_id)
+    assert other.meta["goal"] == {"plan_id": "p1", "status": "paused"}
+    store.update_meta(goal=None)
+    other.resume(store.session_id)
+    assert other.meta["goal"] is None
