@@ -5,12 +5,20 @@ import re
 
 from loongcli.core.llm import LLMClient
 from loongcli.core.stream_collector import StreamCollector
-from loongcli.core.attachments import build_attachments
+from loongcli.core.attachments import POST_COMPACT_CHAR_BUDGET, build_attachments
 from loongcli.core.messages import message_text, to_content_parts, count_images, ORIGIN_KEY, injected, is_real_user
 
 logger = logging.getLogger(__name__)
 
 SUMMARY_TOKEN_RESERVE = 13000
+
+# 压缩后的回差（todo 44）：压缩后的体积仍高于压缩线时，要再涨出这么一截才再压——否则之后每次调模型都会再压一次
+#（实测压缩线 1.2 万时 39 次调用压了 30 次，每次都是一次摘要调用）。余量取压缩线的 15%，至少 2000 token。
+REARM_MARGIN_RATIO = 0.15
+REARM_MARGIN_MIN = 2000
+# 恢复附件里重挂的文件原文，总字数不超过「压缩线 × 这个系数」（且不超过 POST_COMPACT_CHAR_BUDGET）：
+# 0.5 字 / token，约等于压缩线的四分之一（中文约 1–1.5 字一个 token，代码约 3–4 字）
+ATTACHMENT_CHARS_PER_THRESHOLD_TOKEN = 0.5
 
 # 兜底估算里每张图片的固定 token 估值（Qwen 默认每图 token 预算约 1280，设计文档 §7）。
 # message_text 把图片计为 "[图片]" 几个字符，不加这项会严重低估含图历史的体积。
@@ -196,6 +204,7 @@ class Compactor:
         self.plan_store = plan_store
         self.task_manager = task_manager
         self.skill_registry = skill_registry
+        self._rearm_above: int | None = None    # 回差水位：压缩后仍超线时，体积超过它才再压
 
     @property
     def threshold(self) -> int:
@@ -208,10 +217,28 @@ class Compactor:
         self._threshold = value
         self.window_for = None
 
+    @property
+    def attachment_budget(self) -> int:
+        """恢复附件里文件原文的总字数上限：按压缩线换算，大压缩线下仍是原来的固定上限。"""
+        return min(POST_COMPACT_CHAR_BUDGET, max(0, int(self.threshold * ATTACHMENT_CHARS_PER_THRESHOLD_TOKEN)))
+
+    def note_post_compact(self, tokens: int) -> None:
+        """记下压缩后的体积。仍高于压缩线就设回差水位：体积再涨出一截之前不再压（todo 44）。
+        压缩刚完成时用估算值先设一次，下一次请求回报真实值后由 AgentLoop 再调一次校准。"""
+        if tokens > self.threshold:
+            self._rearm_above = tokens + max(REARM_MARGIN_MIN, int(self.threshold * REARM_MARGIN_RATIO))
+            logger.warning("压缩后体积 %d 仍高于压缩线 %d：涨到 %d 之前不再自动压缩",
+                           tokens, self.threshold, self._rearm_above)
+        else:
+            self._rearm_above = None
+
     def should_compact(self, prompt_tokens: int, messages: list[dict]) -> bool:
         if prompt_tokens <= 0:
             return False
         if prompt_tokens <= self.threshold:
+            self._rearm_above = None          # 回落到线下：回差解除（例如 /clear 之后），下次照常按压缩线判断
+            return False
+        if self._rearm_above is not None and prompt_tokens <= self._rearm_above:
             return False
         start = 1 if messages and messages[0].get("role") == "system" else 0
         units = _segment_units(messages, start)
@@ -268,9 +295,12 @@ class Compactor:
         attachments = build_attachments(
             messages, self.plan_store, self.task_manager,
             skill_registry=self.skill_registry, active_skill=active_skill,
+            file_budget=self.attachment_budget,
         )
 
-        return _fix_role_alternation(prefix + attachments, kept_messages)
+        result = _fix_role_alternation(prefix + attachments, kept_messages)
+        self.note_post_compact(_estimate_tokens(result))
+        return result
 
     async def _summarize(self, messages: list[dict], active_skill: str | None = None, mode: str = "auto", pre_tokens: int = 0) -> str:
         instruction = COMPACT_INSTRUCTION

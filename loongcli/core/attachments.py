@@ -44,11 +44,14 @@ def extract_recent_files(messages: list[dict]) -> list[str]:
     return paths
 
 
-def restore_files(paths: list[str]) -> str:
+def restore_files(paths: list[str], budget: int | None = None) -> str:
+    """把最近读过的文件原文重新挂回去。budget 是总字数上限——压缩时由压缩线换算（见 Compactor.attachment_budget），
+    压缩线很小时文件不能比被压掉的还多（todo 44：压完反而变大，之后每次调用都再压）。"""
     if not paths:
         return ""
+    if budget is None:                      # 调用时再取：默认值写成常量会在定义时就固定，改不了也测不了
+        budget = POST_COMPACT_CHAR_BUDGET
     sections: list[str] = []
-    budget = POST_COMPACT_CHAR_BUDGET
     for p in paths:
         try:
             fp = Path(p)
@@ -127,6 +130,7 @@ def build_attachments(
     task_manager: TaskManager | None = None,
     skill_registry=None,
     active_skill: str | None = None,
+    file_budget: int | None = None,
 ) -> list[dict]:
     sections: list[str] = []
 
@@ -135,7 +139,7 @@ def build_attachments(
         sections.append(skill_text)
 
     file_paths = extract_recent_files(messages)
-    file_section = restore_files(file_paths)
+    file_section = restore_files(file_paths, file_budget)
     if file_section:
         sections.append(file_section)
 

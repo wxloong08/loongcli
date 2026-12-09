@@ -805,9 +805,9 @@ input[readonly]:focus {
    tool-blocks span across adjacent turns in .dialog (including across
    hidden [data-sys] ACK nodes), while preserving --dialog-gap (24px)
    around prose turns and real user/assistant exchanges. */
-.dialog > :is(.tool-block, .msg-assistant:has(> .tool-block:last-child))
+:is(.dialog, .archive-zone) > :is(.tool-block, .msg-assistant:has(> .tool-block:last-child))
   + :is(.tool-block, .msg-assistant:has(> .tool-block:first-child)),
-.dialog > :is(.tool-block, .msg-assistant:has(> .tool-block:last-child))
+:is(.dialog, .archive-zone) > :is(.tool-block, .msg-assistant:has(> .tool-block:last-child))
   + [hidden]
   + :is(.tool-block, .msg-assistant:has(> .tool-block:first-child)) {
   margin-top: calc(var(--tool-gap) - var(--dialog-gap));
@@ -1555,4 +1555,66 @@ body.replay .stage {
 
 .tool-block.tool-error {
   border-color: var(--danger-border);
+}
+
+/* ── 完整历史里的归档区与分界（/web 与离线回放共用） ──
+   归档区：左侧虚线 + 整体变淡，滑到任何位置扫一眼左边就知道还在「模型已看不到的旧对话」里；
+   悬停或展开工具条时恢复，方便细读和复制。分界条用强调色，标明上下各是什么。 */
+
+.archive-zone {
+  display: flex;
+  flex-direction: column;
+  gap: var(--dialog-gap);
+  padding-left: 16px;
+  border-left: 2px dashed var(--border-default);
+  min-width: 0;
+}
+
+.archive-zone > :is(.msg, .tool-block) {
+  opacity: 0.72;
+  transition: opacity 150ms var(--ease);
+}
+
+.archive-zone > :is(.msg, .tool-block):is(:hover, :focus-within, [open]) {
+  opacity: 1;
+}
+
+.context-cut {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px;
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  font-size: 13px;
+}
+
+.context-cut-above {
+  color: var(--text-muted);
+}
+
+.context-cut-below {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.jump-current {
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--accent);
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+.jump-current:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 820px) {
+  .archive-zone {
+    padding-left: 10px;
+  }
 }
