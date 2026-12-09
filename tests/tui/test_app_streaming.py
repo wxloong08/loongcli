@@ -39,7 +39,7 @@ class _FakeAgent:
         self._queued_user_inputs = []
         return taken
 
-    async def run_stream(self, user_input, allowed_tools=None, images=None):
+    async def run_stream(self, user_input, allowed_tools=None, images=None, origin=None):
         for e in self._events:
             yield e
             await asyncio.sleep(0)

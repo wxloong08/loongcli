@@ -145,7 +145,8 @@ def display_title(data: dict) -> str:
     title = ((data.get("meta") or {}).get("title") or "").strip()
     msgs = [*(m for seg in data.get("archived_segments") or [] for m in seg.get("messages") or []),
             *(data.get("messages") or [])]
-    first = next((m["content"] for m in msgs if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
+    from loongcli.core.messages import is_real_user
+    first = next((m["content"] for m in msgs if is_real_user(m) and isinstance(m.get("content"), str)), "")
     first = first.replace("\n", " ").strip()
     if not title or len(first) <= len(title) or not first.startswith(title):
         return title

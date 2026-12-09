@@ -118,7 +118,7 @@ class World:
         if self.state.get("crash_after_calls") and self.calls >= self.state["crash_after_calls"]:
             raise SystemExit("模拟进程被杀")
 
-    async def _handle(self, agent, prompt, allowed_tools=None):
+    async def _handle(self, agent, prompt, allowed_tools=None, origin=None):
         if allowed_tools:                                # 规划回合：直接建计划
             plan = Plan(title="集成测试计划", steps=[PlanStep(index=i, description=f"步骤 {i}") for i in range(5)])
             self.plan_store.save(plan)

@@ -301,9 +301,23 @@ function renderContextBlock(label, body, mode, note = "") {
     </details>`;
 }
 
+/* 带来源标记（_origin）的注入消息不是用户说的话（todo 46）：折叠成机器注入块，标上是什么。
+   压缩摘要 / 恢复附件仍走上面 CONTEXT_MARKERS 的前缀判断（旧会话没有标记也能认出来）。 */
+const ORIGIN_LABELS = {
+  verify: ["验证提醒", "md"], goal: ["目标续跑提示", "md"], notify: ["子代理 / 后台任务的消息", "pre"],
+  time: ["时间标记", "pre"], abort: ["中断标记", "pre"], image: ["工具读到的图片", "pre"],
+};
+
+function contentText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return JSON.stringify(content);
+  // 多模态：文字原样，图片记一个占位（原先 JSON 原文整段显示）
+  return content.map(p => (p && p.type === "text") ? p.text : "[图片]").join("\n");
+}
+
 function renderMessage(m, toolResults) {
   if (m.role === "user") {
-    const raw = typeof m.content === "string" ? m.content : JSON.stringify(m.content);
+    const raw = contentText(m.content);
     const [text, note] = splitBoundary(raw);
     for (const [marker, label, mode] of CONTEXT_MARKERS) {
       if (text.startsWith(marker)) {
@@ -311,6 +325,8 @@ function renderMessage(m, toolResults) {
       }
     }
     if (note) return renderContextBlock("压缩边界", text, "pre", note);   // 只有边界行、没有已知标记：也折叠，不当用户消息
+    const origin = ORIGIN_LABELS[m._origin];
+    if (origin) return renderContextBlock(origin[0], text, origin[1]);
     return `<div class="msg msg-user">${esc(text)}</div>`;
   }
   if (m.role === "system") {
@@ -320,7 +336,7 @@ function renderMessage(m, toolResults) {
   if (m.role === "assistant") {
     // 对折叠块的固定应答（"好的，我已了解…"）是协议噪音：并入 system 消息
     // 开关，默认隐藏，勾选"显示 system 消息"可见
-    if (typeof m.content === "string" && CONTEXT_ACKS.has(m.content.trim())) {
+    if (m._origin || (typeof m.content === "string" && CONTEXT_ACKS.has(m.content.trim()))) {
       return `<div class="msg msg-system" data-sys hidden>` +
         `<span class="role-label">ACK</span>${esc(m.content)}</div>`;
     }

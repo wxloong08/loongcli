@@ -27,7 +27,8 @@ def test_long_gap_emits_marker_pair():
     assert msgs[0]["content"].startswith(RESUME_GAP_MARKER)
     assert "6 天" in msgs[0]["content"]
     assert "以当时为准" in msgs[0]["content"]
-    assert msgs[1] == {"role": "assistant", "content": RESUME_GAP_ACK}
+    assert msgs[1] == {"role": "assistant", "content": RESUME_GAP_ACK, "_origin": "time"}
+    assert msgs[0]["_origin"] == "time"     # 注入消息带来源标记：不算用户轮次、回放不当用户输入显示（todo 46）
 
 
 def test_hours_gap_over_threshold():

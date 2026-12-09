@@ -7,7 +7,7 @@ from typing import AsyncIterator
 import httpx
 from openai import AsyncOpenAI
 
-from loongcli.core.messages import inline_image_refs
+from loongcli.core.messages import inline_image_refs, strip_internal_keys
 
 logger = logging.getLogger(__name__)
 
@@ -191,6 +191,8 @@ class LLMClient:
         # （agent 主循环、compactor 摘要、子代理）都经这里，消息历史里只留引用。
         # 随后校验图片配额，放在重试循环外——参数错误重试无意义。
         messages = inline_image_refs(messages)
+        # 内部键（_origin 等，todo 46）只给本地用：在副本上去掉再发，会话里存的那份不动
+        messages = strip_internal_keys(messages)
         count_and_validate_images(messages)
         kwargs: dict = {
             "model": self.model,

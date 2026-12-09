@@ -18,6 +18,7 @@ from loongcli.core.stream_collector import StreamCollector
 from loongcli.core.compact import Compactor, _estimate_tokens
 from loongcli.core.messages import (
     message_text, has_images, build_user_content, recycle_old_images, parse_image_sentinel, MEMORY_REMINDER,
+    ORIGIN_KEY, injected, is_real_user, strip_memory_reminder,
 )
 from loongcli.core.circuit_breaker import CompactCircuitBreaker
 from loongcli.core.telemetry import EventLogger, NULL_TELEMETRY
@@ -312,8 +313,9 @@ class AgentLoop:
                         "role": "tool",
                         "tool_call_id": tc.get("id"),
                         "content": "[用户中断，该调用未执行完成]",
+                        ORIGIN_KEY: "abort",
                     })
-        self.messages.append({"role": "user", "content": "[用户中断了本回合]"})
+        self.messages.append(injected("user", "[用户中断了本回合]", "abort"))
         self._persist()
 
     def queue_user_input(self, text: str) -> None:
@@ -368,9 +370,12 @@ class AgentLoop:
         目标优先取 /goal 描述；没有（普通对话、子代理）就取第一条用户消息——子代理的第一条就是委派给它的任务。"""
         goal = self._goal_description or ""
         if not goal:
-            first = next((m for m in self.messages if m.get("role") == "user"), None)
+            # 第一条「真实」用户消息：压缩之后第一条 user 是压缩边界 + 摘要，resume 之后可能是时间标记（todo 46）。
+            # 一条都没有时退回任意第一条 user——摘要里至少转述了任务
+            first = (next((m for m in self.messages if is_real_user(m)), None)
+                     or next((m for m in self.messages if m.get("role") == "user"), None))
             if first:
-                goal = str(first.get("content") or "")[:500]
+                goal = strip_memory_reminder(message_text(first))[:500]
         step = ""
         if self._active_plan_id and self.plan_store:
             plan = self.plan_store.load(self._active_plan_id)
@@ -858,6 +863,10 @@ class AgentLoop:
             user_response = await approval_future
             if user_response in ("approve", "approve_auto_edits"):
                 self.exit_plan_mode(plan_id=plan_id)
+                # 调研和执行原本共用一次运行的工具调用上限：批准后从零算，大计划不至于执行到一半撞上限（todo 46）
+                self._tool_call_count = 0
+                self._tools_exhausted = False
+                self._exhausted_strikes = 0
                 if user_response == "approve_auto_edits":
                     # 安全语义收在 agent 层：TUI 只回传选择字符串
                     self.permission_checker.auto_accept_edits = True
@@ -904,10 +913,10 @@ class AgentLoop:
                 result = f"{extra_text}\n{placeholder}" if extra_text else placeholder
                 source = args.get("path") or ""
                 label = f"[工具 {tool_name} 返回的图片{'：' + source if source else ''}]"
-                self._pending_images.append({"role": "user", "content": [
+                self._pending_images.append(injected("user", [
                     {"type": "text", "text": label},
                     *({"type": "image_url", "image_url": {"url": ref}} for ref, _ in images),
-                ]})
+                ], "image"))
             else:
                 result = f"{extra_text}\n{NO_VISION_READ_MSG}" if extra_text else NO_VISION_READ_MSG
 
@@ -959,7 +968,7 @@ class AgentLoop:
                 insert_idx = len(self.messages) - 1
             else:
                 insert_idx = len(self.messages)
-            self.messages.insert(insert_idx, {"role": "system", "content": injection})
+            self.messages.insert(insert_idx, injected("system", injection, "recall"))
         except Exception as e:
             logger.warning("Memory recall failed: %s", e)
 
@@ -1030,6 +1039,7 @@ class AgentLoop:
         disable_tools: bool = False,
         allowed_tools: set[str] | None = None,
         images: list[str] | None = None,
+        origin: str | None = None,
     ) -> AsyncIterator:
         """薄包装：turn 级遥测。end 事件在 finally 里发——正常收尾、异常、
         用户 Esc 取消（CancelledError/GeneratorExit）都有归宿，aborted 标记区分。
@@ -1043,7 +1053,7 @@ class AgentLoop:
         try:
             async for ev in self._run_stream_impl(
                 user_input, disable_tools=disable_tools,
-                allowed_tools=allowed_tools, images=images,
+                allowed_tools=allowed_tools, images=images, origin=origin,
             ):
                 yield ev
         except (asyncio.CancelledError, GeneratorExit):
@@ -1062,7 +1072,10 @@ class AgentLoop:
         disable_tools: bool = False,
         allowed_tools: set[str] | None = None,
         images: list[str] | None = None,
+        origin: str | None = None,
     ) -> AsyncIterator:
+        """origin：这次输入是 harness 自己合成的（/goal 续跑、计划执行提示等）时给来源名——消息会带上来源标记、
+        不算用户轮次，也不拼记忆提醒（提醒是给用户提问用的，todo 46）。真实用户输入不传。"""
         # 带图但模型未开视觉 → 立刻拒绝，连文件都不读（首要配置错误，早失败）。
         if images and not getattr(self.llm, "vision", False):
             yield AgentDone(content=NO_VISION_MSG, failed=True)
@@ -1071,7 +1084,7 @@ class AgentLoop:
         # 方案 D（todo 30）：用户消息末尾附一行「对照记忆」。长上下文里记忆就在系统提示中却不被照做——
         # 实测 15 万字历史下违反率 37%，附这一行降到 11%（bench/memory_adherence_eval.py）。
         # 只追加、从不删改，前缀缓存不受影响；每轮只多几十字
-        model_input = user_input + MEMORY_REMINDER if self.memory_reminder else user_input
+        model_input = user_input + MEMORY_REMINDER if self.memory_reminder and not origin else user_input
         if images:
             try:
                 content = build_user_content(model_input, images)
@@ -1085,7 +1098,7 @@ class AgentLoop:
         now = datetime.now()
         self.messages.extend(date_rollover_messages(self._last_turn_date, now))
         self._last_turn_date = now.date()
-        self.messages.append({"role": "user", "content": content})
+        self.messages.append(injected("user", content, origin) if origin else {"role": "user", "content": content})
         # 旧图回收：全局只保留最近 N 张，更旧的替换为占位文本。图片每轮全量重发
         # 且无法被文本摘要，不回收会撑爆 context/成本；原图仍在本地图片库。
         self.messages, recycled = recycle_old_images(self.messages)
@@ -1211,7 +1224,10 @@ class AgentLoop:
 
                 # 验证提醒：改了代码、最后一次改动之后没有通过的测试 → 提醒一次再收尾。
                 # 一回合最多一次，提醒后的那一轮无论结果如何都直接收尾（只提醒、不重试，见 verify_loop 模块说明）。
-                if self._files_modified_this_turn and not self._verify_nudged and not self._test_ran_this_turn:
+                # 最后一次迭代不提醒：提醒后要再跑一次迭代让模型处理，没有了就会落到「已达到迭代上限」，
+                # 把一个正常答完的回合报成撞上限（todo 46，agy 交叉审查发现）
+                if (self._files_modified_this_turn and not self._verify_nudged and not self._test_ran_this_turn
+                        and iteration + 1 < self.max_iterations):
                     from loongcli.core.verify_loop import build_verify_prompt, filter_code_files
                     from loongcli.core.test_discovery import discover_test_command
 
@@ -1228,7 +1244,7 @@ class AgentLoop:
                             changed_files=code_files,
                             test_command=test_cmd,
                         )
-                        self.messages.append({"role": "user", "content": prompt})
+                        self.messages.append(injected("user", prompt, "verify"))
                         self._files_modified_this_turn = []
                         continue  # 让模型处理验证提醒
                     self._files_modified_this_turn = []
@@ -1268,12 +1284,12 @@ class AgentLoop:
 
             if self.task:
                 for mail in self.task.drain_mailbox():
-                    self.messages.append({"role": "user", "content": mail})
+                    self.messages.append(injected("user", mail, "notify"))
 
             if self.task_manager:
                 for notif in self.task_manager.drain_notifications():
                     text = self.task_manager.format_notification(notif)
-                    self.messages.append({"role": "user", "content": text})
+                    self.messages.append(injected("user", text, "notify"))
                     yield TaskNotification(
                         task_id=notif["task_id"],
                         result=notif["result"],

@@ -4,6 +4,8 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from loongcli.core.messages import ORIGIN_KEY
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
@@ -150,6 +152,6 @@ def build_attachments(
 
     content = f"{ATTACHMENT_MARKER}\n\n" + "\n\n".join(sections)
     return [
-        {"role": "user", "content": content},
-        {"role": "assistant", "content": ATTACHMENT_ACK},
+        {"role": "user", "content": content, ORIGIN_KEY: "attachment"},
+        {"role": "assistant", "content": ATTACHMENT_ACK, ORIGIN_KEY: "attachment"},
     ]

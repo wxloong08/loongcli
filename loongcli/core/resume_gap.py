@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 
+from loongcli.core.messages import ORIGIN_KEY
+
 # 触发阈值：间隔超过它、或本地日历日已翻篇，就插标记。
 # 连续工作的轮次之间插标记纯属噪声，只为「离开又回来」这个稀疏事件付出上下文。
 GAP_THRESHOLD = timedelta(hours=4)
@@ -80,8 +82,9 @@ def resume_gap_messages(updated_at: str, now: datetime | None = None) -> list[di
                 last_active=last_local.strftime("%Y-%m-%d %H:%M"),
                 gap=_humanize(delta),
             ),
+            ORIGIN_KEY: "time",
         },
-        {"role": "assistant", "content": RESUME_GAP_ACK},
+        {"role": "assistant", "content": RESUME_GAP_ACK, ORIGIN_KEY: "time"},
     ]
 
 
@@ -128,6 +131,7 @@ def date_rollover_messages(last_turn_date: date | None, now: datetime | None = N
                 weekday=_WEEKDAYS[now.weekday()],
                 stale=last_turn_date.strftime("%Y-%m-%d"),
             ),
+            ORIGIN_KEY: "time",
         },
-        {"role": "assistant", "content": DATE_ROLLOVER_ACK},
+        {"role": "assistant", "content": DATE_ROLLOVER_ACK, ORIGIN_KEY: "time"},
     ]

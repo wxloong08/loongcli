@@ -5,8 +5,8 @@ import re
 
 from loongcli.core.llm import LLMClient
 from loongcli.core.stream_collector import StreamCollector
-from loongcli.core.attachments import ATTACHMENT_MARKER, build_attachments
-from loongcli.core.messages import message_text, to_content_parts, count_images
+from loongcli.core.attachments import build_attachments
+from loongcli.core.messages import message_text, to_content_parts, count_images, ORIGIN_KEY, injected, is_real_user
 
 logger = logging.getLogger(__name__)
 
@@ -91,8 +91,8 @@ def snip(messages: list[dict], threshold: int = SNIP_AGE_THRESHOLD) -> tuple[lis
     result: list[dict] = []
     if system_msg:
         result.append(system_msg)
-    result.append({"role": "user", "content": marker})
-    result.append({"role": "assistant", "content": "好的，已了解。"})
+    result.append(injected("user", marker, "compact"))
+    result.append(injected("assistant", "好的，已了解。", "compact"))
     for turn in keep_turns:
         result.extend(turn)
 
@@ -100,10 +100,12 @@ def snip(messages: list[dict], threshold: int = SNIP_AGE_THRESHOLD) -> tuple[lis
 
 
 def _segment_turns(messages: list[dict], start: int) -> list[list[dict]]:
+    """按真实用户消息分轮。注入的 user 消息（验证提醒、任务通知、时间标记等）留在它所在的那一轮里，
+    不另算一轮——否则 snip 和「退出时压缩」的触发条件都会把它们当成用户轮次（todo 46）。"""
     turns: list[list[dict]] = []
     current: list[dict] = []
     for msg in messages[start:]:
-        if msg["role"] == "user" and current:
+        if is_real_user(msg) and current:
             turns.append(current)
             current = []
         current.append(msg)
@@ -133,16 +135,11 @@ def _segment_units(messages: list[dict], start: int) -> list[list[dict]]:
 
 
 def _kept_unit_count(units: list[list[dict]]) -> int:
-    """保留多少段：最近 KEEP_RECENT_TURNS 个用户轮次里的段，但不超过 KEEP_RECENT_UNITS。"""
-    user_starts = [i for i, u in enumerate(units) if u[0]["role"] == "user"]
+    """保留多少段：最近 KEEP_RECENT_TURNS 个用户轮次里的段，但不超过 KEEP_RECENT_UNITS。
+    只数真实用户消息开头的段：注入的 user 消息也会开新段（保证工具结果不落单），但不占「最近 3 轮」的名额（todo 46）。"""
+    user_starts = [i for i, u in enumerate(units) if is_real_user(u[0])]
     first = user_starts[-KEEP_RECENT_TURNS] if len(user_starts) >= KEEP_RECENT_TURNS else 0
     return min(len(units) - first, KEEP_RECENT_UNITS)
-
-
-def _is_compaction_artifact(msg: dict) -> bool:
-    """上一次压缩留下的摘要 / 重挂附件消息——不当作「本回合的用户任务」钉住。"""
-    text = message_text(msg)
-    return text.startswith("[compact-boundary]") or SUMMARY_MARKER in text[:200] or text.startswith(ATTACHMENT_MARKER)
 
 
 def _replace_tool_results(messages: list[dict]) -> list[dict]:
@@ -179,7 +176,10 @@ def _fix_role_alternation(prefix: list[dict], kept: list[dict]) -> list[dict]:
                 result[-1]["content"] = result[-1].get("content") or None
         elif result and msg["role"] == result[-1]["role"] == "user":
             # user content 可能含图片（多模态 list），必须保图片地合并
-            result[-1] = {**result[-1], "content": _merge_user_content(result[-1].get("content"), msg.get("content"))}
+            merged = {**result[-1], "content": _merge_user_content(result[-1].get("content"), msg.get("content"))}
+            if is_real_user(result[-1]) or is_real_user(msg):
+                merged.pop(ORIGIN_KEY, None)   # 合进了真实用户的话：整条按真实用户算，不能继承注入标记（todo 46）
+            result[-1] = merged
         else:
             result.append(msg)
     return result
@@ -249,18 +249,21 @@ class Compactor:
         kept_messages = []
         for unit in kept_units:
             kept_messages.extend(unit if unit is pending else _replace_tool_results(unit))
-        # 回合中途压缩时保留区从模型回复开始：把本回合的用户消息原样钉在前面，任务原文不靠摘要转述
-        if kept_messages[0]["role"] != "user":
+        # 保留区里没有真实用户消息（回合中途压缩，保留区从模型回复或某条注入消息开始）：把最近一条真实用户消息
+        # 原样钉在最前，任务原文不靠摘要转述。原先只在保留区「不以 user 开头」时才钉、且回退查找会钉到工具图片等
+        # 注入消息上——两种情况下任务原文都丢了（todo 46）
+        if not any(is_real_user(m) for m in kept_messages):
             for unit in reversed(units[:-keep_n]):
-                if unit[0]["role"] == "user" and not _is_compaction_artifact(unit[0]):
-                    kept_messages.insert(0, unit[0])
+                real = next((m for m in reversed(unit) if is_real_user(m)), None)
+                if real is not None:
+                    kept_messages.insert(0, real)
                     break
 
         prefix: list[dict] = []
         if system_msg:
             prefix.append(system_msg)
-        prefix.append({"role": "user", "content": f"{boundary}\n{SUMMARY_MARKER}\n{summary}"})
-        prefix.append({"role": "assistant", "content": SUMMARY_ACK})
+        prefix.append(injected("user", f"{boundary}\n{SUMMARY_MARKER}\n{summary}", "compact"))
+        prefix.append(injected("assistant", SUMMARY_ACK, "compact"))
 
         attachments = build_attachments(
             messages, self.plan_store, self.task_manager,
