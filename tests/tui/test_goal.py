@@ -185,7 +185,7 @@ class TestGoalPrompts:
 class TestGoalPlanningPhase:
     @pytest.mark.asyncio
     async def test_plan_created_and_displayed(self, tui, plan_store):
-        async def fake_handle(agent, prompt, allowed_tools=None):
+        async def fake_handle(agent, prompt, allowed_tools=None, origin=None):
             assert allowed_tools == set(TUI.GOAL_PLANNING_TOOLS)
             plan = Plan(title="Test Plan", steps=[
                 PlanStep(index=0, description="Step A"),
@@ -208,7 +208,7 @@ class TestGoalPlanningPhase:
     async def test_plan_creation_retries(self, tui, plan_store):
         call_count = 0
 
-        async def fake_handle(agent, prompt, allowed_tools=None):
+        async def fake_handle(agent, prompt, allowed_tools=None, origin=None):
             nonlocal call_count
             call_count += 1
             if call_count >= 2:
@@ -229,7 +229,7 @@ class TestGoalPlanningPhase:
 
     @pytest.mark.asyncio
     async def test_plan_creation_fails(self, tui, plan_store):
-        async def fake_handle(agent, prompt, allowed_tools=None):
+        async def fake_handle(agent, prompt, allowed_tools=None, origin=None):
             pass
 
         tui._handle_agent_response = fake_handle
@@ -255,7 +255,7 @@ class TestGoalQuestionsFirst:
         """script：每个规划回合要做的事——字符串 = 模型说这句话（不建计划）；'PLAN' = 建计划。"""
         prompts = []
 
-        async def fake_handle(a, prompt, allowed_tools=None):
+        async def fake_handle(a, prompt, allowed_tools=None, origin=None):
             prompts.append(prompt)
             step = script[len(prompts) - 1]
             if step == "PLAN":
@@ -342,7 +342,7 @@ class TestGoalApprovalPhase:
         plan = self._setup_plan(plan_store)
         handle_calls = []
 
-        async def fake_handle(agent, prompt, allowed_tools=None):
+        async def fake_handle(agent, prompt, allowed_tools=None, origin=None):
             handle_calls.append({"prompt": prompt, "allowed_tools": allowed_tools})
             if allowed_tools is None:
                 for s in plan.steps:
@@ -368,7 +368,7 @@ class TestGoalApprovalPhase:
     async def test_cancel_abandons_plan(self, tui, plan_store):
         plan = self._setup_plan(plan_store)
 
-        async def fake_handle(agent, prompt, allowed_tools=None):
+        async def fake_handle(agent, prompt, allowed_tools=None, origin=None):
             pass
 
         tui._handle_agent_response = fake_handle
@@ -387,7 +387,7 @@ class TestGoalApprovalPhase:
         original = self._setup_plan(plan_store)
         replan_called = False
 
-        async def fake_handle(agent, prompt, allowed_tools=None):
+        async def fake_handle(agent, prompt, allowed_tools=None, origin=None):
             nonlocal replan_called
             if "反馈" in prompt:
                 assert allowed_tools == set(TUI.GOAL_PLANNING_TOOLS)
@@ -424,7 +424,7 @@ class TestGoalExecutionPhase:
         plan = self._setup_approved_goal(tui, plan_store)
         call_count = 0
 
-        async def fake_handle(agent, prompt, allowed_tools=None):
+        async def fake_handle(agent, prompt, allowed_tools=None, origin=None):
             nonlocal call_count
             call_count += 1
             if allowed_tools is None:
@@ -447,7 +447,7 @@ class TestGoalExecutionPhase:
     async def test_stops_on_needs_input(self, tui, plan_store):
         self._setup_approved_goal(tui, plan_store)
 
-        async def fake_handle(agent, prompt, allowed_tools=None):
+        async def fake_handle(agent, prompt, allowed_tools=None, origin=None):
             pass
 
         tui._handle_agent_response = fake_handle
@@ -466,7 +466,7 @@ class TestGoalExecutionPhase:
     async def test_stops_on_stuck(self, tui, plan_store):
         self._setup_approved_goal(tui, plan_store)
 
-        async def fake_handle(agent, prompt, allowed_tools=None):
+        async def fake_handle(agent, prompt, allowed_tools=None, origin=None):
             pass
 
         tui._handle_agent_response = fake_handle
@@ -486,7 +486,7 @@ class TestGoalExecutionPhase:
         plan = self._setup_approved_goal(tui, plan_store)
         exec_count = 0
 
-        async def fake_handle(agent, prompt, allowed_tools=None):
+        async def fake_handle(agent, prompt, allowed_tools=None, origin=None):
             nonlocal exec_count
             if allowed_tools is None:
                 exec_count += 1
@@ -520,7 +520,7 @@ class TestGoalExecutionPhase:
         tui.MAX_GOAL_ITERATIONS = 3
         self._setup_approved_goal(tui, plan_store)
 
-        async def fake_handle(agent, prompt, allowed_tools=None):
+        async def fake_handle(agent, prompt, allowed_tools=None, origin=None):
             pass
 
         tui._handle_agent_response = fake_handle
@@ -558,7 +558,7 @@ class TestGoalTracksOwnPlan:
         stale = self._stale_plan(plan_store)
         holder = {}
 
-        async def fake_handle(agent, prompt, allowed_tools=None):
+        async def fake_handle(agent, prompt, allowed_tools=None, origin=None):
             if allowed_tools is not None:  # 规划：建本次计划
                 holder["plan"] = Plan(title="本次", steps=[PlanStep(index=0, description="做 A")])
                 plan_store.save(holder["plan"])
@@ -587,7 +587,7 @@ class TestGoalTracksOwnPlan:
         stale = self._stale_plan(plan_store)
         holder, prompts = {}, []
 
-        async def fake_handle(agent, prompt, allowed_tools=None):
+        async def fake_handle(agent, prompt, allowed_tools=None, origin=None):
             if allowed_tools is not None:
                 holder["plan"] = Plan(title="本次", steps=[
                     PlanStep(index=0, description="做 A"), PlanStep(index=1, description="做 B"),
@@ -631,7 +631,7 @@ class TestGoalPauseResume:
         """规划回合建计划；执行回合把调用记下来，由 on_exec 决定做什么。"""
         rig = {"plan": None, "exec": [], "on_exec": None}
 
-        async def fake_handle(agent, prompt, allowed_tools=None):
+        async def fake_handle(agent, prompt, allowed_tools=None, origin=None):
             if allowed_tools is not None and allowed_tools:   # 规划（非空工具集）
                 rig["plan"] = Plan(title="本次", steps=[PlanStep(index=i, description=d) for i, d in enumerate(steps)])
                 plan_store.save(rig["plan"])
@@ -831,8 +831,8 @@ class TestGoalPauseResume:
         rig = self._rig(tui, plan_store)
         inner = tui._handle_agent_response
 
-        async def handle(agent, prompt, allowed_tools=None):
-            await inner(agent, prompt, allowed_tools)
+        async def handle(agent, prompt, allowed_tools=None, origin=None):
+            await inner(agent, prompt, allowed_tools, origin=origin)
             return allowed_tools is None            # 执行回合 = 被用户中断
         tui._handle_agent_response = handle
         intent = AsyncMock(return_value=StopIntent.CONTINUE)
@@ -941,7 +941,7 @@ class TestGoalDogfoodFixes:
     def _rig(self, tui, plan_store, steps=("做 A", "做 B", "做 C")):
         rig = {"plan": None, "exec": [], "on_exec": []}
 
-        async def fake_handle(agent, prompt, allowed_tools=None):
+        async def fake_handle(agent, prompt, allowed_tools=None, origin=None):
             if allowed_tools is not None and allowed_tools:
                 rig["plan"] = Plan(title="本次", steps=[PlanStep(index=i, description=d) for i, d in enumerate(steps)])
                 plan_store.save(rig["plan"])

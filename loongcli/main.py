@@ -634,14 +634,12 @@ async def _async_main():
             restore_files, plan_status, task_status,
             ATTACHMENT_MARKER, ATTACHMENT_ACK,
         )
+        from loongcli.core.messages import injected
 
         # Inject summary as conversation history
         if structured_state.get("summary"):
-            agent.messages.append({
-                "role": "user",
-                "content": f"{SUMMARY_MARKER}\n{structured_state['summary']}",
-            })
-            agent.messages.append({"role": "assistant", "content": SUMMARY_ACK})
+            agent.messages.append(injected("user", f"{SUMMARY_MARKER}\n{structured_state['summary']}", "compact"))
+            agent.messages.append(injected("assistant", SUMMARY_ACK, "compact"))
 
         # Rebuild file attachments + plan/task status from live stores
         sections: list[str] = []
@@ -656,8 +654,8 @@ async def _async_main():
             sections.append(ts)
         if sections:
             content = f"{ATTACHMENT_MARKER}\n\n" + "\n\n".join(sections)
-            agent.messages.append({"role": "user", "content": content})
-            agent.messages.append({"role": "assistant", "content": ATTACHMENT_ACK})
+            agent.messages.append(injected("user", content, "attachment"))
+            agent.messages.append(injected("assistant", ATTACHMENT_ACK, "attachment"))
         resumed_plan_id = structured_state.get("plan_id")
         if resumed_plan_id and plan_store.load(resumed_plan_id):
             agent._active_plan_id = resumed_plan_id

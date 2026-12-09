@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from loongcli.core.messages import message_text, strip_memory_reminder, strip_reminder_from_title
+from loongcli.core.messages import is_real_user, message_text, strip_memory_reminder, strip_reminder_from_title
 
 
 def _path_to_slug(project_dir: Path) -> str:
@@ -206,7 +206,7 @@ class ConversationStore:
     def save(self, messages: list[dict]):
         if not self._meta["title"] and messages:
             for m in messages:
-                if m.get("role") == "user":
+                if is_real_user(m):      # 不拿压缩摘要、时间标记等注入消息当标题（todo 46）
                     # content 可能是多模态 list，经 message_text 取纯文本作标题
                     # 先去掉记忆提醒行再截标题：提醒是每条用户消息末尾自动加的，不是用户写的（截断后整句匹配不上）
                     text = strip_memory_reminder(message_text(m))
@@ -214,7 +214,8 @@ class ConversationStore:
                     break
 
         self._meta["updated_at"] = datetime.now(timezone.utc).isoformat()
-        self._meta["turn_count"] = sum(1 for m in messages if m.get("role") == "user")
+        # 只数真实用户消息：验证提醒、压缩摘要、时间标记、子代理来信等注入的 user 消息不算轮次（todo 46）
+        self._meta["turn_count"] = sum(1 for m in messages if is_real_user(m))
 
         # 保留归档段等历史字段——messages 字段只代表「当前工作上下文」，
         # 完整历史 = archived_segments + messages（见 archive_segment / full_history）

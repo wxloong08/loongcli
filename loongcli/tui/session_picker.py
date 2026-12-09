@@ -207,10 +207,11 @@ class SessionPicker:
             return ["(无法加载)"]
         messages = data.get("messages", [])
         lines = []
+        from loongcli.core.messages import is_real_user, message_text, strip_memory_reminder
         for m in messages:
-            if m.get("role") == "user":
-                from loongcli.core.messages import strip_memory_reminder
-                text = strip_memory_reminder(m.get("content", ""))
+            # 只列真实用户消息；多模态（带图）消息走 message_text 取文字，原先直接打印出列表原文（todo 46）
+            if is_real_user(m):
+                text = strip_memory_reminder(message_text(m))
                 preview = text if len(text) <= 60 else text[:60] + "..."
                 lines.append(f"● {preview}")
                 if len(lines) >= 5:

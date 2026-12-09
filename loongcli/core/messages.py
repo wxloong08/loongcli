@@ -70,6 +70,59 @@ def strip_reminder_from_title(title: str) -> str:
     return title[:i].rstrip() if i > 0 else title
 
 
+# ── 运行时注入的消息（todo 46）──────────────────────────────────
+# loongcli 自己往历史里加的消息——验证提醒、压缩摘要与恢复附件、日期 / resume 标记、子代理来信与任务通知、工具读到的图片、
+# 中断标记、/goal 与计划执行的合成提示——大多只能以 role=user 发给模型，但它们不是用户说的话。轮次计数、压缩保留区的
+# 「最近 3 轮」、钉任务原文、自动审核取的「目标」、TUI / web / 回放的展示都要把它们和真实用户消息分开。
+# 新消息带 ORIGIN_KEY 标来源（真实用户消息不带）；发请求前 strip_internal_keys 在副本上去掉所有「_」开头的键
+#（LLMClient.chat_stream 单点）。旧会话没有标记：退回下面的前缀 / 固定应答表——字面量与 compact、attachments、
+# resume_gap、verify_loop、task、agent 里的常量一致，tests/core/test_injected_messages.py 逐个核对，改了那边这里要跟着改。
+ORIGIN_KEY = "_origin"
+
+_LEGACY_USER_PREFIXES = (
+    "[compact-boundary]", "[对话历史摘要]", "[压缩后上下文恢复]", "[snip]",
+    "[会话恢复]", "[日期变更]", "[用户中断了本回合]", "[task-notification]", "## 验证",
+    "[工具",   # 工具读到的图片「[工具 read_file 返回的图片…]」，以及旧会话里的「[工具结果已省略]」
+)
+_LEGACY_ACKS = frozenset({
+    "好的，我已了解之前的对话内容。请继续。",
+    "好的，我已了解恢复的上下文信息，继续工作。",
+    "好的，已了解。",
+    "好的，我已注意到这段时间跳跃，历史中的相对时间按当时理解。",
+    "好的，我已注意到日期变更，后续按新日期推算。",
+})
+
+
+def injected(role: str, content, origin: str) -> dict:
+    """构造一条带来源标记的注入消息。"""
+    return {"role": role, "content": content, ORIGIN_KEY: origin}
+
+
+def is_injected(msg: dict) -> bool:
+    """这条消息是不是 loongcli 自己注入的（不是用户说的、也不是模型的正常回复）。"""
+    if msg.get(ORIGIN_KEY):
+        return True
+    role = msg.get("role")
+    if role == "user":
+        return message_text(msg).startswith(_LEGACY_USER_PREFIXES)
+    if role == "assistant":
+        content = msg.get("content")
+        return isinstance(content, str) and content.strip() in _LEGACY_ACKS
+    return False
+
+
+def is_real_user(msg: dict) -> bool:
+    """真实的用户消息：role=user 且不是注入的。"""
+    return msg.get("role") == "user" and not is_injected(msg)
+
+
+def strip_internal_keys(messages: list[dict]) -> list[dict]:
+    """发请求前去掉所有「_」开头的内部键（如 _origin）：OpenAI 兼容服务可能以 400 拒绝未知字段。
+    返回新列表；有内部键的消息换成浅拷贝，原消息（会话里要存的那份）不动。"""
+    return [{k: v for k, v in m.items() if not k.startswith("_")} if any(k.startswith("_") for k in m) else m
+            for m in messages]
+
+
 def message_text(msg: dict) -> str:
     """提取一条消息的纯文本，兼容 str content 和多模态 list content。
 

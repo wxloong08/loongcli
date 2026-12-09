@@ -29,7 +29,9 @@ from prompt_toolkit.patch_stdout import patch_stdout
 from loongcli.core.agent import AgentLoop, PLAN_MODE_TOOLS
 from loongcli.core.events import TextDelta, ThinkingDelta, ToolCallProgress, ToolCallStart, ToolCallResult, AgentDone, CompactStart, CompactNotice, TaskNotification, ConfirmRequest, BatchProgress, ShellOutput, PlanApproval, QueuedInputInjected
 from loongcli.core.intent import StopIntent, detect_stop_intent
-from loongcli.core.messages import message_text, extract_image_paths, is_image_file, strip_memory_reminder
+from loongcli.core.messages import (
+    message_text, extract_image_paths, is_image_file, strip_memory_reminder, is_injected, is_real_user,
+)
 from loongcli.memory.markdown_store import MarkdownMemoryStore
 from loongcli.memory.conversation import ConversationStore
 from loongcli.tui.commands import CommandContext, CommandRegistry, create_default_registry
@@ -552,32 +554,16 @@ class TUI:
                 if not sid:
                     continue
                 for msg in store.full_history(sid):
-                    if msg.get("role") != "user":
+                    # 只回填真实用户输入，并去掉末尾的记忆提醒（按 ↑ 不该翻出系统注入或提醒尾巴，todo 46）
+                    if not is_real_user(msg):
                         continue
-                    content = message_text(msg)  # 多模态 list 取纯文本
-                    if content and not self._is_internal_message(content):
+                    content = strip_memory_reminder(message_text(msg))  # 多模态 list 取纯文本
+                    if content:
                         entries.append(content)
             for entry in entries[-self._HISTORY_BACKFILL_MAX:]:
                 hist.append_string(entry)
         except OSError:
             pass  # 回填失败不阻塞启动，历史从本次输入开始积累
-
-    @staticmethod
-    def _is_internal_message(content: str) -> bool:
-        """Detect system-injected messages that shouldn't appear on resume."""
-        if not content:
-            return False
-        return (
-            content.startswith("[compact-boundary]")
-            or content.startswith("[压缩后上下文恢复]")
-            or content.startswith("[对话历史摘要]")
-            or content.startswith("[snip]")
-            or content.startswith("[工具")
-            or content.startswith("## 验证")
-            or content == "好的，我已了解之前的对话内容。请继续。"
-            or content == "好的，我已了解恢复的上下文信息，继续工作。"
-            or content == "好的，已了解。"
-        )
 
     def render_history(self, messages: list[dict], max_recent: int = 5):
         conversations: list[tuple[str, str]] = []
@@ -586,7 +572,7 @@ class TUI:
             content = message_text(msg)  # 多模态 list 取纯文本，图片计 [图片]
             if role in ("system", "tool"):
                 continue
-            if self._is_internal_message(content):
+            if is_injected(msg):         # 压缩摘要、恢复附件、时间标记、验证提醒等（含旧会话的前缀判断，todo 46）
                 continue
             if role == "user":
                 conversations.append(("user", strip_memory_reminder(content or "")))
@@ -795,6 +781,7 @@ class TUI:
         agent: AgentLoop,
         user_input: str,
         allowed_tools: set[str] | None = None,
+        origin: str | None = None,
     ) -> bool:
         """回合外壳：把回合跑成可取消任务，Esc / Ctrl+C 中断回合而非崩出应用。返回是否被用户中断。
 
@@ -805,6 +792,7 @@ class TUI:
         # while 循环：轮正常结束后若插话队列有剩余（最后一次 drain 之后才提交的），
         # 逐条自动作为新轮发出——用户按了 Enter 就是提交意图，不该被吃掉。
         pending: str | None = user_input
+        pending_origin = origin          # 只给第一条：之后自动发出的剩余插话是用户自己打的
         auto_send = False
         while pending is not None:
             if auto_send:
@@ -814,7 +802,7 @@ class TUI:
                 self.console.print(line)
 
             turn = asyncio.create_task(
-                self._run_turn_impl(agent, pending, allowed_tools)
+                self._run_turn_impl(agent, pending, allowed_tools, origin=pending_origin)
             )
             loop = asyncio.get_running_loop()
             interrupted = False
@@ -849,6 +837,7 @@ class TUI:
             leftovers = agent.take_queued_inputs()
             if leftovers:
                 pending = leftovers[0]
+                pending_origin = None
                 for extra in leftovers[1:]:
                     agent.queue_user_input(extra)  # 重新排队，下一轮迭代边界注入
                 auto_send = True
@@ -869,6 +858,7 @@ class TUI:
         agent: AgentLoop,
         user_input: str,
         allowed_tools: set[str] | None = None,
+        origin: str | None = None,
     ):
         self.console.print()      # 原满宽分隔线 + 空行；分隔线去掉（同上），只留空行
         self._at_gap = True
@@ -919,7 +909,7 @@ class TUI:
             ))
 
         try:
-            async for event in agent.run_stream(user_input, allowed_tools=allowed_tools, images=images):
+            async for event in agent.run_stream(user_input, allowed_tools=allowed_tools, images=images, origin=origin):
                 if isinstance(event, ThinkingDelta):
                     # 思考内容不逐字上屏：只转圈 + 计时（用户 2026-11-21 提议）。此前每个思考片段都换一次动态区内容，
                     # 输入框跟着高频重画、看起来在闪；现在同一个状态对象挂着不动，只随定时刷新更新秒数
@@ -1560,7 +1550,7 @@ class TUI:
         self.console.print(Padding(line, self.PADDING))
         self._at_gap = False
 
-    async def _goal_execute(self, agent: AgentLoop, prompt: str) -> None:
+    async def _goal_execute(self, agent: AgentLoop, prompt: str, origin: str | None = "goal") -> None:
         """执行循环：跑到计划完成、暂停或用完本次迭代预算。run_goal 与暂停后续跑共用。
 
         停下来的出口只有两类：计划完成/放弃 → 结束目标；其余（等输入、受阻、无进展、自称完成但计划未完成、
@@ -1576,7 +1566,7 @@ class TUI:
                     extra = f"（累计 {goal.iterations}）" if goal.iterations != i else ""
                     self._goal_banner(f"迭代 {i}/{self.MAX_GOAL_ITERATIONS}{extra}")
                 done_before = self._plan_done(goal.plan_id)
-                interrupted = await self._handle_agent_response(agent, prompt)
+                interrupted = await self._handle_agent_response(agent, prompt, origin=origin)
                 done_after = self._plan_done(goal.plan_id)
                 hit_limit = getattr(agent, "run_hit_limit", False) is True   # 只认真 True（测试里的 MagicMock 属性是真值）
                 self._goal_event(agent, "iteration", iteration=i, steps_done_before=done_before,
@@ -1607,6 +1597,7 @@ class TUI:
                             f"[cyan]单次运行触顶，计划有推进（已完成 {done_before}→{done_after} 步），自动续跑[/cyan]"),
                             self.PADDING))
                         prompt = self._goal_continue_prompt(goal.description, plan_hint)
+                        origin = "goal"              # 续跑提示是纯合成的（第一轮的来源由调用方决定）
                         continue
                     self._pause_goal("单次运行触顶且计划无进展", agent)
                     return
@@ -1640,6 +1631,7 @@ class TUI:
                     self.PADDING,
                 ))
                 prompt = self._goal_continue_prompt(goal.description, plan_hint)
+                origin = "goal"              # 续跑提示是纯合成的（第一轮的来源由调用方决定）
 
             # 预算用完：再给一轮不带工具的收尾，让模型交代进度与下一步；触顶 ≠ 完成
             self.console.print(Padding(
@@ -1649,7 +1641,7 @@ class TUI:
                 self.PADDING,
             ))
             await self._handle_agent_response(
-                agent, self._goal_wrapup_prompt(goal.description, plan_hint), allowed_tools=set(),
+                agent, self._goal_wrapup_prompt(goal.description, plan_hint), allowed_tools=set(), origin="goal",
             )
             self._pause_goal("迭代上限", agent)
         finally:
@@ -1691,7 +1683,8 @@ class TUI:
         self._persist_goal(agent)
         self._goal_event(agent, "resume")
         self.console.print(Padding(Text.from_markup("[dim]── 目标续跑 ──[/dim]"), self.PADDING))
-        await self._goal_execute(agent, self._goal_resume_prompt(goal.description, user_input, plan_hint))
+        # 续跑提示开头就是用户刚回复的原话：算真实用户输入，不标注入
+        await self._goal_execute(agent, self._goal_resume_prompt(goal.description, user_input, plan_hint), origin=None)
 
     def stop_goal(self, agent: AgentLoop) -> None:
         """/goal stop：结束目标，未完成的计划标放弃——否则它会作为「活跃计划」进入之后每个会话的系统提示。"""

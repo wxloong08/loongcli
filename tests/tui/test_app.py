@@ -1,4 +1,6 @@
 import pytest
+
+from loongcli.core.messages import is_injected
 from loongcli.tui.app import TUI
 
 
@@ -244,50 +246,67 @@ class TestResolveImages:
         assert "A\nA" in out and "B\nB" in out
 
 
-class TestIsInternalMessage:
+class TestIsInjectedLegacy:
+    """旧会话没有 _origin 标记：TUI 回放靠共享的前缀 / 固定应答判断（原 TUI._is_internal_message，todo 46 合并进 messages.is_injected）。"""
+
+    @staticmethod
+    def _u(text):
+        return {"role": "user", "content": text}
+
+    @staticmethod
+    def _a(text):
+        return {"role": "assistant", "content": text}
+
     def test_compact_boundary(self):
-        assert TUI._is_internal_message("[compact-boundary] mode=auto | pre_tokens=100")
+        assert is_injected(self._u("[compact-boundary] mode=auto | pre_tokens=100"))
 
     def test_context_recovery(self):
-        assert TUI._is_internal_message("[压缩后上下文恢复]\n\n## 最近文件\n...")
+        assert is_injected(self._u("[压缩后上下文恢复]\n\n## 最近文件\n..."))
 
     def test_summary_marker(self):
-        assert TUI._is_internal_message("[对话历史摘要]\n## 1. 主要意图\n...")
+        assert is_injected(self._u("[对话历史摘要]\n## 1. 主要意图\n..."))
 
     def test_summary_ack(self):
-        assert TUI._is_internal_message("好的，我已了解之前的对话内容。请继续。")
+        assert is_injected(self._a("好的，我已了解之前的对话内容。请继续。"))
 
     def test_attachment_ack(self):
-        assert TUI._is_internal_message("好的，我已了解恢复的上下文信息，继续工作。")
+        assert is_injected(self._a("好的，我已了解恢复的上下文信息，继续工作。"))
 
     def test_short_ack(self):
-        assert TUI._is_internal_message("好的，已了解。")
+        assert is_injected(self._a("好的，已了解。"))
 
     def test_snip_marker(self):
-        assert TUI._is_internal_message("[snip] 已删除 10 条远古消息")
+        assert is_injected(self._u("[snip] 已删除 10 条远古消息"))
 
     def test_tool_placeholder(self):
-        assert TUI._is_internal_message("[工具结果已省略]")
+        assert is_injected(self._u("[工具结果已省略]"))
 
     def test_verify_prompt(self):
-        assert TUI._is_internal_message("## 验证\n\n本轮修改了 3 个文件:")
+        assert is_injected(self._u("## 验证\n\n本轮修改了 3 个文件:"))
 
     def test_verify_retry(self):
-        assert TUI._is_internal_message("## 验证 — 第 2 轮重试\n\n上一轮验证失败。")
+        assert is_injected(self._u("## 验证 — 第 2 轮重试\n\n上一轮验证失败。"))
+
+    def test_resume_gap_marker(self):
+        """原 TUI 表里漏了它：resume 后「[会话恢复]」显示成用户敲的话（todo 46）。"""
+        assert is_injected(self._u("[会话恢复] 上次活动 2026-12-07 00:44，距今 3 天。"))
 
     def test_normal_user_message(self):
-        assert not TUI._is_internal_message("给loongcli加一个 /status 命令")
+        assert not is_injected(self._u("给loongcli加一个 /status 命令"))
 
     def test_empty_content(self):
-        assert not TUI._is_internal_message("")
+        assert not is_injected(self._u(""))
 
     def test_none_content(self):
-        assert not TUI._is_internal_message(None)
+        assert not is_injected(self._u(None))
 
 
 def test_render_history_skips_internal_messages():
-    """Internal messages (compact, verify, tool) should not be rendered."""
+    """resume 回放只显示真实对话：压缩摘要、恢复附件、验证提醒、时间标记、带 _origin 的注入都不显示（todo 46）。"""
+    from io import StringIO
+    from rich.console import Console
     tui = TUI()
+    tui.console = Console(file=StringIO(), width=200, force_terminal=False)
     messages = [
         {"role": "system", "content": "system prompt"},
         {"role": "user", "content": "hello"},
@@ -299,29 +318,17 @@ def test_render_history_skips_internal_messages():
         {"role": "assistant", "content": "好的，我已了解恢复的上下文信息，继续工作。"},
         {"role": "tool", "content": "file contents here"},
         {"role": "user", "content": "## 验证\n\n本轮修改了 2 个文件:\n- src/foo.py"},
+        {"role": "user", "content": "子代理发来的消息", "_origin": "notify"},
         {"role": "user", "content": "continue working"},
+        {"role": "user", "content": "[会话恢复] 上次活动 2026-12-07 00:44，距今 3 天。"},
+        {"role": "assistant", "content": "好的，我已注意到这段时间跳跃，历史中的相对时间按当时理解。"},
     ]
-    conversations = []
-    for msg in messages:
-        role = msg.get("role", "")
-        content = msg.get("content", "")
-        if role in ("system", "tool"):
-            continue
-        if tui._is_internal_message(content):
-            continue
-        if role == "user":
-            conversations.append(("user", content or ""))
-        elif role == "assistant" and content:
-            conversations.append(("assistant", content))
-
-    assert len(conversations) == 3
-    assert conversations[0] == ("user", "hello")
-    assert conversations[1] == ("assistant", "hi there")
-    assert conversations[2] == ("user", "continue working")
-
-
-# ── Shift+Tab 规划模式切换 ──
-
+    tui.render_history(messages)
+    out = tui.console.file.getvalue()
+    assert "hello" in out and "hi there" in out and "continue working" in out
+    for hidden in ("compact-boundary", "对话历史摘要", "压缩后上下文恢复", "## 验证", "子代理发来的消息",
+                   "会话恢复", "时间跳跃", "我已了解"):
+        assert hidden not in out, hidden
 def test_toggle_plan_mode_roundtrip():
     from io import StringIO
     from unittest.mock import MagicMock
