@@ -457,7 +457,7 @@ def _build_result(stdout_lines: list[str], stderr_lines: list[str], returncode: 
     output = "\n".join(parts).strip()
 
     if returncode != 0:
-        hint = _exit_code_hint(returncode)
+        hint = _exit_code_hint(returncode, output)
         if hint:
             output = f"[exit code: {returncode} — {hint}]\n{output}"
         else:
@@ -469,17 +469,24 @@ def _build_result(stdout_lines: list[str], stderr_lines: list[str], returncode: 
     return output if output else "(no output)"
 
 
-def _exit_code_hint(code: int) -> str:
+def _exit_code_hint(code: int, output: str = "") -> str:
     """Return a human-readable hint for common exit codes."""
     if code == 1:
         return "一般错误"
     if code == 2:
         return "命令用法错误（参数可能不正确）"
-    if code in (126, 127):
+    if code == 126:
+        return "命令不可执行（请检查权限或格式）"
+    if code == 127:
+        # Windows + MSYS2 Git Bash 下，原生子进程调 abort() / 缺 DLL 也会以 127 退出且无 bash "not found" 报错；
+        # 若一口咬定「命令不存在」，模型会反复换 python 路径空转（2026-12-09 gemini dogfood 连花 5 次调用）
+        low = output.lower()
+        if platform.system() == "Windows" and "not found" not in low and "no such file" not in low:
+            return "命令不存在，或 Windows 子进程异常中止（如 abort / DLL 缺失）"
         return "命令不存在或不可执行（请检查是否安装）"
-    if platform.system() != "Windows":
-        if code == 137:
-            return "进程被 SIGKILL 终止（可能是 OOM）"
-        if code == 139:
-            return "段错误 SIGSEGV（内存访问越界）"
+    if code == 139 or (platform.system() == "Windows" and code == 2816):
+        # MSYS2 Git Bash 在 Windows 原生子进程触发 0xC0000005 访问冲突时返回 2816（11 << 8，SIGSEGV）
+        return "进程崩溃（SIGSEGV / 内存访问越界）"
+    if platform.system() != "Windows" and code == 137:
+        return "进程被 SIGKILL 终止（可能是 OOM）"
     return ""

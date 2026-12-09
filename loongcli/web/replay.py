@@ -115,7 +115,7 @@ def scan_sensitive(data: dict) -> list[Finding]:
 
 def prepare_session(data: dict, include_system: bool = False) -> dict:
     """回放页要显示的数据：默认去掉 system 消息（装着 LOONG.md、记忆索引），去掉用户消息末尾的记忆提醒行。"""
-    from loongcli.core.messages import strip_memory_reminder
+    from loongcli.core.messages import strip_reminder_from_content
     out = copy.deepcopy(data)
 
     def clean(msgs: list) -> list:
@@ -123,8 +123,8 @@ def prepare_session(data: dict, include_system: bool = False) -> dict:
         for m in msgs or []:
             if m.get("role") == "system" and not include_system:
                 continue
-            if m.get("role") == "user" and isinstance(m.get("content"), str):
-                m["content"] = strip_memory_reminder(m["content"])
+            if m.get("role") == "user":
+                m["content"] = strip_reminder_from_content(m.get("content"))
             kept.append(m)
         return kept
 

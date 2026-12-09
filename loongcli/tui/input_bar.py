@@ -43,6 +43,50 @@ PRINT_COALESCE = 0.03  # 打印合批窗口（秒）：窗口内的多次打印�
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_COMPACT_LIMIT_RE = re.compile(r"（压缩线\s*([^）]+)）")
+
+
+def _fit_toolbar(left_raw: str, right_raw: str, width: int, *, dialog: bool = False) -> str:
+    """按终端宽度渐进排版底栏（左：操作提示；右：模型、思考档位、上下文等）。
+
+    之前 `gap < 2` 就直接 `right = ""`，119/120 列窗口一旦上下文过 100K（左右合计差 1~2 列）整个右下角就会瞬间消失。
+    渐进降级顺序：
+    1. 原样能放下（中间至少留 2 格）→ 原样；
+    2. 先把右侧冗长的「上下文 246K（压缩线 1M）」收紧为「上下文 246K/1M」（立省 10 列，120 列窗口两边都能完整放下）；
+    3. 普通模式下优先从右往左按 ` · ` 缩短左侧静态按键提示（保住右侧实时模型与上下文状态）；对话框模式左侧是当前操作键，不缩左侧；
+    4. 仍放不下时，把右侧按 ` · ` 从右往左逐段收窄（至少尽量保住模型名）；
+    5. 极端窄窗或单段超长连模型名都放不下时，恢复左侧并省掉右侧。
+    """
+    full_left = "  " + left_raw
+
+    def _gap(l_str: str, r_str: str) -> int:
+        return width - get_cwidth(l_str) - get_cwidth(r_str) - 1
+
+    if not right_raw:
+        return full_left + " " * max(0, width - get_cwidth(full_left) - 1)
+    if _gap(full_left, right_raw) >= 2:
+        return full_left + " " * _gap(full_left, right_raw) + right_raw
+
+    right = _COMPACT_LIMIT_RE.sub(r"/\1", right_raw)
+    if _gap(full_left, right) >= 2:
+        return full_left + " " * _gap(full_left, right) + right
+
+    work_left = full_left
+    if not dialog and " · " in left_raw:
+        left_parts = left_raw.split(" · ")
+        for k in range(len(left_parts) - 1, 0, -1):
+            cand_left = "  " + " · ".join(left_parts[:k])
+            if _gap(cand_left, right) >= 2:
+                return cand_left + " " * _gap(cand_left, right) + right
+        work_left = "  " + left_parts[0]
+
+    right_parts = right.split(" · ")
+    for k in range(len(right_parts), 0, -1):
+        cand_right = " · ".join(right_parts[:k])
+        if _gap(work_left, cand_right) >= 2:
+            return work_left + " " * _gap(work_left, cand_right) + cand_right
+
+    return full_left + " " * max(0, width - get_cwidth(full_left) - 1)
 
 
 def _display_rows(text: str, width: int) -> int:
@@ -366,12 +410,7 @@ class InputBar:
             if self._ask_draft is not None:
                 left += "（正在打的内容已收起，选完放回）"
         width = self._width()
-        left = "  " + left
-        gap = width - get_cwidth(left) - get_cwidth(right) - 1
-        if gap < 2:                     # 放不下：先砍右边
-            right = ""
-            gap = max(0, width - get_cwidth(left) - 1)
-        line = left + " " * gap + right
+        line = _fit_toolbar(left, right, width, dialog=bool(self._picker or self._choice))
         return ANSI(self._rule() + "\n\x1b[2m" + line + "\x1b[0m")
 
     def _mode(self) -> str:

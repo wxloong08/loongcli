@@ -76,11 +76,16 @@ class WebAPI:
         data = load_session(slug, session_id, projects_root=self.projects_root)
         if data is None:
             return _err(404, "会话不存在")
-        # 用户消息末尾的记忆提醒行只给模型看（todo 30 方案 D），查看会话时去掉
-        from loongcli.core.messages import strip_memory_reminder
-        for m in data.get("messages", []):
-            if m.get("role") == "user" and isinstance(m.get("content"), str):
-                m["content"] = strip_memory_reminder(m["content"])
+        # 用户消息末尾的记忆提醒行只给模型看（todo 30 方案 D），查看会话时去掉（含多模态贴图消息与归档段，todo 47.5）
+        from loongcli.core.messages import strip_reminder_from_content
+        for group in (
+            data.get("messages") or [],
+            data.get("compact_messages") or [],
+            *(seg.get("messages") or [] for seg in (data.get("archived_segments") or [])),
+        ):
+            for m in group:
+                if m.get("role") == "user":
+                    m["content"] = strip_reminder_from_content(m.get("content"))
         return 200, data
 
     # ── 记忆（CRUD） ──────────────────────────────────────────

@@ -206,21 +206,21 @@ class LLMClient:
 
         last_error: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
-            yielded = False
+            committed = False
             try:
                 stream = await self.client.chat.completions.create(**kwargs)
                 if self._provider_type == "gemini":
                     stream = _split_gemini_thoughts(stream)
                 async for chunk in stream:
-                    yielded = True
+                    if not committed and _chunk_commits_output(chunk):
+                        committed = True
                     yield chunk
                 return
             except Exception as e:
-                if yielded:
-                    # 流已开始产出：部分 chunk 已被消费方处理（渲染上屏、灌进
-                    # collector），从头重试会把新流重复叠进同一消费方——正文重复、
-                    # 工具参数拼接损坏。只能上抛，由 agent 层显式报错给用户。
-                    logger.warning("LLM 流中断（已产出部分 chunk，不可重试）: %s", e)
+                if committed:
+                    # 流已开始产出正文或工具参数：部分内容已被消费方渲染/收集，从头重试会造成正文重复或参数拼接损坏。
+                    # 仅收到空 role 头或思考摘要（TUI 只转圈计时、不落历史）时未 committed，仍允许走下面的退避重试（todo 47.6）。
+                    logger.warning("LLM 流中断（已产出部分正文/工具调用，不可重试）: %s", e)
                     raise
                 last_error = e
                 logger.warning("LLM request failed (attempt %d/%d): %s", attempt, self.max_retries, e)
@@ -229,6 +229,21 @@ class LLMClient:
                     await asyncio.sleep(delay)
 
         raise last_error
+
+
+def _chunk_commits_output(chunk) -> bool:
+    """该 chunk 是否已携带不可逆输出（非空正文 content 或 tool_calls）。"""
+    choices = getattr(chunk, "choices", None)
+    if not choices:
+        return False
+    delta = getattr(choices[0], "delta", None)
+    if delta is None:
+        return False
+    content = getattr(delta, "content", None)
+    if isinstance(content, str) and content:
+        return True
+    tool_calls = getattr(delta, "tool_calls", None)
+    return isinstance(tool_calls, (list, tuple)) and bool(tool_calls)
 
 
 _THOUGHT_OPEN, _THOUGHT_CLOSE = "<thought>", "</thought>"
