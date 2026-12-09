@@ -4,6 +4,14 @@ A general-purpose AI Agent CLI built from scratch, inspired by Claude Code's arc
 
 ![loongcli demo](assets/demo.gif)
 
+## Session replays
+
+Three real, unedited sessions on a small demo project, exported with `loongcli export-replay` and readable in the browser ([all replays](https://wxloong08.github.io/loongcli-demo/) · [demo repo](https://github.com/wxloong08/loongcli-demo)):
+
+1. **[Plan Mode](https://wxloong08.github.io/loongcli-demo/replays/plan/)** — read-only research, a plan with acceptance criteria per step, approval in the terminal, then step-by-step execution; the planning guard blocks two attempts to run pytest.
+2. **[Context compaction](https://wxloong08.github.io/loongcli-demo/replays/refactor/)** — one compaction in the middle of a two-part task, and the agent finishes the work from the summary (threshold lowered to 32K tokens for the demo).
+3. **[Fixing a failing test](https://wxloong08.github.io/loongcli-demo/replays/fix/)** — reproduce, read, fix, run all tests; the page notes one check the agent reported without verifying it against the output.
+
 ## Architecture
 
 ```
