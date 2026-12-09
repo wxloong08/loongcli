@@ -53,8 +53,29 @@ MEMORY_REMINDER = "\n\n（回答前对照系统提示里的记忆索引：适用
 
 
 def strip_memory_reminder(text: str) -> str:
-    """去掉用户消息末尾的记忆提醒行（给人看的地方用）。"""
-    return text[: -len(MEMORY_REMINDER)] if isinstance(text, str) and text.endswith(MEMORY_REMINDER) else text
+    """去掉用户消息里的记忆提醒行（给人看的地方用）。
+
+    纯文本消息的提醒在最末尾；带图的多模态消息经 message_text 拼接后，提醒后面还会紧跟 `[图片]`
+    或 `[图片已省略：超出保留窗口]`，只看 endswith 会漏剥（todo 47.5）。
+    """
+    if not isinstance(text, str) or MEMORY_REMINDER not in text:
+        return text
+    return text.replace(MEMORY_REMINDER, "")
+
+
+def strip_reminder_from_content(content):
+    """去掉用户消息 content 里的记忆提醒行：兼容纯文本 str 与多模态 list（Alt+V 贴图消息，todo 47.5）。
+    返回新值，不原地改动传入的 list / dict。"""
+    if isinstance(content, str):
+        return strip_memory_reminder(content)
+    if isinstance(content, list):
+        return [
+            {**part, "text": strip_memory_reminder(part["text"])}
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+            else part
+            for part in content
+        ]
+    return content
 
 
 # 提醒行的开头几个字：会话标题是截断过的（换行变空格、只留 60 字），整句提醒匹配不上，按开头定位

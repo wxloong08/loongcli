@@ -38,8 +38,10 @@ def _proxy_env() -> dict[str, str]:
 
 
 def _stdio_env(cfg_env: dict | None) -> dict | None:
-    """stdio server 的额外环境变量：代理变量 + config 里的 env（config 优先）。两者都空时返回 None，沿用 SDK 默认环境。"""
-    env = {**_proxy_env(), **(cfg_env or {})}
+    """stdio server 的额外环境变量：代理变量 + PYTHONUSERBASE（若已设）+ config 里的 env（config 优先）。
+    隔离 APPDATA 时靠 PYTHONUSERBASE 保留用户级 site-packages，MCP SDK 默认白名单不带它会导致 Python MCP 服务缺包断连（todo 47.6）。"""
+    user_base = {"PYTHONUSERBASE": base} if (base := os.environ.get("PYTHONUSERBASE")) else {}
+    env = {**_proxy_env(), **user_base, **(cfg_env or {})}
     return env or None
 
 

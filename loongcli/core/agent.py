@@ -224,6 +224,8 @@ class AgentLoop:
         self._goal_description: str = ""  # /goal 执行期的目标原话（常驻系统提示），见 set_goal
         self._last_checkpoint: str | None = None
         self._files_modified_this_turn: list[str] = []
+        self._existed_before_turn: dict[str, bool] = {}
+        self._created_files_this_turn: set[str] = set()
         # 读后写硬闸的状态表：normcase(resolve(path)) → (mtime_ns, size)。
         # 覆盖已存在的文件前必须本会话读过且读后未被外部改动——防「凭（compact 后
         # 退化的）记忆整篇重写」这一事故根因。每个 AgentLoop 实例独立，子代理同样约束。
@@ -368,15 +370,25 @@ class AgentLoop:
     def _review_context(self) -> tuple[str, str]:
         """自动审核用的上下文：(目标, 计划当前步骤)。审核器据此判断命令是否超出当前步骤范围。
 
-        目标优先取 /goal 描述；没有（普通对话、子代理）就取第一条用户消息——子代理的第一条就是委派给它的任务。"""
+        目标优先取 /goal 描述；没有（普通对话、子代理）就取真实用户消息——多轮会话同时拼入首条背景与最新一条用户指令，
+        防止首轮「先读代码出方案」在后续用户已确认或提新 bug 后仍被审核器当成只读约束（todo 47.2）。"""
         goal = self._goal_description or ""
         if not goal:
-            # 第一条「真实」用户消息：压缩之后第一条 user 是压缩边界 + 摘要，resume 之后可能是时间标记（todo 46）。
-            # 一条都没有时退回任意第一条 user——摘要里至少转述了任务
-            first = (next((m for m in self.messages if is_real_user(m)), None)
-                     or next((m for m in self.messages if m.get("role") == "user"), None))
-            if first:
-                goal = strip_memory_reminder(message_text(first))[:500]
+            real_users = [m for m in self.messages if is_real_user(m)]
+            if real_users:
+                first_text = strip_memory_reminder(message_text(real_users[0])).strip()
+                last_text = strip_memory_reminder(message_text(real_users[-1])).strip()
+                if len(real_users) > 1 and last_text and last_text != first_text:
+                    head = first_text[:240]
+                    tail = last_text[: max(100, 485 - len(head))]
+                    goal = f"{head}\n当前轮用户最新指令：{tail}"[:500]
+                else:
+                    goal = first_text[:500]
+            else:
+                # 一条真实用户消息都没有时退回任意第一条 user——摘要里至少转述了任务
+                first = next((m for m in self.messages if m.get("role") == "user"), None)
+                if first:
+                    goal = strip_memory_reminder(message_text(first))[:500]
         step = ""
         if self._active_plan_id and self.plan_store:
             plan = self.plan_store.load(self._active_plan_id)
@@ -470,6 +482,15 @@ class AgentLoop:
                 )
         return None
 
+    def _resolve_turn_file(self, f: str) -> tuple[Path, str]:
+        """解析工具路径为 (绝对路径, 归一键)，供本回合新建/删除判定使用。"""
+        p = Path(f)
+        if not p.is_absolute():
+            base = self.checkpoint_manager.cwd if self.checkpoint_manager else Path.cwd()
+            p = base / p
+        norm = os.path.normcase(os.path.abspath(str(p)))
+        return p, norm
+
     def _maybe_checkpoint(self, tool_name: str, args: dict) -> None:
         """Save a checkpoint before file-modifying tool calls."""
         if not self.checkpoint_manager:
@@ -480,8 +501,6 @@ class AgentLoop:
         try:
             files = self._extract_file_args(tool_name, args)
             self._last_checkpoint = self.checkpoint_manager.save(files)
-            if self._last_checkpoint:
-                self._files_modified_this_turn.extend(files)
         except Exception:
             logger.debug("checkpoint save failed", exc_info=True)
 
@@ -547,6 +566,10 @@ class AgentLoop:
         if gate_err:
             yield ("__result__", gate_err)
             return
+        if tool_name in ("write_file", "edit_file"):
+            for fp in self._extract_file_args(tool_name, args):
+                p, key = self._resolve_turn_file(fp)
+                self._existed_before_turn.setdefault(key, p.exists())
         self._maybe_checkpoint(tool_name, args)
         tool = self.tool_registry._tools.get(tool_name)
         if not tool or not getattr(tool, 'supports_progress', False):
@@ -821,20 +844,24 @@ class AgentLoop:
             for fp in self._extract_file_args(tool_name, args):
                 await self.lsp_manager.invalidate_doc(fp)
 
-        if tool_name in ("edit_file", "write_file"):
-            from loongcli.core.verify_loop import filter_code_files
-            # 只有改了代码才作废「已测过」：测完把证据写进 todo.md/README 不该再招来一次验证提醒
-            # （dogfood exec-2/3：测试通过 → 写 todo.md → 收尾，旧逻辑因此多提醒一轮）
-            if filter_code_files(self._extract_file_args(tool_name, args)):
-                self._test_ran_this_turn = False
-
-        # 读后写闸门状态更新：读过的文件记录 (mtime_ns, size)；写/改成功视同已知
-        # 最新内容，后续连续修改无需重读。工具级错误（"错误："）与拒绝（"⚠"）不记录。
+        # 读后写闸门与本回合改动记录：只在实际写/改成功时更新（工具报错或被拒绝不记，单次新建新文件也正常计入，todo 47.3）
         if isinstance(result, str) and not tool_errored:
             if tool_name == "read_file" and not result.startswith("错误"):
                 self._record_file_state(args.get("path", ""))
             elif tool_name in ("write_file", "edit_file") and result.startswith("成功"):
-                self._record_file_state(args.get("path", ""))
+                from loongcli.core.verify_loop import filter_code_files
+                files = self._extract_file_args(tool_name, args)
+                for fp in files:
+                    self._record_file_state(fp)
+                    p, key = self._resolve_turn_file(fp)
+                    if self._existed_before_turn.get(key) is False and p.exists():
+                        self._created_files_this_turn.add(key)
+                        self._files_modified_this_turn.append(fp)
+                    elif self._existed_before_turn.get(key) is True:
+                        self._files_modified_this_turn.append(fp)
+                # 只有改了代码才作废「已测过」：测完把证据写进 todo.md/README 不该再招来一次验证提醒
+                if filter_code_files(files):
+                    self._test_ran_this_turn = False
 
         if tool_name == "shell" and isinstance(result, str):
             from loongcli.core.verify_loop import detect_test_failure, is_test_command
@@ -1113,6 +1140,8 @@ class AgentLoop:
         self._exhausted_strikes = 0
         self._pending_images = []  # 防上一轮异常中断的残留
         self._files_modified_this_turn = []
+        self._existed_before_turn = {}
+        self._created_files_this_turn = set()
         self._test_ran_this_turn = False
         self._verify_nudged = False
 
@@ -1237,7 +1266,15 @@ class AgentLoop:
                     from loongcli.core.verify_loop import build_verify_prompt, filter_code_files
                     from loongcli.core.test_discovery import discover_test_command
 
-                    code_files = list(dict.fromkeys(filter_code_files(self._files_modified_this_turn)))
+                    # 剔除「本回合新建、但在收尾前已被 agent 自己删掉」的临时诊断脚本（净改动为零，如 scripts/_tmp_zoom.py，todo 47.3）
+                    live_modified = [
+                        f for f in self._files_modified_this_turn
+                        if not (
+                            (resolved := self._resolve_turn_file(f))[1] in self._created_files_this_turn
+                            and not resolved[0].exists()
+                        )
+                    ]
+                    code_files = list(dict.fromkeys(filter_code_files(live_modified)))
                     if code_files:
                         test_cmd = discover_test_command(changed_files=code_files)
                         self._verify_nudged = True

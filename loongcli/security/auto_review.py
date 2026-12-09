@@ -122,9 +122,10 @@ class AutoReviewer:
     def __init__(self, llm, timeout: float = REVIEW_TIMEOUT_S):
         self.llm = llm
         self.timeout = timeout
-        # 会话内缓存：同一工具 + 同一完整参数只审一次（重复跑同一条测试命令不重复花钱）。
+        # 会话内缓存：同一工具 + 同一完整参数在允许时直接复用；若上次被拦下，仅在 goal 未变时复用
+        #（多轮对话中首轮可能要求「只读代码先出方案」，次轮用户回复「确认」后 goal 更新，不能被旧拦下结果永久锁死）。
         # 审核失败的结果不缓存——超时是暂时的，不能让一次网络抖动永久拦住一条命令
-        self._cache: dict[str, ReviewResult] = {}
+        self._cache: dict[str, tuple[str, ReviewResult]] = {}
 
     @staticmethod
     def _key(tool_name: str, args: dict) -> str:
@@ -145,8 +146,9 @@ class AutoReviewer:
                      cwd: str = "", files: dict[str, str] | None = None) -> ReviewResult:
         key = self._key(tool_name, args)
         hit = self._cache.get(key)
-        if hit is not None:
-            return ReviewResult(hit.allowed, hit.category, hit.reason, cached=True)
+        if hit is not None and (hit[1].allowed or hit[0] == goal):
+            res = hit[1]
+            return ReviewResult(res.allowed, res.category, res.reason, cached=True)
 
         prompt = self.build_prompt(tool_name, args, goal=goal, step=step, cwd=cwd, files=files)
         try:
@@ -166,5 +168,5 @@ class AutoReviewer:
         result = _parse(raw)
         if result is None:
             return ReviewResult(False, "审核失败", "审核输出无法解析，按拦下处理", failed=True)
-        self._cache[key] = result
+        self._cache[key] = (goal, result)
         return result
