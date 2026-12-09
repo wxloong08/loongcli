@@ -257,6 +257,7 @@ class AgentLoop:
         # manager 共用项目级目录（uuid 文件名无碰撞）。懒建目录，构造期无副作用。
         self._result_manager = ToolResultManager(spill_dir=project_tool_results_dir())
         self._compact_breaker = CompactCircuitBreaker()
+        self._calibrate_after_compact = False   # 压缩后下一次请求回报真实体积时，拿它校准压缩器的回差水位（todo 44）
         # 执行中排队的用户插话：TUI key listener 在轮次运行时 queue_user_input()，
         # run_stream 在迭代边界 drain 注入。单事件循环内同步操作，无需锁。
         self._queued_user_inputs: list[str] = []
@@ -997,6 +998,7 @@ class AgentLoop:
             # 触发依据是「上一次请求的 prompt_tokens」——压完到下一次请求之前它还是旧的大数，不清零的话
             # 下一迭代会拿它再压一次。清零后退回按当前消息估算，下一次请求回报真实值再接管。
             self._last_prompt_tokens = 0
+            self._calibrate_after_compact = True
             compact_ok = True
         except Exception as e:
             logger.warning("Compact failed: %s", e)
@@ -1184,6 +1186,10 @@ class AgentLoop:
 
             if response.prompt_tokens > 0:
                 self._last_prompt_tokens = response.prompt_tokens
+            if self._calibrate_after_compact and self.compactor:
+                # 压缩时按字符估算设了回差水位；真实体积（含工具定义）通常更大，用它重设，避免下一次检查就又压一遍
+                self.compactor.note_post_compact(self._effective_prompt_tokens())
+                self._calibrate_after_compact = False
             self.token_usage["prompt_tokens"] += response.prompt_tokens
             self.token_usage["completion_tokens"] += response.completion_tokens
             self.token_usage["total_tokens"] += response.total_tokens
