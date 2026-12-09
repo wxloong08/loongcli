@@ -73,6 +73,9 @@ def test_scan_detects_and_masks_secrets(secret):
     "https://example.org/docs",            # URL 里的 s:/ 不算 Windows 路径
     "版本 3.11 发布，时间戳 1796558032123",  # 13 位毫秒时间戳不算手机号
     r"正则 flags:\-x 里的转义",              # 「s:\-」不是盘符路径（真实会话里的误报）
+    # 工具参数里 JSON 转义的 Python 代码（2026-12-09 演示会话里的 3 处误报）
+    r'{"content": "try:\n    x()\nexcept OSError as e:\n    pass\nwith open(p) as f:\n    f.read()"}',
+    r'{"command": "python -c \"for ch in s:\n    tot += 1\""}',
 ])
 def test_scan_ignores_benign(text):
     assert replay.scan_sensitive(_session({"role": "user", "content": text})) == []
@@ -196,3 +199,102 @@ def test_cli_unknown_session(tmp_path, monkeypatch):
 def test_label_is_basename_not_slug(session_file):
     label, _ = replay.find_session(str(session_file({"role": "user", "content": "x"})))
     assert label == "repo"            # 路径还原不出来时取 slug 最后一段，绝不把整条 slug（X-demo-repo）放到页面上
+
+
+# ── 页首说明（--note / --note-file） ─────────────────────────
+
+def _payload(out_dir):
+    js = (out_dir / "replay-data.js").read_text(encoding="utf-8")
+    return json.loads(js.removeprefix("window.LOONG_REPLAY = ").rstrip().rstrip(";"))
+
+
+def test_note_is_embedded(session_file, tmp_path):
+    f = session_file({"role": "user", "content": "你好"})
+    code = replay.run_export_replay([str(f), "-o", str(tmp_path / "o"), "--note", "演示条件：压缩线调到 1.7 万"],
+                                    stdin=_Stdin(), out=io.StringIO())
+    assert code == 0
+    assert _payload(tmp_path / "o")["session"]["replay_note"] == "演示条件：压缩线调到 1.7 万"
+
+
+def test_note_file_multiline(session_file, tmp_path):
+    note = tmp_path / "note.md"
+    note.write_text("**规划模式**\n\n- 第一条\n- 第二条\n", encoding="utf-8")
+    f = session_file({"role": "user", "content": "你好"})
+    assert replay.run_export_replay([str(f), "-o", str(tmp_path / "o"), "--note-file", str(note)],
+                                    stdin=_Stdin(), out=io.StringIO()) == 0
+    assert _payload(tmp_path / "o")["session"]["replay_note"] == "**规划模式**\n\n- 第一条\n- 第二条"
+
+
+def test_note_is_scanned_too(session_file, tmp_path):
+    """说明也会公开：写进说明里的敏感串同样要拦。"""
+    f = session_file({"role": "user", "content": "你好"})
+    out = io.StringIO()
+    code = replay.run_export_replay([str(f), "-o", str(tmp_path / "o"), "--note", "服务器在 64.49.28.77"],
+                                    stdin=_Stdin(), out=out)
+    assert code == 2 and "页首说明" in out.getvalue()
+
+
+def test_note_and_note_file_are_exclusive(session_file, tmp_path):
+    f = session_file({"role": "user", "content": "你好"})
+    with pytest.raises(SystemExit):
+        replay.run_export_replay([str(f), "-o", str(tmp_path / "o"), "--note", "a", "--note-file", "b.md"],
+                                 stdin=_Stdin(), out=io.StringIO())
+
+
+def test_missing_note_file_is_an_error(session_file, tmp_path):
+    f = session_file({"role": "user", "content": "你好"})
+    out = io.StringIO()
+    assert replay.run_export_replay([str(f), "-o", str(tmp_path / "o"), "--note-file", str(tmp_path / "nope.md")],
+                                    stdin=_Stdin(), out=out) == 1
+    assert not (tmp_path / "o").exists()
+
+
+def test_no_note_means_no_key(session_file, tmp_path):
+    f = session_file({"role": "user", "content": "你好"})
+    replay.run_export_replay([str(f), "-o", str(tmp_path / "o")], stdin=_Stdin(), out=io.StringIO())
+    assert "replay_note" not in _payload(tmp_path / "o")["session"]
+
+
+# ── 页面标题（--title / 截断补省略号） ─────────────────────────
+
+def _titled(title, first):
+    return {"meta": {"title": title}, "messages": [{"role": "user", "content": first}]}
+
+
+def test_display_title_untruncated_is_unchanged():
+    assert replay.display_title(_titled("修一个测试", "修一个测试")) == "修一个测试"
+
+
+def test_display_title_backs_off_to_a_break_and_adds_ellipsis():
+    first = "给 mdtable 的命令行加一个 --json 选项：format 输出解析后的表格（header、align、rows），stats 输出统计"
+    title = first[:60]
+    got = replay.display_title(_titled(title, first))
+    assert got.endswith("…") and not got.endswith("、…")
+    assert first.startswith(got[:-1]) and len(got) <= 61
+    assert got[:-1].endswith("align")            # 退到「、」处，不停在半个词「row」上
+
+
+def test_display_title_without_nearby_break_just_adds_ellipsis():
+    first = "a" * 80
+    assert replay.display_title(_titled("a" * 60, first)) == "a" * 60 + "…"
+
+
+def test_display_title_uses_first_message_from_archived_segment():
+    data = {"meta": {"title": "x" * 60}, "archived_segments": [{"messages": [{"role": "user", "content": "x" * 90}]}],
+            "messages": [{"role": "user", "content": "[compact-boundary] …"}]}
+    assert replay.display_title(data).endswith("…")
+
+
+def test_cli_title_flag_overrides(session_file, tmp_path):
+    f = session_file({"role": "user", "content": "你好"})
+    replay.run_export_replay([str(f), "-o", str(tmp_path / "o"), "--title", "规划模式：加 --json"],
+                             stdin=_Stdin(), out=io.StringIO())
+    assert _payload(tmp_path / "o")["session"]["meta"]["title"] == "规划模式：加 --json"
+
+
+def test_cli_title_is_scanned(session_file, tmp_path):
+    f = session_file({"role": "user", "content": "你好"})
+    out = io.StringIO()
+    assert replay.run_export_replay([str(f), "-o", str(tmp_path / "o"), "--title", "连 64.49.28.77"],
+                                    stdin=_Stdin(), out=out) == 2
+    assert "标题" in out.getvalue()

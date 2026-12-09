@@ -25,14 +25,17 @@ marked.use({
   renderer: {
     link(href, title, text) { return unsafeUrl(href) ? text : false; },
     image(href, title, text) { return unsafeUrl(href) ? esc(text) : false; },
+    // 原始 HTML（块级、行内）一律按文字显示，不执行：会话里抓来的网页、模型写的 HTML 片段都可能带脚本
+    html(html) { return esc(html); },
   },
 });
 
-/* markdown 渲染：先转义源文本中的内嵌 HTML，再交给 marked，
-   防止会话/记忆里携带的原始 HTML（如抓取的网页内容）注入执行 */
+/* markdown 渲染。会话 / 记忆里的原始 HTML（如抓取的网页内容）不执行：由上面 marked.use 里的 html 渲染器
+   转成文字显示，危险协议的链接 / 图片由 link / image 渲染器拦 */
 function md(text) {
-  const safe = String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;");
-  return `<div class="md">${marked.parse(safe)}</div>`;
+  // 不再整段预先转义 & 和 <：代码片段会被 marked 再转义一次，`a && b` 显示成「&amp;&amp;」（2026-12-09 演示回放里发现）。
+  // 原始 HTML 交给上面的 html 渲染器处理，链接 / 图片的危险协议由 link / image 渲染器拦
+  return `<div class="md">${marked.parse(String(text ?? ""))}</div>`;
 }
 
 function relTime(iso) {
@@ -215,6 +218,23 @@ function pairToolResults(messages) {
   return results;
 }
 
+/* 折叠状态下也能一眼看出要紧的调用：被拦下 / 出错 / 计划审批，以及压缩后只剩占位的结果。
+   一页几十个长得一样的工具条，读者不点开就看不到护栏起作用的那几次（2026-12-09 演示回放）。
+   这些前缀要和工具结果的写法一致：⚠ … 来自权限 / 规划拦截，「错误：」来自工具异常，[exit code: N] 来自 shell */
+const BLOCK_REASONS = ["操作被禁止", "规划阶段", "用户拒绝", "拦截", "不在本轮允许", "需用户确认"];
+
+function toolBadge(name, resultText, hasResult) {
+  if (name === "exit_plan_mode") return ["approve", "计划审批"];
+  if (!hasResult) return null;
+  const t = String(resultText).trimStart();
+  if (t.startsWith("[工具已执行，结果见摘要]")) return ["archived", "结果已归档"];
+  if (t.startsWith("⚠")) return ["warn", BLOCK_REASONS.some(k => t.includes(k)) ? "被拦下" : "提示"];
+  if (t.startsWith("错误：") || t.startsWith("Error")) return ["error", "出错"];
+  const exit = /^\[exit code: (-?\d+)/.exec(t);
+  if (exit && exit[1] !== "0") return ["error", `退出码 ${exit[1]}`];
+  return null;
+}
+
 function renderToolBlock(tc, result) {
   let args = tc.function?.arguments ?? "";
   let argsPretty = args;
@@ -222,11 +242,16 @@ function renderToolBlock(tc, result) {
   const preview = args.replace(/\s+/g, " ").slice(0, 80);
   const resultText = typeof result?.content === "string"
     ? result.content : result ? JSON.stringify(result.content) : "(无结果)";
+  const name = tc.function?.name || "?";
+  const badge = toolBadge(name, resultText, Boolean(result));
+  const cls = ["tool-block", name === "plan" || name === "exit_plan_mode" ? "tool-plan" : "",
+               badge ? `tool-${badge[0]}` : ""].filter(Boolean).join(" ");
   return `
-    <details class="tool-block">
+    <details class="${cls}">
       <summary>
-        <span class="tool-name">${esc(tc.function?.name || "?")}</span>
+        <span class="tool-name">${esc(name)}</span>
         <span class="tool-args-preview">${esc(preview)}</span>
+        ${badge ? `<span class="tool-badge badge-${badge[0]}">${esc(badge[1])}</span>` : ""}
       </summary>
       <div class="tool-body">
         <h5>ARGUMENTS</h5>
@@ -252,13 +277,25 @@ const CONTEXT_ACKS = new Set([
   "好的，我已了解恢复的上下文信息，继续工作。",
 ]);
 
-function renderContextBlock(label, body, mode) {
+/* 摘要消息开头有一行压缩边界（core/compact.py 的 [compact-boundary] mode=… | pre_tokens=… | pre_messages=…），
+   后面才是 [对话历史摘要]。只认开头标记时整段摘要会当成一条巨大的用户消息显示——拆出边界行，数字放进折叠块的说明里 */
+function splitBoundary(text) {
+  if (!text.startsWith("[compact-boundary]")) return [text, ""];
+  const nl = text.indexOf("\n");
+  const head = nl < 0 ? text : text.slice(0, nl);
+  const tokens = /pre_tokens=(\d+)/.exec(head), count = /pre_messages=(\d+)/.exec(head);
+  const note = [tokens && `压缩前 ${Number(tokens[1]).toLocaleString()} tokens`, count && `${count[1]} 条消息`]
+    .filter(Boolean).join(" · ");
+  return [nl < 0 ? "" : text.slice(nl + 1), note];
+}
+
+function renderContextBlock(label, body, mode, note = "") {
   const inner = mode === "md" ? md(body) : `<pre>${esc(body)}</pre>`;
   return `
     <details class="tool-block">
       <summary>
         <span class="tool-name">${esc(label)}</span>
-        <span class="tool-args-preview">${body.length.toLocaleString()} 字 · 机器注入的上下文</span>
+        <span class="tool-args-preview">${note ? esc(note) + " · " : ""}${body.length.toLocaleString()} 字 · 机器注入的上下文</span>
       </summary>
       <div class="tool-body">${inner}</div>
     </details>`;
@@ -266,12 +303,14 @@ function renderContextBlock(label, body, mode) {
 
 function renderMessage(m, toolResults) {
   if (m.role === "user") {
-    const text = typeof m.content === "string" ? m.content : JSON.stringify(m.content);
+    const raw = typeof m.content === "string" ? m.content : JSON.stringify(m.content);
+    const [text, note] = splitBoundary(raw);
     for (const [marker, label, mode] of CONTEXT_MARKERS) {
       if (text.startsWith(marker)) {
-        return renderContextBlock(label, text.slice(marker.length).trim(), mode);
+        return renderContextBlock(label, text.slice(marker.length).trim(), mode, note);
       }
     }
+    if (note) return renderContextBlock("压缩边界", text, "pre", note);   // 只有边界行、没有已知标记：也折叠，不当用户消息
     return `<div class="msg msg-user">${esc(text)}</div>`;
   }
   if (m.role === "system") {
@@ -313,17 +352,22 @@ async function renderSessionDetail(slug, id) {
   const meta = data.meta || {};
   const hasCompact = Array.isArray(data.compact_messages) && data.compact_messages.length > 0;
   const archived = Array.isArray(data.archived_segments) ? data.archived_segments : [];
+  // 导出时默认去掉了 system 消息：一条都没有就不放这个开关（勾了也什么都不出现）
+  const hasSystem = [...(data.messages || []), ...(data.compact_messages || []),
+                     ...archived.flatMap(s => s.messages || [])].some(m => m.role === "system");
 
+  // 标题在说明上面：先告诉读者这是什么任务，再给录制条件
   stage.innerHTML = `
-    <div class="crumb">${REPLAY ? "离线回放" : `<a href="#/sessions">会话</a>`} / ${esc(projectLabel(slug))} / ${esc(id)}</div>
+    <div class="crumb">${REPLAY ? "" : `<a href="#/sessions">会话</a> / `}${esc(projectLabel(slug))} / ${esc(id)}</div>
     <div class="page-head">
       <div class="page-title">${esc(meta.title || "(无标题)")}</div>
     </div>
+    ${REPLAY && data.replay_note ? `<aside class="replay-note">${md(data.replay_note)}</aside>` : ""}
     <div class="dialog-meta">
       <span>创建 ${relTime(meta.created_at)}</span>
       <span>更新 ${relTime(meta.updated_at)}</span>
       <span>${meta.turn_count ?? "?"} 轮</span>
-      <label class="toggle-sys"><input type="checkbox" id="toggle-sys"> 显示 system 消息</label>
+      ${hasSystem ? `<label class="toggle-sys"><input type="checkbox" id="toggle-sys"> 显示 system 消息</label>` : ""}
       ${archived.length ? `<label class="toggle-sys"><input type="checkbox" id="toggle-archive"> 完整历史（${archived.length} 个归档段）</label>` : ""}
       ${hasCompact ? `<label class="toggle-sys"><input type="checkbox" id="toggle-compact"> 查看压缩后视图</label>` : ""}
     </div>
@@ -365,11 +409,11 @@ async function renderSessionDetail(slug, id) {
   };
 
   const syncSysVisibility = () => {
-    const show = document.getElementById("toggle-sys").checked;
+    const show = document.getElementById("toggle-sys")?.checked ?? false;   // 没有 system 消息时开关不存在
     document.querySelectorAll("[data-sys]").forEach(el => { el.hidden = !show; });
   };
 
-  document.getElementById("toggle-sys").addEventListener("change", syncSysVisibility);
+  document.getElementById("toggle-sys")?.addEventListener("change", syncSysVisibility);
   document.getElementById("toggle-compact")?.addEventListener("change", e => renderView(e.target.checked));
   document.getElementById("toggle-archive")?.addEventListener("change", () =>
     renderView(document.getElementById("toggle-compact")?.checked || false));
@@ -525,11 +569,45 @@ async function renderMemoryForm(name) {
 
 /* ── 启动 ───────────────────────────────────── */
 
+/* 主题：index.html 的 <head> 脚本已按「保存过的选择 → 系统偏好」设好 data-theme；没手动选过就继续跟随系统变化 */
+function savedTheme() {
+  try { return localStorage.getItem("loong.theme"); } catch { return null; }
+}
+const darkQuery = matchMedia("(prefers-color-scheme: dark)");
+darkQuery.addEventListener("change", e => {
+  if (!savedTheme()) document.documentElement.dataset.theme = e.matches ? "dark" : "light";
+});
+
+function themeLabel() {
+  return document.documentElement.dataset.theme === "dark" ? "☀ 浅色" : "☾ 深色";
+}
+
+function toggleTheme(button) {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("loong.theme", next); } catch { /* 存不了就只对当前页生效 */ }
+  button.textContent = themeLabel();
+}
+
 if (REPLAY) {
   projectLabels[REPLAY.label] = REPLAY.label;
   document.title = `${(REPLAY.session.meta || {}).title || "会话"} · loongcli 回放`;
-  document.querySelector('.nav a[data-nav="memories"]')?.remove();
-  const foot = document.querySelector(".rail-foot");
-  if (foot) foot.innerHTML = `<span class="rail-dot"></span>static replay · offline`;
+  // 回放只有一页：侧栏里没有可点的东西，整页留一条空白像没加载完。去掉侧栏，换成顶部一行标题 + 主题切换，正文单栏居中
+  document.body.classList.add("replay");
+  const glyph = document.querySelector(".brand-glyph")?.innerHTML || "";
+  document.querySelector(".rail")?.remove();
+  const top = document.createElement("header");
+  top.className = "replay-top";
+  top.innerHTML = `
+    <div class="replay-top-inner">
+      <span class="replay-brand"><span class="brand-glyph">${glyph}</span>
+        <span class="replay-brand-name">loongcli</span><span class="replay-brand-sub">· 离线回放</span></span>
+      <button type="button" class="theme-toggle"></button>
+    </div>`;
+  document.querySelector(".frame").prepend(top);
+  const button = top.querySelector(".theme-toggle");
+  button.textContent = themeLabel();
+  button.addEventListener("click", () => toggleTheme(button));
+  darkQuery.addEventListener("change", () => { button.textContent = themeLabel(); });
 } else if (!location.hash) location.hash = "#/sessions";
 route();

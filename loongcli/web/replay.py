@@ -45,6 +45,9 @@ _PATTERNS: list[tuple[str, re.Pattern, bool]] = [
     ("路径", re.compile(r"(?<![\w.:])/(?:home|Users|root)/[\w.~$]" + _PATH_TAIL), False),   # 前面是「:」就是 C:/Users 的一部分
     ("路径", re.compile(r"(?<![\w/])~[\\/][\w.~$]" + _PATH_TAIL), False),
 ]
+# 工具参数是 JSON 转义过的代码：`except ... as e:\n`、`for ch in s:\n` 里「单字母 + 冒号 + \n」长得像盘符路径
+#（2026-12-09 录演示会话时 3 处误报）。整个命中只有「字母:\n / \t / \r」就是转义字符，不是路径
+_CODE_ESCAPE = re.compile(r"[A-Za-z]:\\[ntr]")
 # 本机回环、通配地址、版本号似的全零：命中也没有泄露意义
 _IP_IGNORE = {"127.0.0.1", "0.0.0.0", "255.255.255.255"}
 
@@ -65,6 +68,8 @@ def _texts(data: dict):
     title = (data.get("meta") or {}).get("title")
     if title:
         yield "标题", title
+    if data.get("replay_note"):
+        yield "页首说明", data["replay_note"]
     lists = [("messages", data.get("messages") or [])]
     lists += [(f"archived_segments[{i}]", seg.get("messages") or [])
               for i, seg in enumerate(data.get("archived_segments") or [])]
@@ -99,6 +104,8 @@ def scan_sensitive(data: dict) -> list[Finding]:
                 hit = m.group(0).rstrip(_TRAILING)
                 if kind == "IP" and hit in _IP_IGNORE:
                     continue
+                if kind == "路径" and _CODE_ESCAPE.fullmatch(hit):
+                    continue
                 key = (kind, hit)
                 if key not in seen:
                     seen[key] = Finding(kind, _mask(hit) if masked else hit, where)
@@ -127,6 +134,25 @@ def prepare_session(data: dict, include_system: bool = False) -> dict:
     for seg in out.get("archived_segments") or []:
         seg["messages"] = clean(seg.get("messages"))
     return out
+
+
+_TITLE_BREAKS = " ，。；、,.;:：/"
+
+
+def display_title(data: dict) -> str:
+    """会话标题是首条用户消息的前 60 字，截断时没有省略号，还常停在词中间（「header、align、row」「mdtable/w」）。
+    是截断出来的就退到最近的空格 / 标点（只往回退最多 15 个字），再补「…」；本来就完整的原样返回。"""
+    title = ((data.get("meta") or {}).get("title") or "").strip()
+    msgs = [*(m for seg in data.get("archived_segments") or [] for m in seg.get("messages") or []),
+            *(data.get("messages") or [])]
+    first = next((m["content"] for m in msgs if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
+    first = first.replace("\n", " ").strip()
+    if not title or len(first) <= len(title) or not first.startswith(title):
+        return title
+    cut = max(title.rfind(c) for c in _TITLE_BREAKS)
+    if 0 < cut and cut >= len(title) - 15:
+        title = title[:cut]
+    return title.rstrip(" ，、,;；:：/") + "…"
 
 
 def write_replay(data: dict, out_dir: Path, label: str) -> list[Path]:
@@ -187,6 +213,10 @@ def run_export_replay(argv: list[str], stdin=None, out=None) -> int:
     parser.add_argument("--yes", action="store_true", help="扫到疑似敏感内容也直接导出（非交互 / 测试用）")
     parser.add_argument("--include-system", action="store_true", help="保留 system 消息（默认去掉：里面有 LOONG.md 和记忆索引）")
     parser.add_argument("--force", action="store_true", help="输出目录非空也写入（覆盖同名文件）")
+    note = parser.add_mutually_exclusive_group()
+    note.add_argument("--note", help="页首说明（Markdown），如演示条件、需要提醒读者的地方")
+    note.add_argument("--note-file", help="从文件读页首说明（多行 Markdown 用这个）")
+    parser.add_argument("--title", help="页面标题（默认用会话标题；那是首条消息截出来的，截断时补「…」）")
     args = parser.parse_args(argv)
 
     out_dir = Path(args.out)
@@ -195,11 +225,15 @@ def run_export_replay(argv: list[str], stdin=None, out=None) -> int:
         return 1
     try:
         label, raw = find_session(args.session)
-    except (FileNotFoundError, json.JSONDecodeError) as e:
+        note_text = Path(args.note_file).read_text(encoding="utf-8") if args.note_file else args.note
+    except (OSError, json.JSONDecodeError) as e:      # FileNotFoundError 是 OSError 的子类
         print(str(e), file=out)
         return 1
 
     data = prepare_session(raw, include_system=args.include_system)
+    data.setdefault("meta", {})["title"] = args.title.strip() if args.title and args.title.strip() else display_title(data)
+    if note_text and note_text.strip():
+        data["replay_note"] = note_text.strip()       # 放进会公开的数据里：下面的扫描一并覆盖它
     findings = scan_sensitive(data)
     if findings:
         print(f"导出前扫描：发现 {len(findings)} 处疑似敏感内容（回放页会原样显示它们）：", file=out)
