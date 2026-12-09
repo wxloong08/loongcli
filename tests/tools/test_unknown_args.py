@@ -50,13 +50,13 @@ async def test_kwargs_tool_not_checked(reg):
 # ── 漏传必填参数：可读提示带可选值，而不是 TypeError 原文（ds dogfood：plan 漏 operation 6 次，2026-12-02）──
 
 @pytest.mark.asyncio
-async def test_missing_required_arg_gives_readable_hint_with_enum():
+async def test_missing_required_arg_gives_readable_hint_with_enum(tmp_path):
     from loongcli.plan.store import PlanStore
     from loongcli.tools.plan_tool import PlanTool
-    import tempfile
-    from pathlib import Path
     r = ToolRegistry()
-    r.register(PlanTool(PlanStore(project_dir=Path(tempfile.mkdtemp()))))
+    # base_dir 才是计划的存放目录；原先传 project_dir=临时目录，计划目录仍建在真实的 ~/.loongcli/projects 下，
+    # 每跑一次全量测试就留下一个空的 …Temp-tmpXXXX/plans（2026-12-09 录演示时的隔离检查发现，已累积 41 个）
+    r.register(PlanTool(PlanStore(base_dir=tmp_path / "plans")))
     out = await r.execute_by_name("plan", {"evidence": [{"criterion": 1, "text": "x"}]})
     assert "缺少必填参数 operation" in out and "可选值" in out and "update_step" in out
     assert "positional argument" not in out
