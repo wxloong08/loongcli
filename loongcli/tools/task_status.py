@@ -5,8 +5,7 @@ from loongcli.tools.base import Tool
 from loongcli.core.task import (
     SINGLE_TASK_RESULT_CAP,
     TaskManager,
-    cap_task_result,
-    trace_path_of,
+    TaskStatus,
 )
 
 
@@ -32,10 +31,9 @@ class TaskStatusTool(Tool):
 
     async def execute(self, task_id: str) -> str:
         info = self._task_manager.get_status(task_id)
-        # 自管预算：重调返回的是同一份结果，「重新调用」在这里是死循环——截断须附 trace 指针。
-        result = info.get("result")
-        if isinstance(result, str) and result:
-            info["result"] = cap_task_result(
-                result, SINGLE_TASK_RESULT_CAP, trace_path_of(self._task_manager.get(task_id))
-            )
+        if "error" in info:
+            return f"错误：{info['error']}"
+        # 统一收口：非 RUNNING 任务经 consume_result 自管截断并摘除待注入通知（保留 task.result 原文）
+        if info.get("status") != TaskStatus.RUNNING.value:
+            info["result"] = self._task_manager.consume_result(task_id, SINGLE_TASK_RESULT_CAP)
         return json.dumps(info, ensure_ascii=False, indent=2)

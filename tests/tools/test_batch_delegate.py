@@ -61,19 +61,23 @@ class TestBatchDelegateTool:
 
     @pytest.mark.asyncio
     async def test_max_depth_rejected(self):
+        from loongcli.core.agent import _is_tool_error_result
+
         tool, _ = self._make_tool(depth=TaskManager.MAX_DEPTH - 1)
         result = await tool.execute(tasks=[{"prompt": "test"}])
-        data = json.loads(result)
-        assert "error" in data
-        assert "嵌套深度" in data["error"]
+        assert result.startswith("错误：")
+        assert "嵌套深度" in result
+        assert _is_tool_error_result("batch_delegate", result, False)
 
     @pytest.mark.asyncio
     async def test_empty_tasks(self):
+        from loongcli.core.agent import _is_tool_error_result
+
         tool, _ = self._make_tool()
         result = await tool.execute(tasks=[])
-        data = json.loads(result)
-        assert "error" in data
-        assert "为空" in data["error"]
+        assert result.startswith("错误：")
+        assert "为空" in result
+        assert _is_tool_error_result("batch_delegate", result, False)
 
     def test_supports_progress(self):
         tool, _ = self._make_tool()
@@ -102,6 +106,98 @@ class TestBatchDelegateTool:
         sub = tool._build_sub_registry(["shell"])
         names = {s["function"]["name"] for s in sub.get_tool_schemas()}
         assert names == {"shell"}
+
+    def test_sub_registry_empty_list_grants_no_tools(self):
+        """#9：tools=[] 不能因 falsy 反转为授予全部工具，必须返回空工具集。"""
+        tool, _ = self._make_tool()
+        sub = tool._build_sub_registry([])
+        assert sub._tools == {}
+        assert sub.get_tool_schemas() == []
+
+    @pytest.mark.asyncio
+    @patch("loongcli.tools.batch_delegate.Compactor")
+    @patch("loongcli.tools.batch_delegate.AgentLoop", FakeAgent)
+    async def test_direct_none_timeout_does_not_crash(self, _mock_compactor):
+        """#5：直调 timeout=None 沿用默认 300s，不在 float(None) 处崩溃。"""
+        tool, _ = self._make_tool()
+        result = await tool.execute(tasks=[{"prompt": "a"}], timeout=None)
+        data = json.loads(result)
+        assert data["completed"] == 1
+
+    @pytest.mark.asyncio
+    async def test_non_positive_timeout_rejected_before_spawning(self):
+        """#6：timeout<=0 前置拒绝带「错误：」前缀且不启动任何子代理。"""
+        tool, tm = self._make_tool()
+        for bad in (0, -5, float("inf"), float("nan")):
+            res = await tool.execute(tasks=[{"prompt": "a"}], timeout=bad)
+            assert res.startswith("错误："), f"timeout={bad} -> {res}"
+        assert tm._tasks == {}
+
+    @pytest.mark.asyncio
+    async def test_upfront_validation_prevents_orphan_on_bad_item(self):
+        """#8：派发前全量校验，第 2 项缺 prompt 或为空白时绝不启动第 1 项。"""
+        tool, tm = self._make_tool()
+        for bad_tasks in (
+            [{"prompt": "ok"}, {}],
+            [{"prompt": "ok"}, "not-a-dict"],
+            [{"prompt": "ok"}, {"prompt": "   "}],
+            [{"prompt": "ok"}, {"prompt": "p2", "tools": "shell"}],
+        ):
+            res = await tool.execute(tasks=bad_tasks)
+            assert res.startswith("错误："), f"{bad_tasks} -> {res}"
+        assert tm._tasks == {}
+
+    @pytest.mark.asyncio
+    @patch("loongcli.tools.batch_delegate.Compactor")
+    @patch("loongcli.tools.batch_delegate.AgentLoop", SlowAgent)
+    async def test_external_cancel_cleans_up_all_spawned_subagents(self, _mock_compactor):
+        """#8：用户按 Esc（CancelledError）中断 batch_delegate 时回收全部已启动子代理，零孤儿零残留通知。"""
+        tool, tm = self._make_tool()
+        coro = asyncio.create_task(tool.execute(
+            tasks=[{"prompt": "t1"}, {"prompt": "t2"}], timeout=30,
+        ))
+        await asyncio.sleep(0.05)
+        assert len(tm._tasks) == 2
+
+        coro.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await coro
+
+        await asyncio.sleep(0.05)
+        for task in tm._tasks.values():
+            assert task._async_task.done()
+            assert task.status == TaskStatus.FAILED
+        assert tm.drain_notifications() == []
+
+    @pytest.mark.asyncio
+    @patch("loongcli.tools.batch_delegate.Compactor")
+    async def test_queued_task_behind_semaphore_not_killed_as_stalled(self, _mock_compactor):
+        """#7：超并发上限在信号量外排队的任务不能被进展探测误判为「零进展卡死」。"""
+        class BusyThenFinishAgent:
+            def __init__(self, **kwargs):
+                self.task = None
+                self.messages = [{"role": "system", "content": "sys"}]
+
+            async def run_stream(self, prompt):
+                for i in range(6):
+                    await asyncio.sleep(0.015)
+                    self.messages.append({"role": "assistant", "content": f"step {i}"})
+                yield AgentDone(content=f"done: {prompt}")
+
+        with patch("loongcli.tools.batch_delegate.AgentLoop", BusyThenFinishAgent):
+            tool, tm = self._make_tool()
+            tm._semaphore = asyncio.Semaphore(1)
+            tool.PROBE_INITIAL = 0.04
+            # timeout=0.05 -> hard_cap=0.15s；第 1 路约 0.09s 完成释放槽位，
+            # 第 2 路此前一直在信号量外排队，绝不能在探测窗口被误杀为 FAILED。
+            result = await tool.execute(
+                tasks=[{"prompt": "slot1"}, {"prompt": "queued2"}], timeout=0.05,
+            )
+
+        data = json.loads(result)
+        assert data["failed"] == 0
+        assert data["results"][1]["status"] in ("completed", "timeout")
+        assert "零进展" not in data["results"][1]["result"]
 
     @pytest.mark.asyncio
     @patch("loongcli.tools.batch_delegate.Compactor")

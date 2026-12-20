@@ -311,3 +311,145 @@ async def test_full_page_passes_entry_fuse_untouched(tool, tmp_path):
     from loongcli.core.tool_result_manager import ToolResultManager
     page = await tool.execute(path=str(_big_file(tmp_path)))
     assert ToolResultManager().process("read_file", page) == page
+
+
+@pytest.mark.asyncio
+async def test_offset_past_eof_reports_clear_bound(tool, tmp_path):
+    """offset 超出文件总行数时给出明确提示，不再产出 '[第 140-139 行 / 共 71 行]' 反转区间。"""
+    f = tmp_path / "todo.md"
+    f.write_text("\n".join(f"line {i}" for i in range(1, 72)), encoding="utf-8")
+    result = await tool.execute(path=str(f), offset=140, limit=10)
+    assert "140-139" not in result
+    assert "[偏移超出文件末尾：请求第 140 行起，文件共 71 行]" in result
+
+
+@pytest.mark.asyncio
+async def test_empty_file_offset_one_and_past_eof(tool, tmp_path):
+    """空文件默认 offset=1 返回空串；offset>1 返回文件为空（0 行）的越界提示。"""
+    f = tmp_path / "empty.txt"
+    f.write_text("", encoding="utf-8")
+    assert await tool.execute(path=str(f), offset=1) == ""
+    past = await tool.execute(path=str(f), offset=5)
+    assert "[偏移超出文件末尾：请求第 5 行起，文件为空（0 行）]" in past
+
+
+# ── 2026-12-20 候选缺陷回归（缺陷 1~5）──────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_limit_zero_or_negative_rejected(tool, sample_file):
+    """缺陷 1：limit <= 0 必须直接拒绝，不能产出 '[第 1-0 行]' 反转区间和原地 offset=1。"""
+    for bad_limit in (0, -1, -10):
+        result = await tool.execute(path=sample_file, offset=1, limit=bad_limit)
+        assert result.startswith("错误：")
+        assert "1-0" not in result
+        assert "offset=1" not in result
+
+
+@pytest.mark.asyncio
+async def test_single_line_at_exact_budget_not_marked_overlong(tool, tmp_path):
+    """缺陷 2b：首行含行号前缀恰好等于 READ_CHAR_BUDGET 时不应截断，更不能误报『该行过长』。"""
+    f = tmp_path / "exact.txt"
+    body = "a" * (READ_CHAR_BUDGET - len("1\t"))
+    f.write_text(body, encoding="utf-8")
+    result = await tool.execute(path=str(f))
+    assert "该行过长" not in result
+    assert result == f"1\t{body}"
+
+
+@pytest.mark.asyncio
+async def test_overlong_line_reports_content_length_without_prefix(tool, tmp_path):
+    """缺陷 2a：超长行提示中的『原行 N 字符』与『只显示前 K 字符』不应把行号前缀 '100\\t' 算进去。"""
+    f = tmp_path / "line100.txt"
+    raw_len = READ_CHAR_BUDGET + 5
+    lines = ["x"] * 99 + ["a" * raw_len]
+    f.write_text("\n".join(lines), encoding="utf-8")
+    result = await tool.execute(path=str(f), offset=100, limit=1)
+    expected_keep = READ_CHAR_BUDGET - len("100\t")
+    assert f"只显示前 {expected_keep} 字符，原行 {raw_len} 字符" in result
+
+
+@pytest.mark.asyncio
+async def test_bom_file_multibyte_cut_at_4096_boundary(tool, tmp_path):
+    """缺陷 3a：UTF-8-BOM 文件在第 4096 字节处腰斩多字节字符时，采样探测与全文读取均不崩溃。"""
+    raw = b"\xef\xbb\xbf" + b"a" * 4092 + "中\n第二行\n".encode("utf-8")
+    sample = raw[:4096]
+    _, sample_enc = _decode_with_fallback(sample)
+    assert sample_enc == "utf-8-sig"
+
+    f = tmp_path / "bom_cut.txt"
+    f.write_bytes(raw)
+    result = await tool.execute(path=str(f))
+    assert "[编码：utf-8-sig]" in result
+    assert "中" in result and "第二行" in result
+
+
+@pytest.mark.asyncio
+async def test_trailing_two_byte_gbk_not_misdetected_as_utf8(tool, tmp_path):
+    """缺陷 3b：仅在末尾 2 字节出现 GBK 汉字的文件不应被误当采样截断放行为 utf-8。"""
+    raw = b"a = 1\n# " + "中".encode("gbk")
+    _, enc = _decode_with_fallback(raw)
+    assert enc == "gbk"
+
+    f = tmp_path / "tail_gbk.py"
+    f.write_bytes(raw)
+    result = await tool.execute(path=str(f))
+    assert "[编码：gbk]" in result
+    assert "# 中" in result
+
+
+@pytest.mark.asyncio
+async def test_ascii_head_4kb_then_gbk_tail_with_small_limit(tool, tmp_path):
+    """缺陷 3c：前 4KB 纯 ASCII、后段含 GBK 的文件，只读前 5 行也不能在统计总行数时崩溃。"""
+    raw = (b"line_ascii_" + b"x" * 70 + b"\n") * 60 + "末尾GBK中文\n".encode("gbk")
+    assert len(raw) > 4096 and raw[:4096].isascii()
+    f = tmp_path / "mixed_offset.txt"
+    f.write_bytes(raw)
+    result = await tool.execute(path=str(f), offset=1, limit=5)
+    assert "错误" not in result
+    assert "[编码：gbk]" in result
+    assert "[第 1-5 行 / 共 61 行]" in result
+
+
+@pytest.mark.asyncio
+async def test_continuation_pointer_consistent_with_max_lines_skip(tool, tmp_path, monkeypatch):
+    """缺陷 4a：下一页超出 _MAX_LINES_SKIP 时不给必败的 offset= 指针；给出的指针必能成功续读。"""
+    import loongcli.tools.read_file as mod
+
+    monkeypatch.setattr(mod, "_MAX_LINES_SKIP", 10)
+    f = tmp_path / "long.txt"
+    f.write_text("\n".join(f"L{i}" for i in range(1, 26)), encoding="utf-8")
+
+    # 读第 1-10 行：下一页 offset=11 恰在上限内（跳过前 10 行不超 10），指针可用
+    r_ok = await tool.execute(path=str(f), offset=1, limit=10)
+    assert "继续读用 offset=11" in r_ok
+    r_follow = await tool.execute(path=str(f), offset=11, limit=1)
+    assert "11\tL11" in r_follow
+
+    # 读完第 11 行后，第 12 行起已超跳转上限：不再提示 offset=12，改为指引 shell
+    assert "offset=12" not in r_follow
+    assert "shell" in r_follow.lower()
+
+
+@pytest.mark.asyncio
+async def test_oversized_file_error_does_not_contradict_with_offset_limit(tool, tmp_path, monkeypatch):
+    """缺陷 4b：超过 20MB 入口无条件拒绝时，不再误导模型传 offset/limit。"""
+    import loongcli.tools.read_file as mod
+
+    monkeypatch.setattr(mod, "_MAX_FILE_MB", 0)
+    f = tmp_path / "huge.log"
+    f.write_text("hello\n", encoding="utf-8")
+    result = await tool.execute(path=str(f))
+    assert result.startswith("错误：") and "过大" in result
+    assert "offset/limit" not in result
+
+
+@pytest.mark.asyncio
+async def test_bm25_text_files_not_misdetected_as_bmp(tool, tmp_path):
+    """缺陷 5：以 'BM' 开头的文本文件（含扩展名和无扩展名）均按文本正常读取，不误判为 BMP 图片。"""
+    for name in ("notes.md", "README"):
+        f = tmp_path / name
+        f.write_text("BM25 检索消融实验\n第二行\n", encoding="utf-8")
+        result = await tool.execute(path=str(f))
+        assert "__images__" not in result
+        assert "1\tBM25 检索消融实验" in result

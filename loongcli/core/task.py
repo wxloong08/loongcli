@@ -5,7 +5,7 @@ import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterable
 
 if TYPE_CHECKING:
     from loongcli.core.agent import AgentLoop
@@ -30,6 +30,13 @@ class TaskStatus(Enum):
     TIMEOUT = "timeout"
 
 
+_STATUS_LABELS: dict[str, str] = {
+    TaskStatus.COMPLETED.value: "已完成",
+    TaskStatus.FAILED.value: "失败",
+    TaskStatus.TIMEOUT.value: "已超时",
+}
+
+
 @dataclass
 class Task:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
@@ -38,6 +45,7 @@ class Task:
     result: str = ""
     depth: int = 1
     parent_id: str | None = None  # 委派树父任务；None = 根（主 agent 直接派发）
+    started: bool = False  # 是否已拿到并发信号量进入执行（区分排队中与已开跑）
     mailbox: list[str] = field(default_factory=list)
     _async_task: asyncio.Task | None = field(default=None, repr=False)
     _agent_loop: AgentLoop | None = field(default=None, repr=False)
@@ -99,7 +107,14 @@ class TaskManager:
     def get(self, task_id: str) -> Task | None:
         return self._tasks.get(task_id)
 
+    @property
+    def running_count(self) -> int:
+        return sum(1 for t in self._tasks.values() if t.status == TaskStatus.RUNNING)
+
     def send_message(self, task_id: str, message: str) -> str:
+        if not isinstance(message, str) or not message.strip():
+            return "错误：消息内容不能为空"
+
         task = self._tasks.get(task_id)
         if not task:
             return f"错误：未找到任务 {task_id}"
@@ -109,9 +124,9 @@ class TaskManager:
             task.mailbox.append(message)
             return f"消息已送达任务 {task_id}"
 
-        # COMPLETED 且可唤醒：塞信箱并复活。
+        # COMPLETED 且可唤醒：仅走 resume_message，不再重复塞信箱，避免投递两次或残留。
         if task.status == TaskStatus.COMPLETED and task._agent_loop:
-            task.mailbox.append(message)
+            task.started = False
             task.status = TaskStatus.RUNNING
             task._async_task = asyncio.create_task(
                 self._run_agent_with_limit(task, resume_message=message)
@@ -119,18 +134,42 @@ class TaskManager:
             return f"已唤醒任务 {task_id}，消息已送达"
 
         # FAILED，或 COMPLETED 但无 agent_loop 无法唤醒——不塞死信箱假成功，明确报错。
-        return f"任务 {task_id} 已结束（{task.status.value}），无法接收消息，请另派新任务"
+        return f"错误：任务 {task_id} 已结束（{task.status.value}），无法接收消息，请另派新任务"
 
     def get_status(self, task_id: str) -> dict[str, Any]:
         task = self._tasks.get(task_id)
         if not task:
             return {"error": f"未找到任务 {task_id}"}
+        prompt_summary = task.prompt if len(task.prompt) <= 200 else task.prompt[:200] + "…"
         return {
             "task_id": task.id,
             "status": task.status.value,
-            "prompt": task.prompt,
+            "prompt": prompt_summary,
             "result": task.result if task.status != TaskStatus.RUNNING else "(running)",
         }
+
+    def dismiss_notifications(self, task_ids: Iterable[str]) -> None:
+        """从待注入通知队列中摘除指定任务的通知。"""
+        id_set = set(task_ids)
+        if not id_set or not self._notifications:
+            return
+        self._notifications = [
+            n for n in self._notifications if n["task_id"] not in id_set
+        ]
+
+    def consume_result(self, task_or_id: Task | str, cap: int) -> str:
+        """获取任务的内联展示结果（按 cap 自管截断并附 trace 指针）。
+
+        凡非 RUNNING 任务经工具内联返回结果时，统一在此摘除其待注入通知，
+        同时保留 task.result 原文不动，确保多次查询 task_status 仍可读取结果。
+        """
+        task = task_or_id if isinstance(task_or_id, Task) else self._tasks.get(task_or_id)
+        if task is None:
+            return ""
+        if task.status == TaskStatus.RUNNING:
+            return "(running)"
+        self.dismiss_notifications((task.id,))
+        return cap_task_result(task.result or "", cap, trace_path_of(task))
 
     def push_notification(self, task: Task):
         self._notifications.append({
@@ -145,32 +184,65 @@ class TaskManager:
         return notifs
 
     def format_notification(self, notif: dict) -> str:
+        status = notif.get("status", TaskStatus.COMPLETED.value)
+        label = _STATUS_LABELS.get(status, f"已结束（{status}）")
         return (
-            f"[task-notification] 任务 {notif['task_id']} 已完成。\n"
+            f"[task-notification] 任务 {notif['task_id']} {label}。\n"
             f"结果：{notif['result']}"
         )
 
     def stop(self, task_id: str, reason: str) -> str:
         task = self._tasks.get(task_id)
         if not task:
-            return f"未找到任务 {task_id}"
+            return f"错误：未找到任务 {task_id}"
         if task.status != TaskStatus.RUNNING:
             return f"任务 {task_id} 已结束 ({task.status.value})，无需停止"
-        if task._async_task and not task._async_task.done():
-            task._async_task.cancel()
         # 就地落定：stop 后紧跟 task_status 必须立即见 failed（真机 3.1 抓到
         # 推迟落定的时滞——取消送达要等下一个让出点，同一轮工具调用间没有）。
         # 执行协程的取消分支有幂等闸，不会二次落定/重复推送。
+        # stop_task 已同步返回停止结果，不再 push_notification 避免重复注入。
+        stopped_ids: list[str] = [task.id]
         task.status = TaskStatus.FAILED
         task.result = f"被停止: {reason}"
-        self.push_notification(task)
+        if task._async_task and not task._async_task.done():
+            task._async_task.cancel()
+        else:
+            self._persist_trace(task)
+
+        # 级联停止该任务派生的所有运行中后代（协调者 → worker / 嵌套子协调者）
+        frontier = {task.id}
+        visited = {task.id}
+        cascaded = 0
+        while frontier:
+            next_frontier: set[str] = set()
+            for child in self._tasks.values():
+                if child.parent_id in frontier and child.id not in visited:
+                    visited.add(child.id)
+                    next_frontier.add(child.id)
+                    if child.status == TaskStatus.RUNNING:
+                        child.status = TaskStatus.FAILED
+                        child.result = f"父任务 {task_id} 被停止: {reason}"
+                        if child._async_task and not child._async_task.done():
+                            child._async_task.cancel()
+                        else:
+                            self._persist_trace(child)
+                        stopped_ids.append(child.id)
+                        cascaded += 1
+            frontier = next_frontier
+
+        self.dismiss_notifications(stopped_ids)
+        if cascaded:
+            return f"已停止任务 {task_id}（同时级联停止 {cascaded} 个子任务）"
         return f"已停止任务 {task_id}"
 
-    async def wait(self, task_ids: list[str], timeout: float = 300) -> dict:
+    async def wait(self, task_ids: list[str], timeout: float | None = 300) -> dict:
+        if timeout is None:
+            timeout = 300
+        unique_ids = list(dict.fromkeys(task_ids))
         results = []
         pending_tasks = []
 
-        for tid in task_ids:
+        for tid in unique_ids:
             task = self._tasks.get(tid)
             if not task:
                 results.append({"task_id": tid, "status": "not_found", "result": ""})
@@ -248,6 +320,7 @@ class TaskManager:
     async def _run_agent_with_limit(self, task: Task, resume_message: str | None = None):
         try:
             async with self._semaphore:
+                task.started = True
                 await self._run_agent(task, resume_message)
         except asyncio.CancelledError:
             # 还在排队等并发闸就被停止：_run_agent 未进场，不兜这里的话
@@ -279,7 +352,7 @@ class TaskManager:
     async def _run_agent(self, task: Task, resume_message: str | None = None):
         try:
             agent = task._agent_loop
-            prompt = resume_message or task.prompt
+            prompt = task.prompt if resume_message is None else resume_message
             final_text = ""
             async for event in agent.run_stream(prompt):
                 from loongcli.core.events import AgentDone

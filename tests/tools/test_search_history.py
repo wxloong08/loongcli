@@ -80,4 +80,55 @@ async def test_limit_returns_most_recent(store, tool):
 
 async def test_blank_query(store, tool):
     result = await tool.execute(query="   ")
-    assert "请提供" in result
+    assert result.startswith("错误：") and "请提供" in result
+
+
+async def test_multimodal_content_searchable_and_reminder_stripped(store, tool):
+    from loongcli.core.messages import MEMORY_REMINDER
+
+    store.save([
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "截图报错 UniqueVisualToken99" + MEMORY_REMINDER},
+                {"type": "image_url", "image_url": {"url": "loongimg://abc.png"}},
+            ],
+        },
+        {"role": "user", "content": "普通问题" + MEMORY_REMINDER},
+    ])
+    res_mm = await tool.execute(query="UniqueVisualToken99")
+    assert "UniqueVisualToken99" in res_mm
+
+    res_rem = await tool.execute(query="记忆")
+    assert "没有匹配" in res_rem
+
+
+async def test_dedup_uses_full_text_and_keeps_latest(store, tool):
+    prefix = "pytest header " + "x" * 320
+    dup_msg = "归档重叠消息 SameDupToken"
+    store.save([
+        {"role": "user", "content": dup_msg},
+        {"role": "tool", "content": prefix + " OLD_FAILURE_1"},
+        {"role": "tool", "content": prefix + " NEW_SUCCESS_2"},
+        {"role": "user", "content": dup_msg},
+    ])
+    res_prefix = await tool.execute(query="pytest")
+    assert "找到 2 条匹配" in res_prefix
+
+    res_dup = await tool.execute(query="SameDupToken")
+    assert "找到 1 条匹配" in res_dup
+    assert "[#3 用户]" in res_dup  # 保留最新一条（索引 3），而非最旧的 #0
+
+
+def test_snippet_handles_case_expanding_char_and_trailing_ellipsis():
+    from loongcli.tools.search_history import _snippet
+
+    # 'İ'.lower() 长度从 1 变 2，旧实现会切错位返回空摘要 "..."
+    text_i = "İ" * 250 + "TargetWord"
+    sn = _snippet(text_i, "targetword")
+    assert "TargetWord" in sn
+
+    # 超 _MAX_SNIPPET 截断时即使到达文本末尾也必须带尾部省略号
+    text_long = "x" * 200 + "k" * 700
+    sn_long = _snippet(text_long, "k" * 700)
+    assert sn_long.endswith("...")

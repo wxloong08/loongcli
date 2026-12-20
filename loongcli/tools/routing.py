@@ -17,6 +17,7 @@ SUBAGENT_BLACKLIST: frozenset[str] = frozenset({
     "wait_tasks",
     "stop_task",
     "memorize",
+    "search_history",
     "plan",
     "enter_plan_mode",
     "exit_plan_mode",
@@ -50,12 +51,14 @@ COORDINATOR_ALLOWED: frozenset[str] = frozenset({
 
 
 def filter_tools(tools: dict[str, object], role: AgentRole) -> dict[str, object]:
+    if not isinstance(role, AgentRole):
+        raise ValueError(f"Unsupported AgentRole: {role!r}")
     if role == AgentRole.MAIN:
-        return tools
+        return dict(tools)
     if role == AgentRole.COORDINATOR:
         return {n: t for n, t in tools.items() if n in COORDINATOR_ALLOWED}
     if role == AgentRole.SUBAGENT:
         return {n: t for n, t in tools.items() if n not in SUBAGENT_BLACKLIST}
     if role == AgentRole.BACKGROUND:
         return {n: t for n, t in tools.items() if n in BACKGROUND_WHITELIST}
-    return tools
+    raise ValueError(f"Unsupported AgentRole: {role!r}")

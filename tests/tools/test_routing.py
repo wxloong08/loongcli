@@ -79,3 +79,24 @@ class TestRegistryWithRole:
         names = _schema_names(schemas)
         assert "recall" in names
         assert "delegate" not in names
+
+    def test_subagent_blocks_search_history_for_conversation_isolation(self):
+        """SubAgent 不持有父会话 ConversationStore，不得继承 search_history 跨会话窥探父对话历史。"""
+        assert "search_history" in SUBAGENT_BLACKLIST
+        reg = _make_registry("read_file", "recall", "search_history")
+        names = _schema_names(reg.get_tool_schemas(role=AgentRole.SUBAGENT))
+        assert "search_history" not in names
+        assert "recall" in names
+
+    def test_filter_tools_rejects_invalid_role_fail_closed_and_copies_main(self):
+        """未知或字符串 role 必须 Fail-Closed 抛错，不得静默退回全量 MAIN 工具集；MAIN 返回浅拷贝防原地污染。"""
+        tools = {"read_file": 1, "delegate": 2, "write_file": 3}
+        main_view = filter_tools(tools, AgentRole.MAIN)
+        assert main_view == tools
+        assert main_view is not tools
+        main_view.pop("write_file")
+        assert "write_file" in tools
+
+        for bad_role in ("subagent", "background", "coordinator", "main", None, 123):
+            with pytest.raises(ValueError):
+                filter_tools(tools, bad_role)  # type: ignore[arg-type]

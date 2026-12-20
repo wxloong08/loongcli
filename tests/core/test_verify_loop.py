@@ -178,6 +178,12 @@ class TestDetectTestFailure:
         assert not detect_test_failure("test_a ... ok\ntest_b ... ok")
         assert detect_test_failure("[exit code: 1]\ntest_a ... ok")
 
+    def test_negative_exit_code_and_timeout_or_error_prefix_are_failures(self):
+        """POSIX 信号负退出码、命令超时（⚠）与工具异常（错误：）均不得误判为测试通过。"""
+        assert detect_test_failure("[exit code: -9]\nkilled")
+        assert detect_test_failure("⚠ 命令超时（120秒）\n[... 进程已终止]")
+        assert detect_test_failure("错误：命令执行异常")
+
 
 class TestFilterCodeFiles:
     def test_keeps_python_files(self):
@@ -308,12 +314,12 @@ def _tool_step(call_id, name, arguments):
     return [chunk1, chunk2]
 
 
-async def _run_scripted(steps, shell_outputs):
+async def _run_scripted(steps, shell_outputs, *, verify_loop: bool = True):
     """steps：每次模型调用返回的 chunk 列表；shell_outputs：命令 → 依次返回的输出列表。
 
     脚本用完后模型只回一句「（脚本结束）」，不抛异常——多出来的重试由断言判定，而不是让测试崩在别处。
     """
-    from loongcli.core.agent import AgentLoop
+    from loongcli.core.agent import AgentLoop, AgentServices
     from loongcli.core.llm import LLMClient
     from loongcli.security.permissions import PermissionChecker, PermissionMode
     from loongcli.tools.base import Tool, ToolRegistry
@@ -371,6 +377,7 @@ async def _run_scripted(steps, shell_outputs):
         llm=llm,
         tool_registry=registry,
         permission_checker=PermissionChecker(mode=PermissionMode.SKIP),
+        services=AgentServices(verify_loop=verify_loop),
     )
     holder.append(agent)
     async for _ in agent.run_stream("改代码"):
@@ -498,3 +505,22 @@ async def test_e2e_code_edit_after_passing_test_nudges():
         monkeypatch.chdir(tmp_path)
         inside = str(tmp_path / "pkg" / "mod.py")
         assert filter_code_files([inside, "rel.py"]) == [inside, "rel.py"]
+
+
+@pytest.mark.asyncio
+async def test_verify_loop_disabled_by_default_skips_nudge():
+    """默认 AgentServices(verify_loop=False) 时不介入主循环，改了代码文件也不注入 ## 验证。"""
+    from loongcli.core.agent import AgentServices
+
+    assert AgentServices().verify_loop is False
+    agent = await _run_scripted(
+        [
+            _tool_step("c1", "write_file", {"path": f"{_NOWHERE}/src/a.py"}),
+            _text_step("完成"),
+        ],
+        {},
+        verify_loop=False,
+    )
+    assert agent.verify_loop is False
+    assert _verify_prompts(agent) == []
+    assert agent._verify_nudged is False

@@ -98,3 +98,73 @@ def test_registered_only_when_deepseek_provider_has_key():
     assert [t.name for t in build_web_tools(with_key)] == ["web_search", "web_fetch"]
     assert build_web_tools({"deepseek": ProviderConfig(name="deepseek", api_key="", base_url="https://x")}) == []
     assert build_web_tools({"qwen": ProviderConfig(name="qwen", api_key="q", base_url="https://x")}) == []
+
+
+@pytest.mark.asyncio
+async def test_search_count_zero_and_negative_clamp_monotonically():
+    """count=0 不得因 falsy 跳回默认值 5，应与负数一致单调夹到下界 1。"""
+    calls = []
+    tool = WebSearchTool("k", "https://api.deepseek.com", _transport(lambda r: httpx.Response(200, json={"results": []}), calls))
+    await tool.execute(query="q", count=-5)
+    await tool.execute(query="q", count=0)
+    await tool.execute(query="q", count=1)
+    await tool.execute(query="q", count=None)
+    assert [c[1]["count"] for c in calls] == [1, 1, 1, 5]
+
+
+@pytest.mark.asyncio
+async def test_malformed_api_responses_do_not_crash():
+    """HTTP 200 非 JSON / 顶层非 dict / results 非 list / 条目缺字段或异构类型均不抛异常。"""
+    from loongcli.core.agent import _is_tool_error_result
+
+    # 1. HTTP 200 非 JSON
+    t_html = WebSearchTool("k", "https://api.deepseek.com", httpx.MockTransport(lambda r: httpx.Response(200, text="<html>502</html>")))
+    out_html = await t_html.execute(query="q")
+    assert out_html.startswith("错误：") and _is_tool_error_result("web_search", out_html, False)
+
+    # 2. 顶层非 dict / results 非 list / 全非法条目
+    for bad_json in ([{"title": "a"}], {"results": {"items": []}}, {"results": 1}, {"results": [None]}):
+        t_bad = WebSearchTool("k", "https://api.deepseek.com", httpx.MockTransport(lambda r, p=bad_json: httpx.Response(200, json=p)))
+        out_bad = await t_bad.execute(query="q")
+        assert out_bad.startswith("错误：") and _is_tool_error_result("web_search", out_bad, False)
+
+    # 3. 条目字段为 null / 整数时间戳 / 列表摘要 / 夹杂非 dict 元素
+    mixed = {"results": [
+        None,
+        {"title": None, "url": None, "site_name": 42, "date": 1750000000, "summary": ["第一段", "第二段"]},
+    ]}
+    t_mixed = WebSearchTool("k", "https://api.deepseek.com", httpx.MockTransport(lambda r: httpx.Response(200, json=mixed)))
+    out_mixed = await t_mixed.execute(query="q")
+    assert "None" not in out_mixed
+    assert "42" in out_mixed and "1750000000" in out_mixed and "第一段 第二段" in out_mixed
+
+    # 4. 错误响应含数字 message 或字符串 error
+    t_err1 = WebSearchTool("k", "https://api.deepseek.com", httpx.MockTransport(lambda r: httpx.Response(400, json={"error": {"message": 4001}})))
+    assert "4001" in await t_err1.execute(query="q")
+    t_err2 = WebSearchTool("k", "https://api.deepseek.com", httpx.MockTransport(lambda r: httpx.Response(400, json={"error": "bad token"})))
+    assert "bad token" in await t_err2.execute(query="q")
+
+
+@pytest.mark.asyncio
+async def test_fetch_degenerate_url_and_empty_content_error_prefix():
+    """退化 URL 不发网络请求；web_fetch 空正文算错误（带 错误：），web_search 零命中不算错误。"""
+    from loongcli.core.agent import _is_tool_error_result
+
+    calls = []
+    wf = WebFetchTool("k", "https://api.deepseek.com", _transport(lambda r: httpx.Response(200, json={"title": "T", "content": "  "}), calls))
+    for bad_url in ("", "https://", "http://", "https:///path", "https://exa mple.com/a"):
+        res = await wf.execute(url=bad_url)
+        assert res.startswith("错误：") and _is_tool_error_result("web_fetch", res, False)
+    assert calls == []
+
+    empty_fetch = await wf.execute(url="https://example.com/spa")
+    assert empty_fetch.startswith("错误：网页没有可提取的正文")
+    assert _is_tool_error_result("web_fetch", empty_fetch, False) is True
+
+    wf_bad_content = WebFetchTool("k", "https://api.deepseek.com", httpx.MockTransport(lambda r: httpx.Response(200, json={"content": 123})))
+    assert (await wf_bad_content.execute(url="https://example.com")).startswith("错误：")
+
+    ws_empty = WebSearchTool("k", "https://api.deepseek.com", httpx.MockTransport(lambda r: httpx.Response(200, json={"results": []})))
+    out_ws = await ws_empty.execute(query="不存在的冷门词")
+    assert not out_ws.startswith("错误：")
+    assert _is_tool_error_result("web_search", out_ws, False) is False

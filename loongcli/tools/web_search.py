@@ -11,6 +11,7 @@ key 直接复用 providers.deepseek，不另设配置。计费按成功请求次
 from __future__ import annotations
 
 import asyncio
+from urllib.parse import urlparse
 
 import httpx
 
@@ -29,11 +30,38 @@ def _api_root(base_url: str) -> str:
     return root[:-3] if root.endswith("/v1") else root
 
 
+def _as_str(val: object) -> str:
+    """将远端 JSON 字段安全归一为字符串，防 null / 数字 / 列表引发崩溃或拼出 'None' 字面量。"""
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, list):
+        return " ".join(s for s in (_as_str(x).strip() for x in val) if s)
+    return ""
+
+
+def _is_valid_http_url(url: str) -> bool:
+    """校验 http/https URL 且带合法非空主机名（不含空白字符），拦截 'https://' 等退化链接。"""
+    if not url or any(ch.isspace() for ch in url):
+        return False
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
+
+
 def _error_message(status: int, body: dict | None, what: str) -> str:
     detail = ""
     if isinstance(body, dict):
         err = body.get("error")
-        detail = err.get("message", "") if isinstance(err, dict) else ""
+        if isinstance(err, dict):
+            detail = _as_str(err.get("message")).strip()
+        elif isinstance(err, str):
+            detail = err.strip()
     hints = {
         401: "DeepSeek API key 无效（providers.deepseek）",
         402: "DeepSeek 账号余额不足，充值后再试",
@@ -69,7 +97,13 @@ class _DeepSeekToolBase(Tool):
                         continue
                     return None, f"错误：{self._what}失败（网络：{type(e).__name__}）"
                 if resp.status_code == 200:
-                    return resp.json(), ""
+                    try:
+                        data = resp.json()
+                    except ValueError:
+                        return None, f"错误：{self._what}失败（响应不是合法 JSON）"
+                    if not isinstance(data, dict):
+                        return None, f"错误：{self._what}失败（响应格式异常）"
+                    return data, ""
                 if resp.status_code in _RETRY_STATUS and attempt < len(_RETRY_DELAYS):
                     await asyncio.sleep(_RETRY_DELAYS[attempt])
                     continue
@@ -106,20 +140,32 @@ class WebSearchTool(_DeepSeekToolBase):
             return "错误：query 不能为空"
         if len(query) > 128:
             return f"错误：query 超过 128 字（当前 {len(query)} 字），请缩短为关键词"
-        count = max(1, min(int(count or 5), 20))
+        count = 5 if count is None else max(1, min(int(count), 20))
         data, err = await self._post({"query": query, "count": count})
         if err:
             return err
-        results = (data or {}).get("results") or []
+        raw_results = (data or {}).get("results")
+        if raw_results is None:
+            results = []
+        elif isinstance(raw_results, list):
+            results = [r for r in raw_results if isinstance(r, dict)]
+            if raw_results and not results:
+                return "错误：搜索失败（响应 results 条目格式异常）"
+        else:
+            return "错误：搜索失败（响应 results 格式异常）"
         if not results:
             return f"没有搜到与「{query}」相关的结果"
         lines = []
         for i, r in enumerate(results, 1):
-            meta = " · ".join(x for x in (r.get("site_name") or "", (r.get("date") or "")[:10]) if x)
-            summary = (r.get("summary") or r.get("snippet") or "").strip()
+            site_name = _as_str(r.get("site_name")).strip()
+            date_str = _as_str(r.get("date")).strip()[:10]
+            meta = " · ".join(x for x in (site_name, date_str) if x)
+            summary = _as_str(r.get("summary")).strip() or _as_str(r.get("snippet")).strip()
             if len(summary) > _SUMMARY_CHARS:
                 summary = summary[:_SUMMARY_CHARS] + "…"
-            lines.append(f"{i}. {r.get('title', '')}\n   {r.get('url', '')}" + (f"（{meta}）" if meta else "")
+            title = _as_str(r.get("title")).strip()
+            item_url = _as_str(r.get("url")).strip()
+            lines.append(f"{i}. {title}\n   {item_url}" + (f"（{meta}）" if meta else "")
                          + (f"\n   {summary}" if summary else ""))
         return "\n\n".join(lines)
 
@@ -139,15 +185,18 @@ class WebFetchTool(_DeepSeekToolBase):
 
     async def execute(self, url: str) -> str:
         url = (url or "").strip()
-        if not url.lower().startswith(("http://", "https://")):
-            return "错误：只接受 http/https 链接"
+        if not _is_valid_http_url(url):
+            return "错误：只接受 http/https 链接（需包含有效域名）"
         data, err = await self._post({"url": url})
         if err:
             return err
-        title = (data or {}).get("title") or ""
-        content = (data or {}).get("content") or ""
+        raw_content = (data or {}).get("content")
+        if raw_content is not None and not isinstance(raw_content, str):
+            return "错误：读取网页失败（响应 content 格式异常）"
+        title = _as_str((data or {}).get("title")).strip()
+        content = raw_content or ""
         if not content.strip():
-            return f"网页没有可提取的正文：{url}"
+            return f"错误：网页没有可提取的正文：{url}"
         return (f"# {title}\n\n" if title and not content.lstrip().startswith("#") else "") + content
 
 

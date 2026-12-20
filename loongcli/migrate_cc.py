@@ -11,6 +11,8 @@ import json
 import re
 from pathlib import Path
 
+import yaml
+
 from loongcli.memory.conversation import ConversationStore, _project_sessions_dir, project_memory_dir
 from loongcli.memory.markdown_store import MarkdownMemoryStore
 from loongcli.memory.memory_router import MemoryRouter
@@ -46,14 +48,25 @@ def parse_cc_memory(path: Path) -> dict | None:
 
     def _field(key: str) -> str:
         fm = re.search(rf"^{key}:\s*(.+?)\s*$", front, re.MULTILINE)
-        return fm.group(1).strip() if fm else ""
+        if not fm:
+            return ""
+        raw_val = fm.group(1).strip()
+        # 若原值已是合法 YAML 引号标量则解包拿净值（防保存时二次套双引号变 ""...""）；
+        # 若是 CC 未转义的裸串（如 `"看/查看历史会话"指本地.jsonl`），保留原串交由 store 转义。
+        try:
+            loaded = yaml.safe_load(f"v: {raw_val}")
+            if isinstance(loaded, dict) and isinstance(loaded.get("v"), str):
+                return loaded["v"]
+        except yaml.YAMLError:
+            pass
+        return raw_val
 
-    # type 嵌在 metadata: 块下（缩进行），全文匹配即可——frontmatter 里只有一处 type
-    tm = re.search(r"^\s+type:\s*(\S+)", front, re.MULTILINE)
+    # type 可在顶层（type: feedback）或嵌在 metadata: 块下（  type: feedback）
+    tm = re.search(r"^\s*type:\s*(\S+)", front, re.MULTILINE)
     return {
         "name": _field("name") or path.stem,
         "description": _field("description"),
-        "type": tm.group(1) if tm else "project",
+        "type": tm.group(1).strip('"\'') if tm else "project",
         "content": body.strip(),
     }
 

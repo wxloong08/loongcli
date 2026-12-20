@@ -229,14 +229,17 @@ function pairToolResults(messages) {
 const BLOCK_REASONS = ["操作被禁止", "规划阶段", "用户拒绝", "拦截", "不在本轮允许", "需用户确认"];
 
 function toolBadge(name, resultText, hasResult) {
-  if (name === "exit_plan_mode") return ["approve", "计划审批"];
-  if (!hasResult) return null;
+  if (!hasResult) {
+    return name === "exit_plan_mode" ? ["approve", "计划审批"] : null;
+  }
   const t = String(resultText).trimStart();
   if (t.startsWith("[工具已执行，结果见摘要]")) return ["archived", "结果已归档"];
+  if (t.startsWith("⚠ 工具执行失败")) return ["error", "出错"];
   if (t.startsWith("⚠")) return ["warn", BLOCK_REASONS.some(k => t.includes(k)) ? "被拦下" : "提示"];
-  if (t.startsWith("错误：") || t.startsWith("Error")) return ["error", "出错"];
+  if (t.startsWith("错误：") || t.startsWith("Error") || t.startsWith("未找到技能 ") || t.startsWith("MCP tool error")) return ["error", "出错"];
   const exit = /^\[exit code: (-?\d+)/.exec(t);
   if (exit && exit[1] !== "0") return ["error", `退出码 ${exit[1]}`];
+  if (name === "exit_plan_mode") return ["approve", "计划审批"];
   return null;
 }
 

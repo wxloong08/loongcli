@@ -12,19 +12,19 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import AsyncIterator, Callable
 
-from loongcli.core.llm import LLMClient, describe_error
+from loongcli.core.llm import LLMClient, MAX_IMAGES_PER_REQUEST, describe_error
 from loongcli.core.events import TextDelta, ToolCallStart, ToolCallResult, AgentDone, CompactStart, CompactNotice, TaskNotification, ConfirmRequest, BatchProgress, PlanApproval, QueuedInputInjected
 from loongcli.core.stream_collector import StreamCollector
 from loongcli.core.compact import Compactor, _estimate_tokens
 from loongcli.core.messages import (
-    message_text, has_images, build_user_content, recycle_old_images, parse_image_sentinel, MEMORY_REMINDER,
-    ORIGIN_KEY, injected, is_real_user, strip_memory_reminder,
+    message_text, has_images, count_images, build_user_content, recycle_old_images, parse_image_sentinel,
+    KEEP_RECENT_IMAGES, MEMORY_REMINDER, ORIGIN_KEY, injected, is_real_user, strip_memory_reminder,
 )
 from loongcli.core.circuit_breaker import CompactCircuitBreaker
 from loongcli.core.telemetry import EventLogger, NULL_TELEMETRY
 from loongcli.core.tool_result_manager import ToolResultManager
 from loongcli.core.resume_gap import date_rollover_messages
-from loongcli.tools.base import ToolRegistry
+from loongcli.tools.base import ToolRegistry, validate_tool_args, _type_label
 from loongcli.tools.routing import AgentRole
 from loongcli.security.permissions import PermissionChecker, Decision, PermissionMode
 from loongcli.security.auto_review import referenced_scripts
@@ -33,6 +33,23 @@ from loongcli.hooks.manager import HookManager, HookEvent
 from loongcli.skills.registry import SkillRegistry
 
 logger = logging.getLogger(__name__)
+
+_SHELL_EXIT_CODE_RE = re.compile(r"^\[exit code: (-?\d+)\b")
+
+
+def _is_tool_error_result(tool_name: str, result: object, tool_errored: bool) -> bool:
+    """判定工具执行结果是否出错/被拦截，与 Web UI app.js 的徽章口径对齐。"""
+    if tool_errored:
+        return True
+    if not isinstance(result, str):
+        return False
+    t = result.lstrip()
+    if t.startswith(("错误：", "⚠", "未找到技能 ", "MCP tool error")):
+        return True
+    if tool_name != "shell" and t.startswith("Error:"):
+        return True
+    m = _SHELL_EXIT_CODE_RE.match(t)
+    return bool(m and m.group(1) != "0")
 
 # 整次 run_stream（一条用户消息的完整执行）的工具调用总额，不是迭代轮级——
 # 曾名 PER_TURN，与当时结果截断器的迭代级 reset_turn() 撞名误导，2026-07-21 改名。
@@ -176,6 +193,8 @@ class AgentServices:
     telemetry: "EventLogger | None" = None
     # 每条用户消息末尾附一行「对照记忆」提醒（todo 30，方案 D）。只给主代理开；子代理、测试默认关
     memory_reminder: bool = False
+    # 改代码收尾前未跑测试时的单次验证提醒（默认关，见 Config.verify_loop 278 会话复盘说明）
+    verify_loop: bool = False
 
 
 class AgentLoop:
@@ -216,6 +235,7 @@ class AgentLoop:
         # 空对象兜底：埋点处直接 emit，无需 None 检查
         self.telemetry = services.telemetry or NULL_TELEMETRY
         self.memory_reminder = services.memory_reminder
+        self.verify_loop = services.verify_loop
         self.cost_tracker = None
         self.plan_store = None
         self.lsp_manager = None
@@ -251,6 +271,8 @@ class AgentLoop:
         self.memory_notices: list[dict] = []
         # 本轮允许调用的工具名集合；None = 无限制（派发层硬闸用，区别于 _turn_tools 的 API 参数语义）
         self._turn_tool_names: set[str] | None = None
+        self._turn_disable_tools: bool = False
+        self._turn_allowed_tools: set[str] | None = None
         self._turn_read_only: bool = False  # 本回合工具集不含写工具（/goal 规划），shell 只读，见 _shell_read_only
         # 撞单轮工具上限后置位：收走工具只留文字总结；模型仍硬发调用则计振出局
         self._tools_exhausted: bool = False
@@ -334,6 +356,9 @@ class AgentLoop:
 
     def enter_plan_mode(self):
         self._plan_mode = True
+        # 回合中途进入规划模式时立刻收紧本轮工具集与派发层硬闸，防止写工具在当轮继续被调用
+        if self._turn_tool_names is not None:
+            self.refresh_turn_tools()
 
     def exit_plan_mode(self, plan_id: str | None = None):
         self._plan_mode = False
@@ -566,7 +591,7 @@ class AgentLoop:
         if gate_err:
             yield ("__result__", gate_err)
             return
-        if tool_name in ("write_file", "edit_file"):
+        if self.verify_loop and tool_name in ("write_file", "edit_file"):
             for fp in self._extract_file_args(tool_name, args):
                 p, key = self._resolve_turn_file(fp)
                 self._existed_before_turn.setdefault(key, p.exists())
@@ -652,6 +677,18 @@ class AgentLoop:
                 return match.group(1)
         return None
 
+    def _emit_tool_exec(
+        self, tool_name: str, tc: dict, exec_t0: float,
+        result: object, stored: object, tool_errored: bool = False,
+    ) -> None:
+        self.telemetry.emit(
+            "tool_exec", name=tool_name, role=self.role.value, tool_call_id=tc.get("id", ""),
+            duration_ms=int((time.monotonic() - exec_t0) * 1000),
+            result_chars=len(result) if isinstance(result, str) else 0,
+            truncated=isinstance(result, str) and isinstance(stored, str) and len(stored) < len(result),
+            error=_is_tool_error_result(tool_name, result, tool_errored),
+        )
+
     async def _dispatch_tool_call(self, tc: dict) -> AsyncIterator:
         """处理单次工具调用：解析参数 → 各类短路检查 → 权限 → 执行 → 结果落库。
 
@@ -662,6 +699,7 @@ class AgentLoop:
         安全攸关的逻辑，便于独立阅读与测试。
         """
         tool_name = tc["function"]["name"]
+        exec_t0 = time.monotonic()
         # 模型以自由文本流式拼接工具参数；流被截断或调用是幻觉时会产出非法 JSON。
         # 绝不能让它逃出循环（会击穿整个 TUI）——转成一条工具错误喂回模型，
         # 让它下一轮自行改正。
@@ -679,6 +717,17 @@ class AgentLoop:
                 "tool_call_id": tc["id"],
                 "content": result,
             })
+            self._emit_tool_exec(tool_name, tc, exec_t0, result, result, tool_errored=True)
+            return
+        if not isinstance(args, dict):
+            result = f"错误：工具 {tool_name} 的参数必须是 JSON 对象（object），实际为 {_type_label(args)}。"
+            yield ToolCallResult(tool_name=tool_name, result=result)
+            self.messages.append({
+                "role": "tool",
+                "tool_call_id": tc["id"],
+                "content": result,
+            })
+            self._emit_tool_exec(tool_name, tc, exec_t0, result, result, tool_errored=True)
             return
         self._tool_call_count += 1
         exec_t0 = time.monotonic()
@@ -705,18 +754,23 @@ class AgentLoop:
                     "tool_call_id": tc["id"],
                     "content": result,
                 })
+                self._emit_tool_exec(tool_name, tc, exec_t0, result, result, tool_errored=True)
                 return
 
-        # 只读回合的 shell 闸：确定性白名单判定，不赌模型自觉，也不用小模型猜（误放行 = 批准前就执行了写操作）
-        if tool_name == "shell" and self._shell_read_only() and not self.permission_checker.is_read_only_command(
-            args.get("command", "")
-        ):
+        # 只读回合的 shell 闸：确定性白名单判定，不赌模型自觉，也不用小模型猜（误放行 = 批准前就执行了写操作）。
+        # 仅在 command 为 str 时判只读；command 缺失/null/非字符串留给下方参数 schema 校验报准确的参数错误。
+        if (tool_name == "shell"
+                and self._shell_read_only()
+                and isinstance(args.get("command"), str)
+                and args["command"].strip()
+                and not self.permission_checker.is_read_only_command(args["command"])):
             yield ToolCallResult(tool_name=tool_name, result=READ_ONLY_SHELL_REJECTION)
             self.messages.append({
                 "role": "tool",
                 "tool_call_id": tc["id"],
                 "content": READ_ONLY_SHELL_REJECTION,
             })
+            self._emit_tool_exec(tool_name, tc, exec_t0, READ_ONLY_SHELL_REJECTION, READ_ONLY_SHELL_REJECTION, tool_errored=True)
             return
 
         if self._tool_call_count > self.max_tool_calls:
@@ -735,6 +789,7 @@ class AgentLoop:
                 "tool_call_id": tc["id"],
                 "content": result,
             })
+            self._emit_tool_exec(tool_name, tc, exec_t0, result, result, tool_errored=True)
             return
 
         loop_warning = self._check_loop(tool_name, args)
@@ -745,7 +800,24 @@ class AgentLoop:
                 "tool_call_id": tc["id"],
                 "content": loop_warning,
             })
+            self._emit_tool_exec(tool_name, tc, exec_t0, loop_warning, loop_warning, tool_errored=True)
             return
+
+        # 前置 schema 校验与归一化：赶在 Hook / PermissionChecker / AutoReviewer 之前拦下
+        # {"command": null}、{"path": 123} 等坏参数——既避免权限层在非字符串上崩溃，也避免对必然失败的调用弹确认框
+        tool_obj = self.tool_registry._tools.get(tool_name)
+        if tool_obj is not None:
+            cleaned_args, arg_err = validate_tool_args(tool_obj, args)
+            if arg_err is not None:
+                yield ToolCallResult(tool_name=tool_name, result=arg_err)
+                self.messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": arg_err,
+                })
+                self._emit_tool_exec(tool_name, tc, exec_t0, arg_err, arg_err, tool_errored=True)
+                return
+            args = cleaned_args
 
         if self.hook_manager:
             pre = await self.hook_manager.run(
@@ -761,14 +833,15 @@ class AgentLoop:
                     "tool_call_id": tc["id"],
                     "content": result,
                 })
+                self._emit_tool_exec(tool_name, tc, exec_t0, result, result, tool_errored=True)
                 return
 
         # 外部 MCP 工具能做任意 I/O，且是提示注入的主要目标——必须走确认层。
         # 由工具实例的 is_mcp 标记判定，而非按名字猜（MCP 工具名形如 server__tool）。
-        tool_obj = self.tool_registry._tools.get(tool_name)
         is_mcp_tool = bool(getattr(tool_obj, "is_mcp", False))
+        mcp_server = getattr(tool_obj, "server_name", None) if is_mcp_tool else None
         decision, reason = self.permission_checker.check_tool(
-            tool_name, args, is_mcp=is_mcp_tool,
+            tool_name, args, is_mcp=is_mcp_tool, mcp_server=mcp_server,
         )
         tool_errored = False
 
@@ -849,21 +922,23 @@ class AgentLoop:
             if tool_name == "read_file" and not result.startswith("错误"):
                 self._record_file_state(args.get("path", ""))
             elif tool_name in ("write_file", "edit_file") and result.startswith("成功"):
-                from loongcli.core.verify_loop import filter_code_files
                 files = self._extract_file_args(tool_name, args)
                 for fp in files:
                     self._record_file_state(fp)
-                    p, key = self._resolve_turn_file(fp)
-                    if self._existed_before_turn.get(key) is False and p.exists():
-                        self._created_files_this_turn.add(key)
-                        self._files_modified_this_turn.append(fp)
-                    elif self._existed_before_turn.get(key) is True:
-                        self._files_modified_this_turn.append(fp)
-                # 只有改了代码才作废「已测过」：测完把证据写进 todo.md/README 不该再招来一次验证提醒
-                if filter_code_files(files):
-                    self._test_ran_this_turn = False
+                if self.verify_loop:
+                    from loongcli.core.verify_loop import filter_code_files
+                    for fp in files:
+                        p, key = self._resolve_turn_file(fp)
+                        if self._existed_before_turn.get(key) is False and p.exists():
+                            self._created_files_this_turn.add(key)
+                            self._files_modified_this_turn.append(fp)
+                        elif self._existed_before_turn.get(key) is True:
+                            self._files_modified_this_turn.append(fp)
+                    # 只有改了代码才作废「已测过」：测完把证据写进 todo.md/README 不该再招来一次验证提醒
+                    if filter_code_files(files):
+                        self._test_ran_this_turn = False
 
-        if tool_name == "shell" and isinstance(result, str):
+        if self.verify_loop and tool_name == "shell" and isinstance(result, str):
             from loongcli.core.verify_loop import detect_test_failure, is_test_command
             # 最后一次改动之后跑过「通过的」测试，收尾时就不用提醒验证；改文件会把它清回 False
             if is_test_command(args.get("command", "")) and not detect_test_failure(result):
@@ -905,14 +980,12 @@ class AgentLoop:
                 else:
                     result = f"计划已批准。现在按计划执行，所有工具已恢复。\n\n{plan_summary}"
                 self._rebuild_system_prompt()
-                self._turn_tools = self.tool_registry.get_tool_schemas(role=self.role)
-                self._turn_tool_names = {s["function"]["name"] for s in self._turn_tools}
+                self.refresh_turn_tools()
             elif user_response == "cancel":
                 self._plan_mode = False
                 result = "用户取消了计划。已退出规划模式。"
                 self._rebuild_system_prompt()
-                self._turn_tools = self.tool_registry.get_tool_schemas(role=self.role)
-                self._turn_tool_names = {s["function"]["name"] for s in self._turn_tools}
+                self.refresh_turn_tools()
             else:
                 result = (
                     f"用户要求修改计划：{user_response}\n"
@@ -960,16 +1033,9 @@ class AgentLoop:
             "content": stored,
         })
         # 截断判定用长度对比（只有超过 HARD_CAP 落盘时才会变短）。
-        # 早退路径（非法 JSON/硬闸/上限/循环/hook 拦截）不经此处，v1 不覆盖。
-        # tool_call_id：事件和会话里的工具调用按 id 对上，不靠顺序——早退路径不发本事件、上下文压缩又会删掉前段消息，
+        # tool_call_id：事件和会话里的工具调用按 id 对上，不靠顺序——上下文压缩会删掉前段消息，
         # 按顺序对齐会错位（dogfood 补人工判断时，压缩过的 p4-2 算不出时间线）
-        self.telemetry.emit(
-            "tool_exec", name=tool_name, role=self.role.value, tool_call_id=tc.get("id", ""),
-            duration_ms=int((time.monotonic() - exec_t0) * 1000),
-            result_chars=len(result) if isinstance(result, str) else 0,
-            truncated=isinstance(result, str) and isinstance(stored, str) and len(stored) < len(result),
-            error=tool_errored,
-        )
+        self._emit_tool_exec(tool_name, tc, exec_t0, result, stored, tool_errored=tool_errored)
 
     async def _inject_recall(self, user_input: str) -> None:
         """记忆语义召回并注入。注入到当前 user message 之前——每轮变化的召回内容尽量靠近
@@ -1039,16 +1105,19 @@ class AgentLoop:
         """构造本轮工具集。规划模式只留只读白名单 + MCP 工具（MCP 走"用户确认制"：首次调用必过
         确认闸，放行的是人批准过的调用而非 MCP 本身），再套 allowed_tools。_turn_tools 是 API 参数
         （空塌成 None）；_turn_tool_names 是派发层硬闸的允许集，必须能区分「空允许集」和「无限制」，故单独存。"""
+        self._turn_disable_tools = disable_tools
+        self._turn_allowed_tools = allowed_tools
         if disable_tools:
             self._turn_tools = None
             self._turn_tool_names = set()
+            self._turn_read_only = False
             return
         schemas = self.tool_registry.get_tool_schemas(role=self.role) or []
         if self._plan_mode:
             schemas = [
                 s for s in schemas
                 if s["function"]["name"] in PLAN_MODE_TOOLS
-                or getattr(self.tool_registry._tools.get(s["function"]["name"]), "is_mcp", False)
+                or getattr(self.tool_registry._tools.get(s["function"]["name"]), "is_mcp", False) is True
             ]
         if allowed_tools is not None:
             schemas = [s for s in schemas if s["function"]["name"] in allowed_tools]
@@ -1056,6 +1125,21 @@ class AgentLoop:
         self._turn_tool_names = {s["function"]["name"] for s in schemas}
         # 调用方（/goal 规划）给的工具集里没有写工具 → 本回合只读
         self._turn_read_only = allowed_tools is not None and not (allowed_tools & WRITE_TOOLS)
+
+    def refresh_turn_tools(self) -> None:
+        """按当前 _plan_mode 与本轮约束重算 _turn_tools 与 _turn_tool_names。"""
+        self._prepare_turn_tools(self._turn_disable_tools, self._turn_allowed_tools)
+
+    def _recycle_images_if_needed(self) -> None:
+        """高低水位批回收：常规回合仅在总图数越过单请求硬顶（MAX_IMAGES_PER_REQUEST=20）时触发，
+        一次性回落到 KEEP_RECENT_IMAGES（5 张）；20 张以内绝不中段改写老消息，保住前缀 KV 缓存。"""
+        if count_images(self.messages) > MAX_IMAGES_PER_REQUEST:
+            self.messages, recycled = recycle_old_images(self.messages, keep_recent=KEEP_RECENT_IMAGES)
+            if recycled:
+                logger.info(
+                    "已回收 %d 张旧图片（总图数超出 %d 张上限，批回收至保留窗口 %d 张），原图仍在本地图片库",
+                    recycled, MAX_IMAGES_PER_REQUEST, KEEP_RECENT_IMAGES,
+                )
 
     def _shell_read_only(self) -> bool:
         """shell 此刻是否只能跑只读命令：规划模式、/goal 规划回合、协调者角色（只读角色，没有写工具）。
@@ -1076,7 +1160,8 @@ class AgentLoop:
         t0 = time.monotonic()
         self.telemetry.emit(
             "turn", phase="start", role=self.role.value,
-            input_chars=len(user_input), plan_mode=self._plan_mode,
+            input_chars=len(user_input), input_images=len(images or []),
+            plan_mode=self._plan_mode,
         )
         aborted = False
         try:
@@ -1127,12 +1212,22 @@ class AgentLoop:
         now = datetime.now()
         self.messages.extend(date_rollover_messages(self._last_turn_date, now))
         self._last_turn_date = now.date()
+        # 排空两轮对话间隙完成的后台任务通知：放在本轮用户消息之前，配成 user+assistant 注入对
+        # （与 date_rollover_messages / resume_gap_messages 同构），既让模型第一跳即见后台结果，
+        # 又严格保持角色交替，避免 DeepSeek / Gemini 出现连续 user 消息。
+        if self.task_manager:
+            gap_notifs = self.task_manager.drain_notifications()
+            if gap_notifs:
+                texts = [self.task_manager.format_notification(n) for n in gap_notifs]
+                self.messages.append(injected("user", "\n\n".join(texts), "notify"))
+                self.messages.append(injected("assistant", "好的，已了解。", "notify"))
+                for notif in gap_notifs:
+                    yield TaskNotification(
+                        task_id=notif["task_id"],
+                        result=notif["result"],
+                    )
         self.messages.append(injected("user", content, origin) if origin else {"role": "user", "content": content})
-        # 旧图回收：全局只保留最近 N 张，更旧的替换为占位文本。图片每轮全量重发
-        # 且无法被文本摘要，不回收会撑爆 context/成本；原图仍在本地图片库。
-        self.messages, recycled = recycle_old_images(self.messages)
-        if recycled:
-            logger.info("已回收 %d 张旧图片（超出保留窗口），原图仍在本地图片库", recycled)
+        self._recycle_images_if_needed()
         self._tool_call_count = 0
         self._iteration_limit_hit = False
         self._recent_tool_sigs.clear()
@@ -1261,8 +1356,8 @@ class AgentLoop:
                 # 一回合最多一次，提醒后的那一轮无论结果如何都直接收尾（只提醒、不重试，见 verify_loop 模块说明）。
                 # 最后一次迭代不提醒：提醒后要再跑一次迭代让模型处理，没有了就会落到「已达到迭代上限」，
                 # 把一个正常答完的回合报成撞上限（todo 46，agy 交叉审查发现）
-                if (self._files_modified_this_turn and not self._verify_nudged and not self._test_ran_this_turn
-                        and iteration + 1 < self.max_iterations):
+                if (self.verify_loop and self._files_modified_this_turn and not self._verify_nudged
+                        and not self._test_ran_this_turn and iteration + 1 < self.max_iterations):
                     from loongcli.core.verify_loop import build_verify_prompt, filter_code_files
                     from loongcli.core.test_discovery import discover_test_command
 
@@ -1291,6 +1386,16 @@ class AgentLoop:
                         self._files_modified_this_turn = []
                         continue  # 让模型处理验证提醒
                     self._files_modified_this_turn = []
+
+                # 收尾前检查信箱：子代理在最后一轮纯文本回复期间收到的消息不能静默丢弃；
+                # 最后一次迭代不触发（与 verify_loop 同理，避免把正常收尾误报为撞迭代上限）。
+                if self.task and iteration + 1 < self.max_iterations:
+                    pending_mails = self.task.drain_mailbox()
+                    if pending_mails:
+                        for mail in pending_mails:
+                            self.messages.append(injected("user", mail, "notify"))
+                        self._persist_checkpoint()
+                        continue
 
                 self._persist()
                 yield AgentDone(content=response.content, displayed=True)
@@ -1321,22 +1426,22 @@ class AgentLoop:
             if self._pending_images:
                 self.messages.extend(self._pending_images)
                 self._pending_images = []
-                self.messages, recycled = recycle_old_images(self.messages)
-                if recycled:
-                    logger.info("已回收 %d 张旧图片（超出保留窗口），原图仍在本地图片库", recycled)
+                self._recycle_images_if_needed()
 
             if self.task:
                 for mail in self.task.drain_mailbox():
                     self.messages.append(injected("user", mail, "notify"))
 
             if self.task_manager:
-                for notif in self.task_manager.drain_notifications():
-                    text = self.task_manager.format_notification(notif)
-                    self.messages.append(injected("user", text, "notify"))
-                    yield TaskNotification(
-                        task_id=notif["task_id"],
-                        result=notif["result"],
-                    )
+                notifs = self.task_manager.drain_notifications()
+                if notifs:
+                    texts = [self.task_manager.format_notification(n) for n in notifs]
+                    self.messages.append(injected("user", "\n\n".join(texts), "notify"))
+                    for notif in notifs:
+                        yield TaskNotification(
+                            task_id=notif["task_id"],
+                            result=notif["result"],
+                        )
 
             # 逐迭代落盘：此刻 assistant(tool_calls) → tool×N（及随后的图片/mailbox 注入）
             # 已完整入列，序列对 API 合法，从这里 resume 可以直接续。此前只在回合收尾

@@ -196,7 +196,7 @@ async def test_verify_skips_temp_script_created_and_deleted_in_same_turn(tmp_pat
         llm=llm,
         tool_registry=reg,
         permission_checker=PermissionChecker(mode=PermissionMode.SKIP),
-        services=AgentServices(checkpoint_manager=ckpt),
+        services=AgentServices(checkpoint_manager=ckpt, verify_loop=True),
     )
 
     async for _ in agent.run_stream("先读代码出方案"):
@@ -234,7 +234,7 @@ async def test_verify_fires_on_single_new_code_file_kept_on_disk(tmp_path, monke
         llm=llm,
         tool_registry=reg,
         permission_checker=PermissionChecker(mode=PermissionMode.SKIP),
-        services=AgentServices(checkpoint_manager=ckpt),
+        services=AgentServices(checkpoint_manager=ckpt, verify_loop=True),
     )
 
     async for _ in agent.run_stream("新建模块"):

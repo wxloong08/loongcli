@@ -47,7 +47,7 @@ Streaming ReAct loop with tool calling:
 
 - **Token-by-token streaming** via async generators
 - **Plan Mode state machine** — agent voluntarily downgrades to read-only tools, creates structured plan, submits for user approval, then executes with step tracking
-- **Verify loop** — after file modifications, auto-runs tests and self-repairs (up to 3 rounds)
+- **Verify loop (opt-in)** — optional single-turn test reminder before finishing unverified code edits (`verify_loop: true`; off by default after 278-session telemetry showed >98% strong-model self-test base rate made heuristic nudges 6/6 false positives)
 - **Loop detection** — identical tool calls repeated 3+ times trigger a warning
 - **Per-turn tool call cap** — prevents runaway tool usage
 

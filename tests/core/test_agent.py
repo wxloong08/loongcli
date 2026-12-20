@@ -497,8 +497,9 @@ async def test_read_file_image_without_vision_explicit_text(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_run_stream_recycles_old_images(tmp_path):
-    """多轮多图后，超出保留窗口的旧图被替换为占位文本，最近 N 张保留。"""
+async def test_run_stream_preserves_prefix_cache_under_max_images(tmp_path):
+    """20 张（MAX_IMAGES_PER_REQUEST）以内绝不原地改写历史旧图，保护前缀 KV 缓存。"""
+    from loongcli.core.llm import MAX_IMAGES_PER_REQUEST
     from loongcli.core.messages import count_images, KEEP_RECENT_IMAGES, IMAGE_DROPPED_PLACEHOLDER
 
     llm = LLMClient(api_key="test", vision=True)
@@ -510,10 +511,42 @@ async def test_run_stream_recycles_old_images(tmp_path):
     llm.chat_stream = mock_stream
     agent = AgentLoop(llm=llm, tool_registry=ToolRegistry(), permission_checker=PermissionChecker())
 
-    n_turns = KEEP_RECENT_IMAGES + 2
+    n_turns = KEEP_RECENT_IMAGES + 3  # 8 张 > 5，但 <= MAX_IMAGES_PER_REQUEST (20)
+    assert n_turns <= MAX_IMAGES_PER_REQUEST
     for i in range(n_turns):
         p = tmp_path / f"img{i}.png"
-        p.write_bytes(b"\x89PNG\r\n\x1a\n" + str(i).encode())  # 内容各异，哈希不同
+        p.write_bytes(b"\x89PNG\r\n\x1a\n" + str(i).encode())
+        async for _ in agent.run_stream(f"看图{i}", images=[str(p)]):
+            pass
+
+    assert count_images(agent.messages) == n_turns
+    placeholders = [
+        b for m in agent.messages if isinstance(m.get("content"), list)
+        for b in m["content"]
+        if b == {"type": "text", "text": IMAGE_DROPPED_PLACEHOLDER}
+    ]
+    assert len(placeholders) == 0
+
+
+@pytest.mark.asyncio
+async def test_run_stream_batch_recycles_when_exceeding_max_images(tmp_path):
+    """超过 MAX_IMAGES_PER_REQUEST（20 张）时触发一次高低水位批回收，回落至 KEEP_RECENT_IMAGES（5 张）。"""
+    from loongcli.core.llm import MAX_IMAGES_PER_REQUEST
+    from loongcli.core.messages import count_images, KEEP_RECENT_IMAGES, IMAGE_DROPPED_PLACEHOLDER
+
+    llm = LLMClient(api_key="test", vision=True)
+
+    async def mock_stream(**kwargs):
+        for c in _make_text_chunks(["ok"]):
+            yield c
+
+    llm.chat_stream = mock_stream
+    agent = AgentLoop(llm=llm, tool_registry=ToolRegistry(), permission_checker=PermissionChecker())
+
+    n_turns = MAX_IMAGES_PER_REQUEST + 1  # 第 21 张触发批回收
+    for i in range(n_turns):
+        p = tmp_path / f"img{i}.png"
+        p.write_bytes(b"\x89PNG\r\n\x1a\n" + str(i).encode())
         async for _ in agent.run_stream(f"看图{i}", images=[str(p)]):
             pass
 
@@ -524,7 +557,6 @@ async def test_run_stream_recycles_old_images(tmp_path):
         if b == {"type": "text", "text": IMAGE_DROPPED_PLACEHOLDER}
     ]
     assert len(placeholders) == n_turns - KEEP_RECENT_IMAGES
-    # 最近一张仍是引用块
     last_user = [m for m in agent.messages if m.get("role") == "user"][-1]
     assert last_user["content"][1]["image_url"]["url"].startswith("loongimg://")
 
@@ -1627,3 +1659,121 @@ async def test_no_immediate_recompaction_after_compact():
     second = [e async for e in agent._maybe_auto_compact()]
     assert first and not second
     assert agent._last_prompt_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_subagent_pure_text_wrapup_drains_late_mailbox_message():
+    """#15：子代理在最后一轮纯文本回复期间收到的信箱消息不能被静默丢弃。"""
+    from loongcli.core.task import Task
+
+    llm = LLMClient(api_key="test")
+    task = Task(prompt="init")
+    in_first_llm = asyncio.Event()
+    proceed_first_llm = asyncio.Event()
+    calls = 0
+
+    async def scripted_stream(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            in_first_llm.set()
+            await proceed_first_llm.wait()
+            for c in _make_text_chunks(["初次收尾"]):
+                yield c
+        else:
+            for c in _make_text_chunks(["已处理迟到消息"]):
+                yield c
+
+    llm.chat_stream = scripted_stream
+    agent = AgentLoop(
+        llm=llm,
+        tool_registry=ToolRegistry(),
+        permission_checker=PermissionChecker(),
+        system_prompt="sys",
+        interactive=False,
+    )
+    agent.task = task
+
+    async def collect():
+        return [e async for e in agent.run_stream("开始任务")]
+
+    runner = asyncio.create_task(collect())
+    await in_first_llm.wait()
+    task.mailbox.append("补充约束：保留全部字段")
+    proceed_first_llm.set()
+    events = await runner
+
+    done = [e for e in events if isinstance(e, AgentDone)]
+    assert len(done) == 1
+    assert done[0].content == "已处理迟到消息"
+    assert calls == 2
+    assert task.mailbox == []
+    assert any("补充约束：保留全部字段" in str(m.get("content", "")) for m in agent.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base_url", [
+    "https://api.deepseek.com",
+    "https://generativelanguage.googleapis.com/v1beta/openai/",
+])
+async def test_turn_gap_notifications_injected_before_first_llm_call_without_consecutive_users(base_url):
+    """两轮对话间隙完成的后台任务通知须在下一轮首次调模型前注入且同步发 TaskNotification，
+    同时保持 DeepSeek / Gemini 协议下的严格角色交替（无连续 user）且不透出内部键。"""
+    from unittest.mock import AsyncMock
+    from loongcli.core.events import TaskNotification
+    from loongcli.core.messages import is_injected, is_real_user
+    from loongcli.core.task import Task, TaskManager, TaskStatus
+
+    llm = LLMClient(api_key="test", base_url=base_url, thinking=False)
+    sent_payloads: list[list[dict]] = []
+
+    async def fake_create(**kwargs):
+        sent_payloads.append(kwargs["messages"])
+
+        async def _gen():
+            for c in _make_text_chunks(["收到后台结果"]):
+                yield c
+
+        return _gen()
+
+    llm.client = AsyncMock()
+    llm.client.chat.completions.create = AsyncMock(side_effect=fake_create)
+
+    tm = TaskManager()
+    agent = AgentLoop(
+        llm=llm,
+        tool_registry=ToolRegistry(),
+        permission_checker=PermissionChecker(),
+        system_prompt="sys",
+        services=AgentServices(task_manager=tm),
+    )
+
+    # 先完成第 1 轮，制造正常的 assistant 收尾历史
+    _ = [e async for e in agent.run_stream("第 1 轮问题")]
+
+    # 两轮间隙：2 个后台任务先后完成并推入通知
+    t1 = Task(prompt="后台1", status=TaskStatus.COMPLETED, result="BG_RESULT_1")
+    t2 = Task(prompt="后台2", status=TaskStatus.FAILED, result="BG_FAIL_2")
+    tm.register(t1)
+    tm.register(t2)
+    tm.push_notification(t1)
+    tm.push_notification(t2)
+
+    # 第 2 轮纯文本回复（不调用任何工具）：第一跳就必须看到通知并同步发 TaskNotification
+    events = [e async for e in agent.run_stream("第 2 轮问题")]
+    notifs = [e for e in events if isinstance(e, TaskNotification)]
+    assert [n.task_id for n in notifs] == [t1.id, t2.id]
+    assert tm.drain_notifications() == []
+
+    # 核对第 2 轮实际发往 DeepSeek / Gemini 的线缆载荷
+    wire_msgs = sent_payloads[-1]
+    assert any("BG_RESULT_1" in str(m.get("content", "")) and "BG_FAIL_2" in str(m.get("content", "")) for m in wire_msgs)
+    # 严禁出现相邻 user 角色，且严禁残留 _origin 等内部键
+    for prev, cur in zip(wire_msgs, wire_msgs[1:]):
+        assert not (prev.get("role") == "user" and cur.get("role") == "user"), f"出现连续 user: {wire_msgs}"
+    assert all(not k.startswith("_") for m in wire_msgs for k in m)
+
+    # 历史中注入的通知对带 _origin 标记，不算真实用户轮次
+    injected_notifs = [m for m in agent.messages if m.get("_origin") == "notify"]
+    assert len(injected_notifs) == 2
+    assert all(is_injected(m) and not is_real_user(m) for m in injected_notifs)

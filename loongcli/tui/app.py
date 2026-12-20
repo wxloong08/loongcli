@@ -468,6 +468,10 @@ class TUI:
             if compactor is not None and getattr(compactor, "threshold", 0):
                 line += f"（压缩线 {_fmt_tokens(compactor.threshold)}）"
             bits.append(line)
+        tm = getattr(agent, "task_manager", None)
+        running = getattr(tm, "running_count", 0) if tm is not None else 0
+        if isinstance(running, int) and running > 0:
+            bits.append(f"{running} 后台")
         if getattr(agent, "plan_mode", False):
             bits.append("规划模式")
         return left, " · ".join(b for b in bits if b)

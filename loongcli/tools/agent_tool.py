@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from typing import TYPE_CHECKING
 
 from loongcli.tools.base import Tool, ToolRegistry
 from loongcli.tools.routing import AgentRole, filter_tools, COORDINATOR_ALLOWED
-from loongcli.core.task import TaskManager, TaskStatus as TS, BATCH_RESULT_BUDGET, cap_task_result, trace_path_of
+from loongcli.core.task import TaskManager, TaskStatus as TS, BATCH_RESULT_BUDGET
 from loongcli.core.agent import AgentLoop, AgentServices
 from loongcli.core.compact import Compactor, model_context_window, SUMMARY_TOKEN_RESERVE
 from loongcli.security.permissions import PermissionChecker
@@ -56,11 +57,10 @@ COORDINATOR_SYSTEM_PROMPT = """\
   如实写「未知」，不要用你的印象或典型值补齐，更不要用先验推翻 worker 拿回的一手数据。
 - 失败/超时的 worker = 对应信息面不完整——宁可缩小结论范围并说明缺口，也不要凑成完整结论。
 
-## Continue vs Spawn 决策
+## Worker 管理策略
 
-- 后续任务与 worker 现有上下文高度相关 → send_message 续命，省 token
-- 无关任务 / worker 跑偏 → 派新 worker
-- 验证 → 永远派新 worker（需要新鲜视角）
+- 每个阶段或新子任务派新 worker，在 prompt 中给出完整上下文与具体规格
+- 验证 → 永远派新 worker（需要新鲜视角，不让实现者自验）
 - worker 明显跑偏 → stop_task 立即停止，节省 token
 
 ## 输出
@@ -70,6 +70,7 @@ COORDINATOR_SYSTEM_PROMPT = """\
 
 AUTO_TIMEOUT = 30
 SYNC_TIMEOUT = 300
+_VALID_MODES = ("auto", "background", "sync")
 
 
 class AgentTool(Tool):
@@ -144,6 +145,20 @@ class AgentTool(Tool):
         if self._depth + 1 >= TaskManager.MAX_DEPTH:
             return "错误：已达到 SubAgent 最大嵌套深度，无法再派发"
 
+        if not isinstance(prompt, str) or not prompt.strip():
+            return "错误：prompt 不能为空"
+
+        if mode not in _VALID_MODES:
+            return f"错误：无效的 mode '{mode}'，可选值：auto / background / sync"
+
+        if timeout is not None and (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            return f"错误：timeout 必须大于 0（当前值：{timeout}）"
+
         if coordinator:
             sub_registry = self._build_coordinator_registry()
             system_prompt = COORDINATOR_SYSTEM_PROMPT
@@ -200,7 +215,11 @@ class AgentTool(Tool):
         if mode == "background":
             return f"任务已创建并在后台运行。task_id: {task.id}"
 
-        wait_seconds = timeout or (AUTO_TIMEOUT if mode == "auto" else SYNC_TIMEOUT)
+        wait_seconds = (
+            (AUTO_TIMEOUT if mode == "auto" else SYNC_TIMEOUT)
+            if timeout is None
+            else timeout
+        )
 
         try:
             await asyncio.wait_for(
@@ -220,20 +239,18 @@ class AgentTool(Tool):
                 f"用 wait_tasks 或 task_status 获取结果。"
             )
 
-        # 结果自管截断：快子任务（auto <30s 完成）或 sync 会内联返回 task.result。
-        # 与 batch_delegate 同策略：cap_task_result 按预算截断并附 trace 指针
-        # （n=1，用整份 BATCH_RESULT_BUDGET）——重调 delegate = 重跑整个子代理，不能指望重调恢复。
+        # 结果自管截断并统一摘除已内联任务的通知（保留 task.result 原文不动）
         return json.dumps({
             "status": task.status.value,
             "task_id": task.id,
-            "result": cap_task_result(task.result or "", BATCH_RESULT_BUDGET, trace_path_of(task)),
+            "result": self._task_manager.consume_result(task, BATCH_RESULT_BUDGET),
         }, ensure_ascii=False)
 
     def _build_sub_registry(self, allowed_tools: list[str] | None) -> ToolRegistry:
         visible = filter_tools(self._parent_registry._tools, AgentRole.SUBAGENT)
         sub_registry = ToolRegistry()
         for name, tool in visible.items():
-            if allowed_tools and name not in allowed_tools:
+            if allowed_tools is not None and name not in allowed_tools:
                 continue
             sub_registry.register(tool)
         return sub_registry

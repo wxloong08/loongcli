@@ -109,6 +109,56 @@ class TestAgentTool:
         names = {s["function"]["name"] for s in sub.get_tool_schemas()}
         assert names == {"shell"}
 
+    def test_build_sub_registry_empty_list_grants_no_tools(self):
+        """#1：tools=[] 不能因 falsy 反转为授予全部工具，必须返回空工具集。"""
+        tool, _ = self._make_tool()
+        sub = tool._build_sub_registry([])
+        assert sub._tools == {}
+        assert sub.get_tool_schemas() == []
+
+    @pytest.mark.asyncio
+    async def test_delegate_empty_tools_via_registry_grants_no_tools(self):
+        """#1：经 ToolRegistry 派发 delegate(tools=[]) 子代理工具集为空。"""
+        tool, tm = self._make_tool()
+        reg = ToolRegistry()
+        reg.register(tool)
+        captured = {}
+
+        class CapturingLoop:
+            def __init__(self, **kwargs):
+                captured["tools"] = dict(kwargs["tool_registry"]._tools)
+
+        async def fake_create_and_run(prompt, agent_loop, depth, parent_id=None):
+            return Task(prompt=prompt)
+
+        with patch("loongcli.tools.agent_tool.AgentLoop", CapturingLoop):
+            tm.create_and_run = fake_create_and_run
+            await reg.execute_by_name("delegate", {
+                "prompt": "只做纯推理", "tools": [], "mode": "background",
+            })
+
+        assert captured["tools"] == {}
+
+    @pytest.mark.asyncio
+    async def test_delegate_rejects_bad_prompt_mode_and_timeout_before_spawning(self):
+        """#3：空 prompt、非法 mode、timeout<=0 在派发前即报错且绝不启动后台子代理。"""
+        from loongcli.core.agent import _is_tool_error_result
+
+        tool, tm = self._make_tool()
+        for kwargs in (
+            {"prompt": ""},
+            {"prompt": "   \n"},
+            {"prompt": "ok", "mode": "bogus"},
+            {"prompt": "ok", "mode": "sync", "timeout": 0},
+            {"prompt": "ok", "mode": "sync", "timeout": -5},
+            {"prompt": "ok", "mode": "auto", "timeout": float("nan")},
+            {"prompt": "ok", "mode": "background", "timeout": 0},
+        ):
+            res = await tool.execute(**kwargs)
+            assert res.startswith("错误："), f"{kwargs} -> {res}"
+            assert _is_tool_error_result("delegate", res, False)
+        assert tm._tasks == {}
+
     def test_sub_llm_defaults_to_llm(self):
         tool, _ = self._make_tool()
         assert tool._sub_llm is tool._llm
@@ -217,3 +267,29 @@ class TestTaskStatusTool:
         assert "结果已截断" in info["result"]
         assert "cap000000001.json" in info["result"]
         assert "重新调用工具" not in info["result"]
+
+    @pytest.mark.asyncio
+    async def test_task_status_clears_notification_preserves_result_and_trims_prompt(self):
+        """#10/#12/#18：查终态清通知、保留 task.result 可重复读、截断长 prompt、未找到带错误前缀。"""
+        import json
+        from loongcli.core.agent import _is_tool_error_result
+
+        tm = TaskManager()
+        task = Task(prompt="超长提示" * 200, status=TaskStatus.COMPLETED, result="真实结果" * 100)
+        tm.register(task)
+        tm.push_notification(task)
+
+        tool = TaskStatusTool(tm)
+        first = json.loads(await tool.execute(task_id=task.id))
+        assert first["result"] == task.result
+        assert len(first["prompt"]) == 201 and first["prompt"].endswith("…")
+        assert tm.drain_notifications() == []  # 已内联返回，通知已摘除
+
+        # 再次查询仍能读到完整结果
+        second = json.loads(await tool.execute(task_id=task.id))
+        assert second["result"] == task.result
+
+        # 未找到返回带「错误：」前缀
+        missing = await tool.execute(task_id="ghost")
+        assert missing.startswith("错误：")
+        assert _is_tool_error_result("task_status", missing, False)

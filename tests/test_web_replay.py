@@ -298,3 +298,33 @@ def test_cli_title_is_scanned(session_file, tmp_path):
     assert replay.run_export_replay([str(f), "-o", str(tmp_path / "o"), "--title", "连 64.49.28.77"],
                                     stdin=_Stdin(), out=out) == 2
     assert "标题" in out.getvalue()
+
+
+def test_app_js_tool_badge_reports_exit_plan_mode_errors():
+    """#24：exit_plan_mode 返回错误时徽章必须标「出错」，而非无条件标「计划审批」。"""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+    app_js = Path(replay.__file__).resolve().parent / "static" / "app.js"
+    script = (
+        "const fs = require('fs');"
+        f"const src = fs.readFileSync({json.dumps(str(app_js))}, 'utf8');"
+        "const m = src.match(/const BLOCK_REASONS = [\\s\\S]*?\\nfunction toolBadge[\\s\\S]*?\\n\\}/);"
+        "eval(m[0]);"
+        "console.log(JSON.stringify({"
+        "  err: toolBadge('exit_plan_mode', '错误：当前不在规划模式中。', true),"
+        "  warn: toolBadge('exit_plan_mode', '⚠ 操作被禁止', true),"
+        "  ok: toolBadge('exit_plan_mode', '计划已批准。', true),"
+        "  pending: toolBadge('exit_plan_mode', '', false),"
+        "}));"
+    )
+    proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True)
+    res = json.loads(proc.stdout)
+    assert res["err"] == ["error", "出错"]
+    assert res["warn"] == ["warn", "被拦下"]
+    assert res["ok"] == ["approve", "计划审批"]
+    assert res["pending"] == ["approve", "计划审批"]

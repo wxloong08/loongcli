@@ -364,6 +364,29 @@ class TestDetectImageMime:
     def test_missing_no_extension(self, tmp_path):
         assert detect_image_mime(str(tmp_path / "nope")) is None
 
+    def test_bm_text_with_or_without_extension_not_bmp(self, tmp_path):
+        # 缺陷 5：以 "BM" 开头的文本（无论有无扩展名）都不能被误判成 BMP 图片
+        md = tmp_path / "notes.md"
+        md.write_text("BM25 检索消融记录\n", encoding="utf-8")
+        assert detect_image_mime(str(md)) is None
+
+        noext = tmp_path / "bm_note"
+        noext.write_text("BM25 检索无扩展名文本\n", encoding="utf-8")
+        assert detect_image_mime(str(noext)) is None
+
+    def test_valid_bmp_header_without_extension_detected(self, tmp_path):
+        # 合法 14 字节 BITMAPFILEHEADER（保留字节为 0，bfSize=58 >= bfOffBits=54 >= 14）仍正常识别
+        bmp_raw = (
+            b"BM"
+            + (58).to_bytes(4, "little")
+            + b"\x00\x00\x00\x00"
+            + (54).to_bytes(4, "little")
+            + b"\x00" * 44
+        )
+        p = tmp_path / "raw_bmp_no_ext"
+        p.write_bytes(bmp_raw)
+        assert detect_image_mime(str(p)) == "image/bmp"
+
 
 class TestImageSentinel:
     def test_roundtrip_with_text(self):

@@ -90,6 +90,8 @@ class TestAutoMode:
         parsed = json.loads(result)
         assert parsed["status"] == "completed"
         assert parsed["result"] == "fast result"
+        # #2：快 auto 已内联返回结果，待注入通知必须已摘除（防回合末尾二次注入）
+        assert tm.drain_notifications() == []
 
     @pytest.mark.asyncio
     async def test_auto_backgrounds_on_timeout(self):
@@ -131,7 +133,8 @@ class TestSyncMode:
             async def quick():
                 await asyncio.sleep(0.01)
                 task.status = TaskStatus.COMPLETED
-                task.result = "sync done"
+                task.result = "X" * 50000
+                tm.push_notification(task)
 
             task._async_task = asyncio.create_task(quick())
             task._agent_loop = agent_loop
@@ -142,6 +145,9 @@ class TestSyncMode:
         result = await tool.execute(prompt="sync task", mode="sync", timeout=5)
         parsed = json.loads(result)
         assert parsed["status"] == "completed"
+        # #2：sync 已内联返回截断后结果，待注入通知必须已摘除，且不击穿 36K 预算
+        assert len(parsed["result"]) <= 36000 + 200
+        assert tm.drain_notifications() == []
 
     @pytest.mark.asyncio
     async def test_sync_timeout_returns_timeout_status(self):
@@ -235,6 +241,10 @@ class TestCoordinatorPrompt:
     def test_coordinator_prompt_forbids_direct_execution(self):
         assert "不直接执行" in COORDINATOR_SYSTEM_PROMPT
         assert "不写文件" in COORDINATOR_SYSTEM_PROMPT
+
+    def test_coordinator_prompt_does_not_reference_send_message(self):
+        """#4：COORDINATOR_SYSTEM_PROMPT 不能再指引已下线的 send_message。"""
+        assert "send_message" not in COORDINATOR_SYSTEM_PROMPT
 
 
 class TestDepthLimit:

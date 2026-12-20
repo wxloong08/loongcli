@@ -367,3 +367,67 @@ async def test_noninteractive_iteration_cap_note_shown_exit_zero():
     data = json.loads(out)
     assert code == 0 and "error" not in data
     assert data["content"].startswith("partial\n") and "迭代上限" in data["content"]
+
+
+@pytest.mark.asyncio
+async def test_noninteractive_exit_plan_mode_auto_cancels_without_deadlock(tmp_path):
+    """#20：非交互模式下调用 exit_plan_mode 必须自动取消而非永远卡在 await approval_future。"""
+    import asyncio
+    from loongcli.plan.store import PlanStore, Plan, PlanStep
+    from loongcli.tools.exit_plan_mode import ExitPlanModeTool
+
+    store = PlanStore(base_dir=tmp_path / "plans")
+    plan = Plan(title="NI Plan", approach="方案正文", steps=[PlanStep(index=0, description="s1")])
+    store.save(plan)
+
+    tc_delta = MagicMock()
+    tc_delta.index = 0
+    tc_delta.id = "call_exit"
+    tc_delta.type = "function"
+    tc_delta.function = MagicMock()
+    tc_delta.function.name = "exit_plan_mode"
+    tc_delta.function.arguments = json.dumps({"plan_id": plan.id})
+
+    chunk1 = MagicMock()
+    chunk1.choices = [MagicMock()]
+    chunk1.choices[0].delta.content = None
+    chunk1.choices[0].delta.tool_calls = [tc_delta]
+    chunk1.choices[0].finish_reason = None
+    chunk1.usage = None
+
+    chunk2 = MagicMock()
+    chunk2.choices = [MagicMock()]
+    chunk2.choices[0].delta.content = None
+    chunk2.choices[0].delta.tool_calls = None
+    chunk2.choices[0].finish_reason = "tool_calls"
+    chunk2.usage = None
+
+    call_count = 0
+
+    async def mock_stream(**kwargs):
+        nonlocal call_count
+        call_count += 1
+        src = [chunk1, chunk2] if call_count == 1 else _make_text_chunks(["计划已取消结束"])
+        for c in src:
+            yield c
+
+    llm = LLMClient(api_key="test")
+    llm.chat_stream = mock_stream
+    registry = ToolRegistry()
+    exit_tool = ExitPlanModeTool()
+    registry.register(exit_tool)
+    agent = AgentLoop(llm=llm, tool_registry=registry, permission_checker=PermissionChecker())
+    exit_tool.bind_agent(agent)
+    exit_tool.bind_plan_store(store)
+    agent.enter_plan_mode()
+
+    code, out, _ = await asyncio.wait_for(
+        _run_capture(agent, _make_args(no_stream=True, verbose=True)),
+        timeout=2.0,
+    )
+    assert code == 0
+    assert "计划已取消结束" in out
+    assert agent.plan_mode is False
+    # 确认发回模型的工具结果明确告知取消并退出规划模式
+    tool_msgs = [m["content"] for m in agent.messages if m.get("role") == "tool"]
+    assert any("用户取消了计划" in m and "已退出规划模式" in m for m in tool_msgs)

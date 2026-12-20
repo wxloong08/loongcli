@@ -388,3 +388,66 @@ body
     store._rebuild_index()
     index = (tmp_path / "MEMORY.md").read_text(encoding="utf-8")
     assert "no-date" in index
+
+
+def test_frontmatter_quotes_and_backslashes_are_valid_yaml(tmp_path: Path):
+    """含嵌套双引号、冒号、Windows 反斜杠的 description 落盘后必须是合法 YAML 且往返无损。"""
+    import yaml
+
+    store = MarkdownMemoryStore(base_dir=tmp_path)
+    tricky = '"看/查看历史会话"指本地.jsonl：备份放 Documents\\claude-backups\\，非 Boss 线程'
+    store.save("tricky-quote", tricky, "feedback", "正文内容")
+
+    raw = (tmp_path / "tricky-quote.md").read_text(encoding="utf-8")
+    fm_block = raw.split("---", 2)[1]
+    parsed_yaml = yaml.safe_load(fm_block)
+    assert parsed_yaml["description"] == tricky
+    assert parsed_yaml["type"] == "feedback"
+
+    loaded = store.load("tricky-quote")
+    assert loaded["description"] == tricky
+    assert loaded["type"] == "feedback"
+
+
+# ---- 安全防护：保留名 MEMORY（大小写无关）、路径穿越、sanitize 一致性 ----
+
+def test_save_rejects_reserved_memory_name_case_insensitive(store: MarkdownMemoryStore):
+    for bad in ("MEMORY", "memory", "Memory", "---memory---"):
+        with pytest.raises(ValueError, match="reserved"):
+            store.save(bad, "desc", "project", "body")
+
+
+def test_delete_and_load_match_sanitized_name(store: MarkdownMemoryStore):
+    saved = store.save("User Role", "role desc", "user", "Senior dev")
+    assert saved == "User-Role"
+    loaded = store.load(" User Role ")
+    assert loaded is not None and loaded["content"] == "Senior dev"
+    assert store.delete("User Role") is True
+    assert store.load("User-Role") is None
+
+
+def test_delete_and_load_protect_memory_index_case_insensitive(store: MarkdownMemoryStore, tmp_path: Path):
+    store.save("real-note", "desc", "project", "body")
+    index_before = (tmp_path / "MEMORY.md").read_text(encoding="utf-8")
+    for bad in ("MEMORY", "memory", " Memory "):
+        assert store.load(bad) is None
+        assert store.delete(bad) is False
+    assert (tmp_path / "MEMORY.md").read_text(encoding="utf-8") == index_before
+
+
+def test_delete_and_load_block_path_traversal_without_touching_outside_or_same_name(tmp_path: Path):
+    mem_dir = tmp_path / "a" / "b" / "mem"
+    mem_dir.mkdir(parents=True)
+    outside = tmp_path / "README.md"
+    outside.write_text("OUTSIDE SECRET", encoding="utf-8")
+    store = MarkdownMemoryStore(base_dir=mem_dir)
+    # 故意在库内也放一条同名 README 记忆：路径穿越绝不能 sanitize 后误伤库内同名记忆
+    store.save("README", "internal readme note", "project", "INTERNAL BODY")
+
+    for bad in ("../../../README", "..\\..\\..\\README", "../README", "a/b"):
+        assert store.load(bad) is None
+        assert store.delete(bad) is False
+
+    assert outside.exists() and outside.read_text(encoding="utf-8") == "OUTSIDE SECRET"
+    internal = store.load("README")
+    assert internal is not None and internal["content"] == "INTERNAL BODY"

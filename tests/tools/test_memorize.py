@@ -91,3 +91,64 @@ class TestMemorizeTool:
         assert "type" in props
         assert "category" not in props
         assert "key" not in props
+
+    @pytest.mark.asyncio
+    async def test_delete_sanitized_name_and_block_reserved_or_traversal(self, tmp_path):
+        mem_dir = tmp_path / "a" / "b" / "mem"
+        mem_dir.mkdir(parents=True)
+        outside = tmp_path / "README.md"
+        outside.write_text("SECRET", encoding="utf-8")
+        store = MarkdownMemoryStore(base_dir=mem_dir)
+        tool = MemorizeTool(store)
+
+        res = await tool.execute(
+            operation="save", name="User Role", description="d", type="user", content="c",
+        )
+        assert "User-Role" in res
+        res_del = await tool.execute(operation="delete", name="User Role")
+        assert res_del.startswith("已删除")
+        assert store.load("User-Role") is None
+
+        store.save("keep", "d", "project", "c")
+        for bad in ("MEMORY", "memory", "../../../README"):
+            r = await tool.execute(operation="delete", name=bad)
+            assert r.startswith("错误：")
+        assert (mem_dir / "MEMORY.md").exists()
+        assert outside.exists()
+
+    @pytest.mark.asyncio
+    async def test_invalid_or_chinese_or_empty_name_returns_actionable_error(self, mem_tool):
+        tool, _ = mem_tool
+        for bad in ("中文名", "", "   ", "MEMORY", "memory"):
+            res = await tool.execute(
+                operation="save", name=bad, description="d", type="project", content="c",
+            )
+            assert res.startswith("错误："), bad
+        res_cn = await tool.execute(
+            operation="save", name="中文名", description="d", type="project", content="c",
+        )
+        assert "user-role" in res_cn
+
+    @pytest.mark.asyncio
+    async def test_whitespace_content_or_description_rejected(self, mem_tool):
+        tool, store = mem_tool
+        r1 = await tool.execute(operation="save", name="ws1", description="   ", type="project", content="ok")
+        r2 = await tool.execute(operation="save", name="ws2", description="ok", type="project", content=" \n\t ")
+        assert r1.startswith("错误：")
+        assert r2.startswith("错误：")
+        assert store.list_all() == []
+
+    @pytest.mark.asyncio
+    async def test_direct_invalid_type_and_error_prefixes(self, mem_tool):
+        tool, store = mem_tool
+        r_type = await tool.execute(
+            operation="save", name="bad-t", description="d", type="banana", content="c",
+        )
+        assert r_type.startswith("错误：")
+        assert store.load("bad-t") is None
+
+        r_nf = await tool.execute(operation="delete", name="nope")
+        assert r_nf.startswith("错误：") and "未找到" in r_nf
+
+        r_op = await tool.execute(operation="explode", name="x")
+        assert r_op.startswith("错误：") and "未知操作" in r_op

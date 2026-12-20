@@ -47,11 +47,12 @@ class EnterPlanModeTool(Tool):
 
         self._agent.enter_plan_mode()
         self._agent._rebuild_system_prompt()
+        self._agent.refresh_turn_tools()
 
         return (
             "已进入规划模式。写操作已禁用，只能使用只读工具调研。\n\n"
             "工作流程：\n"
-            "1. 用 read_file / glob / grep 调研代码\n"
+            "1. 用 read_file / 只读 shell 命令 / recall / search_history 调研\n"
             "2. 用 plan 工具创建结构化计划\n"
             "3. 调用 exit_plan_mode 提交计划等待用户审批"
         )

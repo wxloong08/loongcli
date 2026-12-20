@@ -168,6 +168,7 @@ async def test_verify_nudge_on_last_iteration_does_not_fake_an_iteration_limit()
 
     script = [_make_tool_call_chunks("c1", "fake_edit", {"path": "a.py"}), _make_text_chunks(["改完了"])]
     agent = _agent(_scripted_llm(script), [EditTool()], max_iterations=2)
+    agent.verify_loop = True
     holder["agent"] = agent
     events = [e async for e in agent.run_stream("改一下")]
     done = [e for e in events if type(e).__name__ == "AgentDone"][-1]
@@ -194,6 +195,7 @@ async def test_verify_nudge_still_fires_when_iterations_remain():
     script = [_make_tool_call_chunks("c1", "fake_edit", {"path": "a.py"}),
               _make_text_chunks(["改完了"]), _make_text_chunks(["验证过了"])]
     agent = _agent(_scripted_llm(script), [EditTool()], max_iterations=5)
+    agent.verify_loop = True
     holder["agent"] = agent
     [e async for e in agent.run_stream("改一下")]
     nudges = [m for m in agent.messages if m.get(ORIGIN_KEY) == "verify"]

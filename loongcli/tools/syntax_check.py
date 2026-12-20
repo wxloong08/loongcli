@@ -45,8 +45,15 @@ def _check_python(content: str) -> str | None:
         ast.parse(content)
         return None
     except SyntaxError as e:
-        loc = f"第 {e.lineno} 行" + (f"第 {e.offset} 列" if e.offset else "")
-        return f"Python 语法错误（{loc}）：{e.msg}"
+        if e.lineno is not None:
+            loc = f"（第 {e.lineno} 行" + (f"第 {e.offset} 列" if e.offset else "") + "）"
+        else:
+            loc = ""
+        return f"Python 语法错误{loc}：{e.msg}"
+    except ValueError as e:
+        return f"Python 语法错误：{e}"
+    except RecursionError:
+        return "Python 语法错误：表达式或语法树嵌套过深（超出解析递归上限）"
 
 
 def _check_json(content: str) -> str | None:
@@ -68,8 +75,9 @@ def _check_toml(content: str) -> str | None:
 
 def _check_yaml(content: str) -> str | None:
     try:
-        # safe_load_all 而非 safe_load：多文档 YAML（--- 分隔）是合法用法
-        list(yaml.safe_load_all(content))
+        # compose_all 而非 safe_load_all：只校验词法/语法与多文档节点图（含锚点别名），
+        # 不执行对象构造器，避免误杀 CloudFormation !Ref、GitLab !reference、HA !secret 等合法自定义 tag。
+        list(yaml.compose_all(content, Loader=yaml.SafeLoader))
         return None
     except yaml.YAMLError as e:
         mark = getattr(e, "problem_mark", None)

@@ -102,7 +102,11 @@ class SkillRegistry:
 
         dirs = []
         if project_dir:
+            # 当前工作目录自身就是一个技能目录（如 cd D:\skills\vps-picker 启动）时直接挂载，
+            # 无需把整个 D:\skills 挂进全局 skill_dirs 让所有项目每轮背无关技能前缀。
+            self._register_dir_skill(project_dir)
             dirs.append(project_dir / ".loongcli" / "skills")
+            dirs.append(project_dir / ".claude" / "skills")
         dirs.append(personal_dir)
         for d in (extra_dirs or []):
             dirs.append(Path(d))
@@ -113,6 +117,23 @@ class SkillRegistry:
             self._scan_dir(base)
 
         logger.info("Loaded %d skills", len(self._skills))
+
+    def _register_dir_skill(self, directory: Path) -> bool:
+        try:
+            if not directory.is_dir():
+                return False
+            skill_md = directory / "SKILL.md"
+            if not skill_md.is_file():
+                skill_md = directory / "skill.md"
+            if not skill_md.is_file():
+                return False
+        except OSError as e:
+            logger.warning("Skipping unreadable skill entry %s: %s", directory, e)
+            return False
+        meta = _parse_skill_file(skill_md)
+        if meta and meta.name not in self._skills:
+            self._skills[meta.name] = meta
+        return True
 
     def _scan_dir(self, base: Path):
         try:
@@ -126,18 +147,10 @@ class SkillRegistry:
             try:
                 if not entry.is_dir():
                     continue
-                skill_md = entry / "SKILL.md"
-                if not skill_md.is_file():
-                    skill_md = entry / "skill.md"
-                found = skill_md.is_file()
             except OSError as e:
                 logger.warning("Skipping unreadable skill entry %s: %s", entry, e)
                 continue
-            if found:
-                meta = _parse_skill_file(skill_md)
-                if meta and meta.name not in self._skills:
-                    self._skills[meta.name] = meta
-            else:
+            if not self._register_dir_skill(entry):
                 self._scan_nested_skills(entry)
 
     def _scan_nested_skills(self, project_dir: Path):

@@ -25,6 +25,7 @@ def _make_agent(**overrides):
                  "plan", "enter_plan_mode", "exit_plan_mode"]:
         dummy = MagicMock()
         dummy.name = name
+        dummy.is_mcp = False
         dummy.get_schema = MagicMock(return_value={
             "type": "function",
             "function": {"name": name, "parameters": {}},
@@ -470,3 +471,55 @@ def test_wrap_up_gives_next_steps():
     from loongcli.core.agent import GOAL_INJECTION_TEMPLATE
     assert "下一步建议" in GOAL_INJECTION_TEMPLATE and "不是核对表" in GOAL_INJECTION_TEMPLATE
     assert "下一步建议" in ACTIVE_PLAN_INJECTION_TEMPLATE
+
+
+# ── 2026-12-20 安全与审批回归（#19, #21, #22, #23） ──
+
+
+@pytest.mark.asyncio
+async def test_enter_plan_mode_mid_turn_recomputes_turn_tools_and_blocks_writes():
+    """#19：回合中途进入规划模式必须立即重算 _turn_tools 与 _turn_tool_names，封死当轮写工具。"""
+    agent = _make_agent()
+    epm = EnterPlanModeTool()
+    epm.bind_agent(agent)
+    agent._prepare_turn_tools(False, None)
+    assert "write_file" in agent._turn_tool_names
+    assert "edit_file" in agent._turn_tool_names
+
+    msg = await epm.execute()
+    assert agent.plan_mode is True
+    assert "write_file" not in agent._turn_tool_names
+    assert "edit_file" not in agent._turn_tool_names
+    turn_schema_names = {s["function"]["name"] for s in (agent._turn_tools or [])}
+    assert "write_file" not in turn_schema_names
+    # #23：文案不再推荐已移除的 glob / grep
+    assert "glob" not in msg and "grep" not in msg
+
+
+@pytest.mark.asyncio
+async def test_exit_plan_mode_includes_approach_and_requires_active_status(tmp_path):
+    """#21 & #22：审批摘要携带 approach，且拒绝非 active 状态的计划。"""
+    agent = _make_agent()
+    agent.enter_plan_mode()
+    store = PlanStore(base_dir=tmp_path / "plans")
+    plan = Plan(
+        title="Refactor",
+        approach="## 背景与范围\n采用单点收口方案，放弃重复包装。",
+        steps=[PlanStep(index=0, description="step1", criteria=["c1"])],
+    )
+    store.save(plan)
+
+    tool = ExitPlanModeTool()
+    tool.bind_agent(agent)
+    tool.bind_plan_store(store)
+
+    raw = await tool.execute(plan_id=plan.id)
+    data = json.loads(raw)
+    assert "采用单点收口方案" in data["plan_summary"]
+    assert data["plan_summary"].index("采用单点收口方案") < data["plan_summary"].index("step1")
+
+    for closed_status in ("completed", "abandoned"):
+        plan.status = closed_status
+        store.save(plan)
+        err = await tool.execute(plan_id=plan.id)
+        assert err.startswith("错误：") and closed_status in err

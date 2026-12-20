@@ -755,3 +755,25 @@ class TestThresholdFollowsModel:
         router = ModelRouter(providers={}, roles={"main": RoleBinding(provider="p", model="mine", context_window=64_000)})
         assert router.context_window_for_model("mine") == 64_000
         assert router.context_window_for_model("deepseek-v4-pro") == context_window("deepseek-v4-pro")
+
+
+@pytest.mark.asyncio
+async def test_compact_recycles_excess_images_in_kept_region():
+    """压缩重写历史时，顺手将保留区超 KEEP_RECENT_IMAGES（5 张）的旧图回收到低水位。"""
+    from loongcli.core.messages import IMAGE_REF_PREFIX, KEEP_RECENT_IMAGES, count_images
+
+    msgs = _make_messages(6)  # 6 轮，最后 3 轮进保留区
+    # 在最后 3 轮的倒数第 3 轮放 4 张图、倒数第 2 轮放 3 张图、最后一轮放 1 张图（保留区共 8 张 > 5）
+    img_idx = 0
+    for m in msgs[-6:]:
+        if m["role"] == "user":
+            n = 4 if img_idx == 0 else (3 if img_idx == 1 else 1)
+            m["content"] = [
+                {"type": "text", "text": m["content"]},
+                *({"type": "image_url", "image_url": {"url": f"{IMAGE_REF_PREFIX}{img_idx * 10 + k:016x}.png"}}
+                  for k in range(n)),
+            ]
+            img_idx += 1
+
+    result = await Compactor(llm=_mock_llm(), threshold=100).compact(msgs)
+    assert count_images(result) == KEEP_RECENT_IMAGES

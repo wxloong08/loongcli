@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from loongcli.tools.base import Tool
-from loongcli.skills.registry import SkillRegistry
+from loongcli.skills.registry import SkillRegistry, _FRONTMATTER_RE
 
 
 # 技能清单刻意不嵌进 description：工具 schema 属于请求前缀的静态段，技能一增删
@@ -19,6 +19,18 @@ NO_SKILLS_DESC = "当前没有可用的技能。"
 SKILL_CONTENT_CAP = 50000
 
 
+def _body_line_offset(skill_path) -> tuple[int, int]:
+    """返回 (正文在源文件中的 1-indexed 起始行号, 源文件总行数)，用于精确对齐 read_file(offset=...)。"""
+    try:
+        raw = skill_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return 1, 0
+    total_lines = len(raw.splitlines())
+    m = _FRONTMATTER_RE.match(raw)
+    body_start = raw[:m.end()].count("\n") + 1 if m else 1
+    return body_start, total_lines
+
+
 class SkillTool(Tool):
     name = "skill"
     parameters = {
@@ -27,11 +39,6 @@ class SkillTool(Tool):
             "name": {
                 "type": "string",
                 "description": "要调用的技能名称",
-            },
-            "args": {
-                "type": "string",
-                "description": "传给技能的可选参数",
-                "default": "",
             },
         },
         "required": ["name"],
@@ -47,28 +54,49 @@ class SkillTool(Tool):
         else:
             self.description = NO_SKILLS_DESC
 
-    async def execute(self, name: str, args: str = "") -> str:
-        meta = self.registry.get(name)
-        if not meta and ":" in name:
+    async def execute(self, name: str) -> str:
+        clean_name = name.strip()
+        if not clean_name:
+            return "错误：技能名称不能为空。"
+
+        meta = self.registry.get(clean_name)
+        if not meta and ":" in clean_name:
             # Claude Code 插件惯例 namespace:skill（如 superpowers:writing-plans）——
             # 外部技能内容里的交叉引用带命名空间，模型会照抄调用，剥前缀重试
-            meta = self.registry.get(name.rsplit(":", 1)[-1].strip())
+            meta = self.registry.get(clean_name.rsplit(":", 1)[-1].strip())
         if not meta:
-            available = ", ".join(s.name for s in self.registry.list_skills())
-            return f"未找到技能 '{name}'。可用技能: {available}" if available else f"未找到技能 '{name}'，当前没有可用技能。"
+            available = ", ".join(
+                s.name for s in self.registry.list_skills(include_model_disabled=False)
+            )
+            if available:
+                return f"错误：未找到技能 '{clean_name}'。可用技能: {available}"
+            return f"错误：未找到技能 '{clean_name}'，当前没有可用技能。"
+
+        if meta.disable_model_invocation:
+            return (
+                f"错误：技能 '{meta.name}' 禁止模型主动调用"
+                f"（仅限用户通过 /{meta.name} 手动触发）。"
+            )
 
         content = self.registry.load_content(meta.name)
         if not content:
-            return f"无法加载技能 '{name}' 的内容。"
+            return f"错误：无法加载技能 '{meta.name}' 的内容。"
 
         if len(content) > SKILL_CONTENT_CAP:
             kept = content[:SKILL_CONTENT_CAP]
             nl = kept.rfind("\n")
-            if nl > SKILL_CONTENT_CAP * 0.7:
+            cut_at_newline = nl > SKILL_CONTENT_CAP * 0.7
+            if cut_at_newline:
                 kept = kept[:nl]
+            body_start_line, total_lines = _body_line_offset(meta.path)
+            last_line = body_start_line + kept.count("\n")
+            next_offset = last_line + 1 if cut_at_newline else last_line
+            total_hint = f"/{total_lines}" if total_lines else ""
             content = kept + (
-                f"\n\n[技能原文超长已截断：保留 {len(kept)}/{len(content)} 字符。"
-                f"剩余部分用 read_file 读取 {meta.path}（带 offset 分页），不要重新调用 skill 工具]"
+                f"\n\n[技能原文超长已截断：已显示至源文件第 {last_line}{total_hint} 行"
+                f"（{len(kept)}/{len(content)} 字符）。"
+                f"剩余部分用 read_file(path={meta.path}, offset={next_offset}) 续读，"
+                f"不要重新调用 skill 工具]"
             )
 
         header = f"## 技能: {meta.name}\n{meta.description}\n\n"

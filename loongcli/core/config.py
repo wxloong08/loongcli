@@ -121,6 +121,10 @@ class Config:
     auto_recall: bool = False
     # 每条用户消息末尾附一行「对照记忆」提醒（todo 30 方案 D）。默认开；记忆库为空时不附
     memory_reminder: bool = True
+    # 改代码收尾前未跑测试时的单次验证提醒。默认关：278 会话实证复盘显示强模型自测基率 >98%，
+    # 砍 3 轮重试改单次提醒后的近一月 150+ 会话共触发 6 次、6/6 全为误报（贝叶斯基率倒挂，
+    # 每次误报多耗一轮完整上下文并打断回合节奏）。设 true 可在无人值守跑分等场景按需启用
+    verify_loop: bool = False
     model_profiles: dict[str, ModelProfile] = field(default_factory=dict)
     providers: dict[str, Any] = field(default_factory=dict)
     role_bindings: dict[str, Any] = field(default_factory=dict)
@@ -204,6 +208,7 @@ class Config:
             skill_dirs=file_data.get("skill_dirs", []),
             auto_recall=bool(file_data.get("auto_recall", False)),
             memory_reminder=bool(file_data.get("memory_reminder", True)),
+            verify_loop=bool(file_data.get("verify_loop", False)),
             mcp_servers=file_data.get("mcpServers", {}),
             hooks=file_data.get("hooks", {}),
             model_profiles=profiles,

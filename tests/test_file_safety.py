@@ -48,6 +48,26 @@ class TestCheckSyntax:
         assert check_syntax("a.md", "{broken json —无所谓") is None
         assert check_syntax("a.txt", "def f(:") is None
 
+    def test_yaml_custom_tags_allowed_and_real_syntax_errors_caught(self):
+        # 缺陷 14：CloudFormation !Ref、GitLab CI !reference、Home Assistant !secret 等自定义 tag 合法
+        assert check_syntax("cfn.yaml", "VpcId: !Ref MyVPC\n") is None
+        assert check_syntax(".gitlab-ci.yml", "script:\n  - !reference [.setup, script]\n") is None
+        assert check_syntax("configuration.yaml", "api_key: !secret my_key\n") is None
+        # 真正的语法错误与未定义别名依然被拦截并带行列信息
+        err_syntax = check_syntax("bad.yaml", "a: [1, 2\n")
+        assert err_syntax and "第 2 行" in err_syntax
+        err_alias = check_syntax("alias.yaml", "a: *missing_anchor\n")
+        assert err_alias and "missing_anchor" in err_alias
+
+    def test_python_nul_byte_and_deep_recursion(self):
+        # 缺陷 15：含 NUL 字节时不输出「第 None 行」；超深表达式链捕获 RecursionError 返回语法错误
+        err_nul = check_syntax("a.py", "x = 1\x00\n")
+        assert err_nul and "Python 语法错误" in err_nul and "None" not in err_nul
+
+        deep_expr = "x = " + "+".join(["1"] * 5000)
+        err_rec = check_syntax("a.py", deep_expr)
+        assert err_rec and "Python 语法错误" in err_rec
+
 
 class TestWriteFileValidation:
     async def test_invalid_json_rejected_not_created(self, tmp_path):

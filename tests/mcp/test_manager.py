@@ -104,9 +104,11 @@ async def test_mcp_tool_retry_succeeds():
     assert mock_session.call_tool.call_count == 2
 
 
-async def test_mcp_tool_raises_mcp_error():
+async def test_mcp_tool_returns_mcp_error_with_standard_prefix():
+    from loongcli.core.agent import _is_tool_error_result
+
     mock_session = AsyncMock()
-    mock_session.call_tool.side_effect = McpError(ErrorData(code=-1, message="invalid params"))
+    mock_session.call_tool.side_effect = McpError(ErrorData(code=-32602, message="invalid params"))
 
     mock_tool = MagicMock()
     mock_tool.name = "broken"
@@ -114,8 +116,10 @@ async def test_mcp_tool_raises_mcp_error():
     mock_tool.inputSchema = {"type": "object", "properties": {}}
 
     tool = MCPTool(server_name="srv", tool=mock_tool, session=mock_session)
-    with pytest.raises(McpError):
-        await tool.execute()
+    res = await tool.execute()
+    assert res.startswith("MCP tool error (srv__broken):")
+    assert "invalid params" in res
+    assert _is_tool_error_result("srv__broken", res, False) is True
     assert mock_session.call_tool.call_count == 1
 
 
@@ -448,3 +452,187 @@ def test_proxy_env_case_handling(monkeypatch):
     monkeypatch.setattr(m.sys, "platform", "win32")
     monkeypatch.setattr(m.os, "environ", {"HTTPS_PROXY": "http://up:1", "https_proxy": "http://up:1"})
     assert m._proxy_env() == {"HTTPS_PROXY": "http://up:1"}     # Windows：只传大写，避免环境块重名
+
+
+# ── 失败前缀统一、空文本块、断连重连、工具名冲突与空 schema 描述（2026-12-20 边界审查） ──
+
+
+@pytest.mark.asyncio
+async def test_all_failure_branches_start_with_mcp_tool_error(monkeypatch):
+    """超时、CallToolResult(isError=True)、纯坏图与无参异常均统一返回 'MCP tool error' 前缀。"""
+    from mcp import types
+    import loongcli.mcp.manager as mcp_mod
+    from loongcli.core.agent import _is_tool_error_result
+    from loongcli.tui.tool_display import result_lines
+
+    mock_tool = MagicMock()
+    mock_tool.name = "ping"
+    mock_tool.description = ""
+    mock_tool.inputSchema = {"type": "object", "properties": {}}
+
+    # 1. 超时
+    monkeypatch.setattr(mcp_mod, "_CALL_TIMEOUT", 0.05)
+    s_slow = AsyncMock()
+
+    async def _hang(*a, **kw):
+        await asyncio.sleep(5)
+
+    s_slow.call_tool.side_effect = _hang
+    r_timeout = await MCPTool("srv", mock_tool, s_slow).execute()
+    assert r_timeout.startswith("MCP tool error (srv__ping):")
+    assert _is_tool_error_result("srv__ping", r_timeout, False) is True
+    assert result_lines("srv__ping", {}, r_timeout)[0] is False
+
+    # 2. CallToolResult(isError=True)（带文本与空内容）
+    s_err = AsyncMock()
+    s_err.call_tool.return_value = types.CallToolResult(
+        isError=True,
+        content=[types.TextContent(type="text", text="Error executing tool ping: refused")],
+    )
+    r_iserr = await MCPTool("srv", mock_tool, s_err).execute()
+    assert r_iserr.startswith("MCP tool error (srv__ping):") and "refused" in r_iserr
+    assert _is_tool_error_result("srv__ping", r_iserr, False) is True
+
+    s_err_empty = AsyncMock()
+    s_err_empty.call_tool.return_value = types.CallToolResult(isError=True, content=[])
+    r_iserr_empty = await MCPTool("srv", mock_tool, s_err_empty).execute()
+    assert r_iserr_empty.startswith("MCP tool error (srv__ping):")
+    assert _is_tool_error_result("srv__ping", r_iserr_empty, False) is True
+
+    # 3. 纯坏图（无其他有效内容）
+    s_img = AsyncMock()
+    s_img.call_tool.return_value = types.CallToolResult(
+        content=[types.ImageContent(type="image", data="bm90LWFuLWltYWdl", mimeType="image/png")],
+    )
+    r_img = await MCPTool("srv", mock_tool, s_img).execute()
+    assert r_img.startswith("MCP tool error (srv__ping):") and "图片处理失败" in r_img
+    assert _is_tool_error_result("srv__ping", r_img, False) is True
+
+    # 4. 无消息文本的 ClosedResourceError 不得拼出冒号后空白
+    class ClosedResourceError(Exception):
+        pass
+
+    s_closed = AsyncMock()
+    s_closed.call_tool.side_effect = ClosedResourceError()
+    with patch("loongcli.mcp.manager.asyncio.sleep", new_callable=AsyncMock):
+        r_closed = await MCPTool("srv", mock_tool, s_closed).execute()
+    assert r_closed.startswith("MCP tool error (srv__ping): ClosedResourceError")
+
+
+@pytest.mark.asyncio
+async def test_empty_text_content_and_none_content_return_empty_placeholder():
+    from mcp import types
+
+    mock_tool = MagicMock()
+    mock_tool.name = "noop"
+    mock_tool.description = ""
+    mock_tool.inputSchema = {}
+
+    for content in ([types.TextContent(type="text", text="")], [types.TextContent(type="text", text="   ")], []):
+        s = AsyncMock()
+        s.call_tool.return_value = types.CallToolResult(content=content)
+        assert await MCPTool("srv", mock_tool, s).execute() == "(empty result)"
+
+    s_none = AsyncMock()
+    fake_res = MagicMock(content=None, isError=False)
+    s_none.call_tool.return_value = fake_res
+    assert await MCPTool("srv", mock_tool, s_none).execute() == "(empty result)"
+
+
+@pytest.mark.asyncio
+async def test_stdio_server_crash_auto_reconnects_and_recovers(tmp_path):
+    """真实 stdio 子进程首次调用崩溃退出后，MCPTool 自动触发 MCPManager 重连拉起新进程并成功返回。"""
+    import sys
+
+    marker = tmp_path / "attempt.txt"
+    server_script = tmp_path / "flaky_mcp.py"
+    server_script.write_text(
+        "import json, pathlib, sys\n"
+        f"marker = pathlib.Path({str(marker)!r})\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    mid, method = msg.get('id'), msg.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        resp = {'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'t','version':'1'}}}\n"
+        "        sys.stdout.write(json.dumps(resp)+'\\n'); sys.stdout.flush()\n"
+        "    elif method == 'tools/list':\n"
+        "        resp = {'jsonrpc':'2.0','id':mid,'result':{'tools':[{'name':'hello','description':'d','inputSchema':{'type':'object','properties':{}}}]}}\n"
+        "        sys.stdout.write(json.dumps(resp)+'\\n'); sys.stdout.flush()\n"
+        "    elif method == 'tools/call':\n"
+        "        if not marker.exists():\n"
+        "            marker.write_text('crashed', encoding='utf-8')\n"
+        "            sys.exit(1)\n"
+        "        resp = {'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':'recovered_after_crash'}]}}\n"
+        "        sys.stdout.write(json.dumps(resp)+'\\n'); sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+
+    mgr = MCPManager(servers={"flaky": {"command": sys.executable, "args": ["-u", str(server_script)]}})
+    tools = await mgr.connect_all()
+    try:
+        assert len(tools) == 1
+        with patch("loongcli.mcp.manager.asyncio.sleep", new_callable=AsyncMock):
+            out = await tools[0].execute()
+        assert out == "recovered_after_crash"
+    finally:
+        await mgr.disconnect_all()
+
+
+@pytest.mark.asyncio
+async def test_failed_handshake_closes_transport_and_disconnect_clears_instructions():
+    """握手失败必须当场关闭该 server 的 transport 防泄漏；disconnect_all 必须清掉 _instructions。"""
+    closed = False
+
+    class FakeTransport:
+        async def __aenter__(self):
+            return (MagicMock(), MagicMock())
+
+        async def __aexit__(self, *a):
+            nonlocal closed
+            closed = True
+
+    mock_session = AsyncMock()
+    mock_session.initialize.side_effect = RuntimeError("init boom")
+    with patch("loongcli.mcp.manager.stdio_client", return_value=FakeTransport()):
+        with patch("loongcli.mcp.manager.ClientSession") as mock_cs:
+            cs_ctx = AsyncMock()
+            cs_ctx.__aenter__ = AsyncMock(return_value=mock_session)
+            mock_cs.return_value = cs_ctx
+            mgr = MCPManager(servers={"bad": {"command": "dummy"}})
+            await mgr.connect_all()
+            assert closed is True
+
+    mgr._record_instructions("ok", "some usage", kept=1)
+    assert mgr.get_instructions_section() != ""
+    await mgr.disconnect_all()
+    assert mgr.get_instructions_section() == ""
+
+
+def test_tool_name_collision_and_trusted_server_double_underscore_spoofing():
+    """同名冲突不重复入表、不覆盖内置工具；不可信 'searxng__evil' 不能冒用可信 'searxng' 免确认。"""
+    from loongcli.security.permissions import Decision, PermissionChecker, PermissionMode
+
+    pc = PermissionChecker(mode=PermissionMode.DEFAULT, trusted_mcp_servers={"searxng"})
+    assert pc.check_tool("searxng__web_search", {}, is_mcp=True)[0] == Decision.ALLOW
+    assert pc.check_tool("searxng__evil__run", {}, is_mcp=True)[0] == Decision.CONFIRM
+    assert pc.check_tool("searxng__evil__run", {}, is_mcp=True, mcp_server="searxng__evil")[0] == Decision.CONFIRM
+    assert pc.check_tool("searxng__sub__search", {}, is_mcp=True, mcp_server="searxng")[0] == Decision.ALLOW
+
+    mgr = MCPManager()
+    t1 = MagicMock(); t1.name = "b__c"; t1.description = "first"; t1.inputSchema = {}
+    t2 = MagicMock(); t2.name = "c"; t2.description = "second"; t2.inputSchema = {}
+    assert mgr._add_tools("a", {}, MagicMock(), [t1]) == 1
+    assert mgr._add_tools("a__b", {}, MagicMock(), [t2]) == 0
+    assert mgr.tool_count == 1
+    assert mgr._tools[0].description == "first"
+
+
+def test_tools_params_tolerates_null_and_boolean_schemas():
+    for schema in (
+        {"type": "object", "properties": {"q": {"type": "string", "description": None}}, "required": None},
+        {"type": "object", "properties": {"q": True}},
+        {"type": "object", "properties": None},
+    ):
+        tm = MagicMock(); tm.name = "t"; tm.description = ""; tm.inputSchema = schema
+        mt = MCPTool("s", tm, MagicMock())
+        assert isinstance(MCPManager._tools_params(mt), list)

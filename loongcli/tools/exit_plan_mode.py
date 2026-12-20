@@ -51,10 +51,15 @@ class ExitPlanModeTool(Tool):
         if not plan:
             return f"错误：未找到计划 {plan_id}"
 
+        if plan.status != "active":
+            return f"错误：计划 {plan_id} 状态为 {plan.status}，只有 active 状态的计划可以提交审批。"
+
         if not plan.steps:
             return "错误：计划没有步骤。请先用 plan 工具添加步骤。"
 
         summary = plan.format_summary()
+        if plan.approach.strip():
+            summary = f"## 方案\n{plan.approach.strip()}\n\n## 步骤\n{summary}"
         return json.dumps({
             "__plan_approval__": True,
             "plan_id": plan_id,

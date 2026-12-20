@@ -139,7 +139,7 @@ class PlanTool(Tool):
             return self._close(plan_id, "abandoned")
         if operation == "list":
             return self._list()
-        return f"未知操作: {operation}"
+        return f"错误：未知操作: {operation}"
 
     @staticmethod
     def _parse_steps(raw: list) -> tuple[list[PlanStep], str]:
@@ -152,7 +152,12 @@ class PlanTool(Tool):
                     "criteria 是 1-5 条完成判据"
                 )
             desc = str(item.get("description") or "").strip()
-            criteria = [str(c).strip() for c in (item.get("criteria") or []) if str(c).strip()]
+            raw_criteria = item.get("criteria")
+            if raw_criteria is None:
+                raw_criteria = []
+            if not isinstance(raw_criteria, list):
+                return [], f"错误：步骤 {i + 1} 的 criteria 必须是字符串数组（array）"
+            criteria = [str(c).strip() for c in raw_criteria if str(c).strip()]
             if not desc:
                 return [], f"错误：步骤 {i + 1} 缺 description"
             if not 1 <= len(criteria) <= 5:
@@ -200,13 +205,21 @@ class PlanTool(Tool):
             return "错误：需要 plan_id"
         plan = self._store.load(plan_id)
         if not plan:
-            return f"未找到计划: {plan_id}"
+            return f"错误：未找到计划: {plan_id}"
+        if plan.status != "active":
+            return f"错误：计划 {plan_id} 已关闭（状态：{plan.status}），不能再修改步骤"
+        if status is not None and status not in STEP_STATUSES:
+            return f"错误：无效的步骤状态 {status!r}，可选值：{' / '.join(STEP_STATUSES)}"
+        if not plan.steps:
+            return "错误：该计划没有任何步骤，无法更新"
         if number is None:
             return "错误：需要 step（步骤编号，从 1 起）"
         if not 1 <= number <= len(plan.steps):
             return f"错误：step {number} 超出范围（1-{len(plan.steps)}，从 1 起）"
 
         step = plan.steps[number - 1]
+        if evidence and not step.criteria:
+            return f"错误：步骤 {step.number} 没有定义判据，无需提交证据"
         # 先收证据：这次标完成即使被拒，已交的证据也留下，下次只补缺的那几条
         for item in evidence or []:
             if not isinstance(item, dict):
@@ -221,7 +234,10 @@ class PlanTool(Tool):
             text = str(item.get("text") or "").strip()
             if text:
                 step.evidence[ci] = text
-        if output:
+        fresh_output = (output or "").strip()
+        # 切换为 skipped 必须由本次调用显式提供跳过理由，禁止用历史残留的 step.output 蒙混过关
+        skip_reason_ok = bool(fresh_output) or (step.status == "skipped" and bool(step.output.strip()))
+        if fresh_output:
             step.output = output
 
         # 状态闸：完成要每条判据都有证据，跳过要有理由。被拒时状态不变，但证据和产出照存。
@@ -229,10 +245,10 @@ class PlanTool(Tool):
         if status == "completed" and step.missing_evidence():
             missing = "\n".join(f"- 判据 {i + 1}：{step.criteria[i]}" for i in step.missing_evidence())
             rejected = (
-                f"步骤 {step.number} 未标完成：以下判据还没有证据（evidence 里按编号补上，每条要能证明判据本身）：\n{missing}"
+                f"错误：步骤 {step.number} 未标完成：以下判据还没有证据（evidence 里按编号补上，每条要能证明判据本身）：\n{missing}"
             )
-        elif status == "skipped" and not step.output.strip():
-            rejected = f"步骤 {step.number} 未标跳过：需要在 step_output 写跳过理由"
+        elif status == "skipped" and not skip_reason_ok:
+            rejected = f"错误：步骤 {step.number} 未标跳过：需要在 step_output 写跳过理由"
         elif status:
             step.status = status
         self._store.save(plan)
@@ -252,13 +268,14 @@ class PlanTool(Tool):
 
     def _get(self, plan_id: str | None) -> str:
         if not plan_id:
-            active = self._store.get_active_plans()
+            # 纯只读查询，不走 get_active_plans() 以免把刚完成最后一步的计划静默关单写盘
+            active = self._store.list_plans(status="active")
             if not active:
                 return "没有活跃计划"
             return "\n\n".join(p.format_summary() for p in active)
         plan = self._store.load(plan_id)
         if not plan:
-            return f"未找到计划: {plan_id}"
+            return f"错误：未找到计划: {plan_id}"
         summary = plan.format_summary(show_evidence=True)
         if plan.approach.strip():
             return f"## 方案\n{plan.approach.strip()}\n\n## 步骤\n{summary}"
@@ -269,14 +286,14 @@ class PlanTool(Tool):
             return "错误：需要 plan_id"
         plan = self._store.load(plan_id)
         if not plan:
-            return f"未找到计划: {plan_id}"
+            return f"错误：未找到计划: {plan_id}"
         # 完成闸：此前 complete 无条件接受，「完成」= 模型自称完成（dogfood 三轮都漏了计划里写明的判据）。
         # 放弃（abandon）不设闸。
         if new_status == "completed":
             problems = plan.closure_problems()
             if problems:
                 return (
-                    f"计划 {plan_id} 不能标为完成：\n" + "\n".join(f"- {p}" for p in problems)
+                    f"错误：计划 {plan_id} 不能标为完成：\n" + "\n".join(f"- {p}" for p in problems)
                     + "\n做完并补齐证据后再 complete；确实做不了的步骤标 skipped 并写理由。"
                 )
         plan.status = new_status

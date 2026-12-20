@@ -5,6 +5,7 @@ import binascii
 import logging
 import os
 import sys
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from typing import Any
 
@@ -19,10 +20,33 @@ from loongcli.tools.base import Tool, ToolRegistry
 logger = logging.getLogger(__name__)
 
 _RETRYABLE = (OSError, ConnectionError, TimeoutError, EOFError)
+# MCP SDK 底层流断连异常名（不直接 import 传递依赖 anyio，避免与 SDK 内部传输实现绑死）
+_DISCONNECT_ERR_NAMES = frozenset({"ClosedResourceError", "BrokenResourceError", "EndOfStream"})
+
+
+def _is_disconnect_error(e: BaseException) -> bool:
+    return (
+        isinstance(e, (ConnectionError, EOFError, BrokenPipeError))
+        or type(e).__name__ in _DISCONNECT_ERR_NAMES
+    )
 _MAX_RETRIES = 2
 _BACKOFF_BASE = 1.0
 # 单次工具调用超时：挂死的 MCP server 工具不会无限阻塞整轮 agent。
 _CALL_TIMEOUT = 120
+# stdio / HTTP 握手与列工具默认超时：防异常 MCP 服务启动卡死整个 CLI。
+_DEFAULT_CONNECT_TIMEOUT = 30
+_CONNECTION_CLOSED_CODE = getattr(types, "CONNECTION_CLOSED", -32000)
+
+
+def _err_detail(e: BaseException) -> str:
+    """提取非空错误文本：anyio.ClosedResourceError() 等无参异常 str(e) 为空串，用类名兜底。"""
+    msg = str(e).strip()
+    return msg if msg else type(e).__name__
+
+
+def _is_connection_closed_mcp_error(e: McpError) -> bool:
+    code = getattr(getattr(e, "error", None), "code", None)
+    return code == _CONNECTION_CLOSED_CODE or "connection closed" in str(e).lower()
 # 传给 stdio MCP server 的代理变量（todo 35，2026-12-04）。MCP SDK 默认只放行少数系统变量（PATH、TEMP 等），
 # 代理不在其中：searxng 的 url_read 读境外页面时每次先等约 20 秒超时再降级（同一 t.me 页面：有代理 3.1 秒、无代理 24.3 秒）。
 # 只传代理，不传整个环境——SDK 限制默认环境是为了不把密钥泄给第三方 server。
@@ -54,30 +78,52 @@ class MCPTool(Tool):
 
     is_mcp = True
 
-    def __init__(self, server_name: str, tool: types.Tool, session: ClientSession):
+    def __init__(
+        self,
+        server_name: str,
+        tool: types.Tool,
+        session: ClientSession,
+        reconnect: Callable[[ClientSession], Awaitable[ClientSession | None]] | None = None,
+    ):
+        self.server_name = server_name
         self.name = f"{server_name}__{tool.name}"
         self.description = tool.description or ""
         self.parameters = tool.inputSchema if isinstance(tool.inputSchema, dict) else {}
         self._session = session
         self._remote_name = tool.name
+        self._reconnect = reconnect
+
+    async def _maybe_reconnect(self, failed_session: ClientSession) -> None:
+        if self._reconnect is None:
+            return
+        try:
+            new_session = await self._reconnect(failed_session)
+            if new_session is not None:
+                self._session = new_session
+        except Exception as exc:
+            logger.warning("MCP server '%s' 重连失败: %s", self.server_name, _err_detail(exc))
 
     async def execute(self, **kwargs) -> str:
         last_err: Exception | None = None
         for attempt in range(_MAX_RETRIES + 1):
+            cur_session = self._session
             try:
                 result = await asyncio.wait_for(
-                    self._session.call_tool(self._remote_name, arguments=kwargs),
+                    cur_session.call_tool(self._remote_name, arguments=kwargs),
                     timeout=_CALL_TIMEOUT,
                 )
                 parts: list[str] = []
                 images: list[tuple[str, str]] = []
-                for block in result.content:
+                has_valid_non_image = False
+                image_errors: list[str] = []
+                for block in (result.content or []):
                     if isinstance(block, types.TextContent):
                         parts.append(block.text)
+                        has_valid_non_image = True
                     elif isinstance(block, types.ImageContent):
                         # 图片（如 Playwright 截图）存入本地图片库，经 sentinel 走
                         # agent 的 user 消息注入通道进对话（视觉闭环的回路）。
-                        # 单图失败降级为错误文本，不炸整个工具结果。
+                        # 单图失败降级为错误文本；若整次调用无任何其他有效内容则统一归入 MCP tool error。
                         try:
                             raw = base64.b64decode(block.data)
                             images.append((
@@ -85,45 +131,78 @@ class MCPTool(Tool):
                                 block.mimeType or "image",
                             ))
                         except (ValueError, OSError, binascii.Error) as e:
-                            parts.append(f"[图片处理失败: {e}]")
+                            err_txt = f"[图片处理失败: {e}]"
+                            parts.append(err_txt)
+                            image_errors.append(err_txt)
                     elif isinstance(block, types.EmbeddedResource):
                         parts.append(f"[resource: {block.resource.uri}]")
+                        has_valid_non_image = True
                     else:
                         parts.append(str(block))
+                        has_valid_non_image = True
+
+                if getattr(result, "isError", False):
+                    detail = "\n".join(p for p in parts if p and p.strip()).strip() or "server returned isError=True"
+                    return f"MCP tool error ({self.name}): {detail}"
+
                 if images:
                     return make_image_sentinel(images, text="\n".join(parts))
-                return "\n".join(parts) if parts else "(empty result)"
+                if image_errors and not has_valid_non_image:
+                    return f"MCP tool error ({self.name}): " + "\n".join(image_errors)
+                joined = "\n".join(parts)
+                return joined if joined.strip() else "(empty result)"
             except asyncio.TimeoutError:
-                # 超时不重试（重试只会再等一个完整超时），直接明确报错
-                return f"MCP tool timeout ({self.name}): 超过 {_CALL_TIMEOUT}s 未返回"
-            except McpError:
-                raise
-            except _RETRYABLE as e:
-                last_err = e
-                if attempt < _MAX_RETRIES:
-                    delay = _BACKOFF_BASE * (2 ** attempt)
-                    logger.warning(
-                        "MCP tool '%s' failed (attempt %d/%d): %s, retrying in %.1fs",
-                        self.name, attempt + 1, _MAX_RETRIES + 1, e, delay,
-                    )
-                    await asyncio.sleep(delay)
+                # 超时不重试（重试只会再等一个完整超时），但前缀必须保持 MCP tool error 以便遥测/UI 识别
+                return f"MCP tool error ({self.name}): timeout — 超过 {_CALL_TIMEOUT}s 未返回"
+            except McpError as e:
+                if _is_connection_closed_mcp_error(e):
+                    last_err = e
+                    if attempt < _MAX_RETRIES:
+                        delay = _BACKOFF_BASE * (2 ** attempt)
+                        logger.warning(
+                            "MCP tool '%s' 连接已断开 (attempt %d/%d): %s, %.1fs 后重连重试",
+                            self.name, attempt + 1, _MAX_RETRIES + 1, _err_detail(e), delay,
+                        )
+                        await asyncio.sleep(delay)
+                        await self._maybe_reconnect(cur_session)
+                        continue
+                    break
+                return f"MCP tool error ({self.name}): {_err_detail(e)}"
             except Exception as e:
-                return f"MCP tool error ({self.name}): {e}"
-        return f"MCP tool error ({self.name}): {last_err} (retried {_MAX_RETRIES} times)"
+                if isinstance(e, _RETRYABLE) or _is_disconnect_error(e):
+                    last_err = e
+                    if attempt < _MAX_RETRIES:
+                        delay = _BACKOFF_BASE * (2 ** attempt)
+                        logger.warning(
+                            "MCP tool '%s' failed (attempt %d/%d): %s, retrying in %.1fs",
+                            self.name, attempt + 1, _MAX_RETRIES + 1, _err_detail(e), delay,
+                        )
+                        await asyncio.sleep(delay)
+                        if _is_disconnect_error(e):
+                            await self._maybe_reconnect(cur_session)
+                        continue
+                    break
+                return f"MCP tool error ({self.name}): {_err_detail(e)}"
+        detail = _err_detail(last_err) if last_err is not None else "unknown error"
+        return f"MCP tool error ({self.name}): {detail} (retried {_MAX_RETRIES} times)"
 
 
 class MCPManager:
-    """Manages connections to multiple MCP servers via stdio transport."""
+    """Manages connections to multiple MCP servers via stdio or streamable HTTP transport."""
 
     def __init__(self, servers: dict[str, dict[str, Any]] | None = None):
         self._server_configs = servers or {}
         self._exit_stack = AsyncExitStack()
+        self._server_stacks: dict[str, AsyncExitStack] = {}
+        self._reconnect_locks: dict[str, asyncio.Lock] = {}
         self._sessions: dict[str, ClientSession] = {}
         self._tools: list[MCPTool] = []
         # server 在 initialize 时给的使用说明（MCP 规范的 InitializeResult.instructions），按 server 名存
         self._instructions: dict[str, str] = {}
 
     async def connect_all(self) -> list[MCPTool]:
+        if self._sessions or self._tools or self._server_stacks:
+            await self.disconnect_all()
         servers = self._server_configs
         if not servers:
             return []
@@ -132,19 +211,21 @@ class MCPManager:
             try:
                 await self._connect_server(name, cfg)
             except Exception as e:
-                logger.warning("Failed to connect MCP server '%s': %s", name, e)
+                logger.warning("Failed to connect MCP server '%s': %s", name, _err_detail(e))
 
         return list(self._tools)
 
-    async def _connect_server(self, name: str, cfg: dict):
+    async def _open_session(self, name: str, cfg: dict) -> tuple[AsyncExitStack, ClientSession, Any] | None:
+        """为单个 server 建立独立子 ExitStack 与已握手的 ClientSession；握手失败立即关闭子栈防资源泄漏。"""
         url = cfg.get("url", "")
         command = cfg.get("command", "")
+        connect_timeout = cfg.get("timeout", _DEFAULT_CONNECT_TIMEOUT)
 
         if url:
             transport = streamablehttp_client(
                 url=url,
                 headers=cfg.get("headers"),
-                timeout=cfg.get("timeout", 30),
+                timeout=connect_timeout,
             )
         elif command:
             params = StdioServerParameters(
@@ -155,27 +236,84 @@ class MCPManager:
             transport = stdio_client(params)
         else:
             logger.warning("MCP server '%s' has no command or url, skipping", name)
+            return None
+
+        stack = AsyncExitStack()
+        try:
+            async def _handshake():
+                streams = await stack.enter_async_context(transport)
+                # stdio_client yields (read, write); streamablehttp_client yields (read, write, get_session_id)
+                read_stream, write_stream = streams[0], streams[1]
+                session = await stack.enter_async_context(
+                    ClientSession(read_stream, write_stream)
+                )
+                init_result = await session.initialize()
+                return session, init_result
+
+            session, init_result = await asyncio.wait_for(_handshake(), timeout=connect_timeout)
+            return stack, session, init_result
+        except BaseException:
+            try:
+                await stack.aclose()
+            except Exception:
+                pass
+            raise
+
+    async def _connect_server(self, name: str, cfg: dict):
+        opened = await self._open_session(name, cfg)
+        if opened is None:
             return
+        stack, session, init_result = opened
+        connect_timeout = cfg.get("timeout", _DEFAULT_CONNECT_TIMEOUT)
+        try:
+            response = await asyncio.wait_for(session.list_tools(), timeout=connect_timeout)
+        except BaseException:
+            try:
+                await stack.aclose()
+            except Exception:
+                pass
+            raise
 
-        streams = await self._exit_stack.enter_async_context(transport)
-        # stdio_client yields (read, write); streamablehttp_client yields (read, write, get_session_id)
-        read_stream, write_stream = streams[0], streams[1]
-        session = await self._exit_stack.enter_async_context(
-            ClientSession(read_stream, write_stream)
-        )
-        init_result = await session.initialize()
-
+        self._server_stacks[name] = stack
         self._sessions[name] = session
 
-        response = await session.list_tools()
         kept = self._add_tools(name, cfg, session, response.tools)
         self._record_instructions(name, getattr(init_result, "instructions", None), kept)
 
-        transport_type = "HTTP" if url else "stdio"
+        transport_type = "HTTP" if cfg.get("url") else "stdio"
         logger.info(
             "Connected to MCP server '%s' (%s): %d tools (%d disabled)",
             name, transport_type, kept, len(response.tools) - kept,
         )
+
+    async def reconnect_server(self, name: str, dead_session: ClientSession | None = None) -> ClientSession | None:
+        """断连后重建指定 server 的传输层与会话，并将新 session 同步给该 server 下的全部 MCPTool。"""
+        cfg = self._server_configs.get(name)
+        if not isinstance(cfg, dict):
+            return None
+        lock = self._reconnect_locks.setdefault(name, asyncio.Lock())
+        async with lock:
+            current = self._sessions.get(name)
+            if dead_session is not None and current is not None and current is not dead_session:
+                return current
+            old_stack = self._server_stacks.pop(name, None)
+            self._sessions.pop(name, None)
+            if old_stack is not None:
+                try:
+                    await old_stack.aclose()
+                except Exception:
+                    pass
+            opened = await self._open_session(name, cfg)
+            if opened is None:
+                return None
+            new_stack, new_session, _ = opened
+            self._server_stacks[name] = new_stack
+            self._sessions[name] = new_session
+            for t in self._tools:
+                if t.server_name == name:
+                    t._session = new_session
+            logger.info("Reconnected MCP server '%s'", name)
+            return new_session
 
     def _add_tools(self, name: str, cfg: dict, session, tools) -> int:
         """登记 server 给出的工具，跳过 mcpServers.<name>.disabled_tools 里列的（填原始工具名，不带 server 前缀）。
@@ -189,11 +327,22 @@ class MCPManager:
         if unknown:
             logger.warning("MCP server '%s' 的 disabled_tools 里有不存在的工具：%s；该 server 实际提供的工具：%s",
                            name, sorted(unknown), sorted(t.name for t in tools))
+        existing_names = {t.name for t in self._tools}
         kept = 0
         for tool in tools:
             if tool.name in disabled:
                 continue
-            self._tools.append(MCPTool(server_name=name, tool=tool, session=session))
+            candidate = MCPTool(
+                server_name=name,
+                tool=tool,
+                session=session,
+                reconnect=lambda dead, srv=name: self.reconnect_server(srv, dead),
+            )
+            if candidate.name in existing_names:
+                logger.warning("MCP 工具名冲突 '%s'（server '%s'），跳过重复工具防覆盖", candidate.name, name)
+                continue
+            existing_names.add(candidate.name)
+            self._tools.append(candidate)
             kept += 1
         return kept
 
@@ -224,6 +373,9 @@ class MCPManager:
 
     def register_tools(self, registry: ToolRegistry):
         for tool in self._tools:
+            if tool.name in registry._tools:
+                logger.warning("MCP 工具 '%s' 与已注册工具重名，跳过覆盖", tool.name)
+                continue
             registry.register(tool)
 
     def get_tool_descriptions(self) -> str:
@@ -239,14 +391,18 @@ class MCPManager:
 
     @staticmethod
     def _tools_params(tool: MCPTool) -> list[str]:
-        props = tool.parameters.get("properties", {})
-        if not props:
+        if not isinstance(tool.parameters, dict):
             return []
-        required = set(tool.parameters.get("required", []))
+        props = tool.parameters.get("properties")
+        if not isinstance(props, dict) or not props:
+            return []
+        raw_req = tool.parameters.get("required")
+        required = set(raw_req) if isinstance(raw_req, list) else set()
         hints = []
         for pname, pdef in props.items():
             marker = "必需" if pname in required else "可选"
-            desc = pdef.get("description", "")[:60]
+            raw_desc = pdef.get("description") if isinstance(pdef, dict) else ""
+            desc = (raw_desc if isinstance(raw_desc, str) else "")[:60]
             hints.append(f"`{pname}` ({marker}) {desc}")
         return hints
 
@@ -259,6 +415,13 @@ class MCPManager:
         return len(self._tools)
 
     async def disconnect_all(self):
+        for stack in list(self._server_stacks.values()):
+            try:
+                await stack.aclose()
+            except Exception:
+                pass
         await self._exit_stack.aclose()
+        self._server_stacks.clear()
         self._sessions.clear()
         self._tools.clear()
+        self._instructions.clear()

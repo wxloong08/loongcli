@@ -2,6 +2,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from typing import TYPE_CHECKING, Callable
 
 from loongcli.tools.base import Tool, ToolRegistry
@@ -12,7 +13,6 @@ from loongcli.core.task import (
     MIN_TASK_RESULT_CAP,
     TaskManager,
     TaskStatus,
-    cap_task_result,
     trace_path_of,
 )
 from loongcli.core.agent import AgentLoop, AgentServices
@@ -99,111 +99,168 @@ class BatchDelegateTool(Tool):
         self._parent_task_id: str | None = None  # 委派树父任务（与 AgentTool 同语义）
         self._progress_callback: Callable[[BatchProgress], None] | None = None
 
-    async def execute(self, tasks: list[dict], timeout: float = 300) -> str:
+    async def execute(self, tasks: list[dict], timeout: float | None = 300) -> str:
         if self._depth + 1 >= TaskManager.MAX_DEPTH:
-            return json.dumps({"error": "已达到 SubAgent 最大嵌套深度"}, ensure_ascii=False)
+            return "错误：已达到 SubAgent 最大嵌套深度"
 
-        if not tasks:
-            return json.dumps({"error": "任务列表为空"}, ensure_ascii=False)
+        if timeout is None:
+            timeout = 300
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            return f"错误：timeout 必须大于 0（当前值：{timeout}）"
 
-        total = len(tasks)
-        completed_count = 0
+        if not isinstance(tasks, list) or not tasks:
+            return "错误：任务列表为空"
 
-        task_objs: list[tuple[int, object, str]] = []
+        # 派发前全量校验所有子任务结构与非空 prompt，避免中途抛错把已启动子代理变成孤儿
+        validated_tasks: list[tuple[str, list[str] | None]] = []
         for i, t in enumerate(tasks):
-            sub_registry = self._build_sub_registry(t.get("tools"))
-            # 与主 agent 同策略（模型窗口 − 摘要预留），不再硬编码 16k——理由见
-            # agent_tool.execute：16k 会让子代理中途反复压缩、摘掉父代理要的细节。
-            sub_threshold = max(0, model_context_window(self._sub_llm.model) - SUMMARY_TOKEN_RESERVE)
-            compactor = Compactor(llm=self._sub_llm, threshold=sub_threshold)
+            if not isinstance(t, dict):
+                return f"错误：tasks[{i}] 必须是对象"
+            prompt = t.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                return f"错误：tasks[{i}].prompt 不能为空"
+            tools_arg = t.get("tools")
+            if tools_arg is not None and (
+                not isinstance(tools_arg, list)
+                or not all(isinstance(x, str) for x in tools_arg)
+            ):
+                return f"错误：tasks[{i}].tools 必须是字符串列表"
+            validated_tasks.append((prompt, tools_arg))
 
-            # 继承父级 checker（而非一律 SKIP），并以非交互方式运行，
-            # 使 CONFIRM 自动拒绝——详见 AgentTool.execute。
-            sub_agent = AgentLoop(
-                llm=self._sub_llm,
-                tool_registry=sub_registry,
-                permission_checker=self._permission_checker,
-                system_prompt=SUBAGENT_SYSTEM_PROMPT,
-                max_iterations=30,
-                role=AgentRole.SUBAGENT,
-                interactive=False,
-                services=AgentServices(
-                    compactor=compactor,
-                    telemetry=self._telemetry,
-                    hook_manager=self._hook_manager,
-                ),
-            )
-
-            task_obj = await self._task_manager.create_and_run(
-                prompt=t["prompt"],
-                agent_loop=sub_agent,
-                depth=self._depth + 1,
-                parent_id=self._parent_task_id,
-            )
-            task_objs.append((i, task_obj, t["prompt"]))
-
-            if self._progress_callback:
-                def _on_done(future, *, idx=i, prompt=t["prompt"], tobj=task_obj):
-                    nonlocal completed_count
-                    completed_count += 1
-                    self._progress_callback(BatchProgress(
-                        completed=completed_count,
-                        total=total,
-                        task_index=idx,
-                        task_prompt=prompt,
-                        status=tobj.status.value,
-                    ))
-                task_obj._async_task.add_done_callback(_on_done)
-
-        async_tasks = [tobj._async_task for _, tobj, _ in task_objs]
-        # 软超时 + 进展探测续期：timeout 到点不立即杀。仍在推进（消息数增长）的
-        # 任务按指数退避窗口续命至硬顶；探测窗口内零进展 = 真卡住，立即取消并
-        # 计为失败——超时不是失败，卡住才是。无效循环不在这层管：AgentLoop 自带
-        # 循环检测 + max_iterations 会自行终止（三闸正交）。
-        _, pending = await asyncio.wait(async_tasks, timeout=timeout)
-        elapsed = float(timeout)
+        total = len(validated_tasks)
+        completed_count = 0
+        task_objs: list[tuple[int, object, str]] = []
         hard_cap = float(timeout) * self.HARD_CAP_FACTOR
-        probe = self.PROBE_INITIAL
         stalled_ids: set[str] = set()
         timed_out_ids: set[str] = set()
+        completed_normally = False
 
-        def _task_of(at):
-            for _, tobj, _ in task_objs:
-                if tobj._async_task is at:
-                    return tobj
-            return None
+        try:
+            for i, (prompt, tools_arg) in enumerate(validated_tasks):
+                sub_registry = self._build_sub_registry(tools_arg)
+                # 与主 agent 同策略（模型窗口 − 摘要预留），不再硬编码 16k——理由见
+                # agent_tool.execute：16k 会让子代理中途反复压缩、摘掉父代理要的细节。
+                sub_threshold = max(0, model_context_window(self._sub_llm.model) - SUMMARY_TOKEN_RESERVE)
+                compactor = Compactor(llm=self._sub_llm, threshold=sub_threshold)
 
-        def _msg_count(tobj) -> int:
-            return len(getattr(tobj._agent_loop, "messages", None) or [])
+                # 继承父级 checker（而非一律 SKIP），并以非交互方式运行，
+                # 使 CONFIRM 自动拒绝——详见 AgentTool.execute。
+                sub_agent = AgentLoop(
+                    llm=self._sub_llm,
+                    tool_registry=sub_registry,
+                    permission_checker=self._permission_checker,
+                    system_prompt=SUBAGENT_SYSTEM_PROMPT,
+                    max_iterations=30,
+                    role=AgentRole.SUBAGENT,
+                    interactive=False,
+                    services=AgentServices(
+                        compactor=compactor,
+                        telemetry=self._telemetry,
+                        hook_manager=self._hook_manager,
+                    ),
+                )
 
-        while pending and elapsed < hard_cap:
-            snapshot = {t.id: _msg_count(t) for t in map(_task_of, pending) if t}
-            window = min(probe, hard_cap - elapsed)
-            _, pending = await asyncio.wait(list(pending), timeout=window)
-            elapsed += window
-            probe *= 2
+                task_obj = await self._task_manager.create_and_run(
+                    prompt=prompt,
+                    agent_loop=sub_agent,
+                    depth=self._depth + 1,
+                    parent_id=self._parent_task_id,
+                )
+                task_objs.append((i, task_obj, prompt))
 
-            newly_stalled = []
-            still_alive = set()
-            for at in pending:
-                tobj = _task_of(at)
-                if tobj and _msg_count(tobj) <= snapshot.get(tobj.id, 0):
-                    at.cancel()
-                    stalled_ids.add(tobj.id)
-                    newly_stalled.append(at)
-                else:
+                if self._progress_callback:
+                    def _on_done(future, *, idx=i, p=prompt, tobj=task_obj):
+                        nonlocal completed_count
+                        completed_count += 1
+                        self._progress_callback(BatchProgress(
+                            completed=completed_count,
+                            total=total,
+                            task_index=idx,
+                            task_prompt=p,
+                            status=tobj.status.value,
+                        ))
+                    task_obj._async_task.add_done_callback(_on_done)
+
+            async_tasks = [tobj._async_task for _, tobj, _ in task_objs]
+            # 软超时 + 进展探测续期：timeout 到点不立即杀。仍在推进（消息数增长）的
+            # 任务按指数退避窗口续命至硬顶；探测窗口内零进展 = 真卡住，立即取消并
+            # 计为失败——超时不是失败，卡住才是。无效循环不在这层管：AgentLoop 自带
+            # 循环检测 + max_iterations 会自行终止（三闸正交）。
+            _, pending = await asyncio.wait(async_tasks, timeout=timeout)
+            elapsed = float(timeout)
+            probe = self.PROBE_INITIAL
+
+            def _task_of(at):
+                for _, tobj, _ in task_objs:
+                    if tobj._async_task is at:
+                        return tobj
+                return None
+
+            def _msg_count(tobj) -> int:
+                return len(getattr(tobj._agent_loop, "messages", None) or [])
+
+            while pending and elapsed < hard_cap:
+                # 记录窗口开始前是否已拿到并发信号量与当前消息数：
+                # 仍在信号量外排队（started=False）的任务尚未开始执行，不能误判为卡死。
+                snapshot = {
+                    t.id: (bool(getattr(t, "started", True)), _msg_count(t))
+                    for t in map(_task_of, pending)
+                    if t
+                }
+                window = min(probe, hard_cap - elapsed)
+                _, pending = await asyncio.wait(list(pending), timeout=window)
+                elapsed += window
+                probe *= 2
+
+                newly_stalled = []
+                still_alive = set()
+                for at in pending:
+                    tobj = _task_of(at)
+                    if tobj:
+                        was_started, prev_count = snapshot.get(tobj.id, (False, 0))
+                        if was_started and _msg_count(tobj) <= prev_count:
+                            at.cancel()
+                            stalled_ids.add(tobj.id)
+                            newly_stalled.append(at)
+                            continue
                     still_alive.add(at)
-            if newly_stalled:
-                await asyncio.gather(*newly_stalled, return_exceptions=True)
-            pending = still_alive
+                if newly_stalled:
+                    await asyncio.gather(*newly_stalled, return_exceptions=True)
+                pending = still_alive
 
-        if pending:  # 硬顶：仍在推进但总时长预算耗尽
-            for at in pending:
-                at.cancel()
-                tobj = _task_of(at)
-                if tobj:
-                    timed_out_ids.add(tobj.id)
-            await asyncio.gather(*pending, return_exceptions=True)
+            if pending:  # 硬顶：仍在推进或仍在排队但总时长预算耗尽
+                for at in pending:
+                    at.cancel()
+                    tobj = _task_of(at)
+                    if tobj:
+                        timed_out_ids.add(tobj.id)
+                await asyncio.gather(*pending, return_exceptions=True)
+
+            completed_normally = True
+        finally:
+            if not completed_normally and task_objs:
+                # Esc 取消（CancelledError）或中途异常：回收所有已启动子代理，杜绝孤儿继续消耗 token
+                to_cancel = []
+                batch_ids = []
+                for _, tobj, _ in task_objs:
+                    batch_ids.append(tobj.id)
+                    if tobj.status == TaskStatus.RUNNING:
+                        tobj.status = TaskStatus.FAILED
+                        tobj.result = "批次被取消"
+                    if tobj._async_task and not tobj._async_task.done():
+                        tobj._async_task.cancel()
+                        to_cancel.append(tobj._async_task)
+                if to_cancel:
+                    try:
+                        await asyncio.gather(*to_cancel, return_exceptions=True)
+                    except asyncio.CancelledError:
+                        pass
+                self._task_manager.dismiss_notifications(batch_ids)
 
         for _, tobj, _ in task_objs:
             if tobj.id in stalled_ids:
@@ -214,23 +271,18 @@ class BatchDelegateTool(Tool):
                 )
             elif tobj.id in timed_out_ids:
                 tobj.status = TaskStatus.TIMEOUT
-                tobj.result = self._salvage_partial(
-                    tobj,
-                    reason=f"到达总时长硬顶 {hard_cap:.0f}s，取消时仍在推进——超时不是失败",
-                )
-
-        batch_ids = {tobj.id for _, tobj, _ in task_objs}
-        self._task_manager._notifications = [
-            n for n in self._task_manager._notifications
-            if n["task_id"] not in batch_ids
-        ]
+                if not getattr(tobj, "started", True):
+                    reason = f"仍在排队等待并发槽位，到达总时长硬顶 {hard_cap:.0f}s——超时不是失败"
+                else:
+                    reason = f"到达总时长硬顶 {hard_cap:.0f}s，取消时仍在推进——超时不是失败"
+                tobj.result = self._salvage_partial(tobj, reason=reason)
 
         results = []
         n_completed = 0
         n_timed_out = 0
         n_failed = 0
-        # 结果自管预算：总额按任务数均摊、截断附 trace 指针（结果不可重放，预算责任在这里；
-        # 入口只是 60K 保险丝）。prompt 回显只留摘要——全文是主代理上一条消息里自己写的，纯重复。
+        # 结果自管预算 + 统一摘除待注入通知（经 TaskManager.consume_result 收口）。
+        # prompt 回显只留摘要——全文是主代理上一条消息里自己写的，纯重复。
         per_cap = max(MIN_TASK_RESULT_CAP, BATCH_RESULT_BUDGET // len(task_objs))
         for i, tobj, prompt in task_objs:
             if tobj.status == TaskStatus.COMPLETED:
@@ -243,7 +295,7 @@ class BatchDelegateTool(Tool):
                 "index": i,
                 "prompt": prompt if len(prompt) <= 200 else prompt[:200] + "…",
                 "status": tobj.status.value,
-                "result": cap_task_result(tobj.result or "", per_cap, trace_path_of(tobj)),
+                "result": self._task_manager.consume_result(tobj, per_cap),
             })
 
         # warning 放字典首位：合成纪律提醒挂在失败发生点，确定性文本比系统
@@ -316,7 +368,7 @@ class BatchDelegateTool(Tool):
         visible = filter_tools(self._parent_registry._tools, AgentRole.SUBAGENT)
         sub_registry = ToolRegistry()
         for name, tool in visible.items():
-            if allowed_tools and name not in allowed_tools:
+            if allowed_tools is not None and name not in allowed_tools:
                 continue
             sub_registry.register(tool)
         return sub_registry

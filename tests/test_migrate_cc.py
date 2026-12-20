@@ -102,6 +102,39 @@ def test_import_memories_routes_by_type(tmp_path):
     assert stats2 == {"imported": 0, "skipped": 2, "failed": 0}  # 两库幂等
 
 
+def test_import_memories_handles_leading_quotes_and_toplevel_type(tmp_path):
+    """CC 记忆含未转义前导双引号或已包裹双引号、以及顶层 type: feedback 时，导入后均为合法 YAML 且不产生双层引号。"""
+    import yaml
+
+    cc_dir = tmp_path / "cc"
+    mem_dir = cc_dir / "memory"
+    mem_dir.mkdir(parents=True)
+    # 场景 1：CC 原文件含未转义前导引号（非法 YAML）+ metadata 缩进 type
+    (mem_dir / "unquoted-leading.md").write_text(
+        '---\nname: feedback-history-review\ndescription: "看/查看历史会话"指本地.jsonl会话记录\nmetadata:\n  type: feedback\n---\n\n正文1\n',
+        encoding="utf-8",
+    )
+    # 场景 2：CC 原文件已是合法包裹双引号 + 顶层 type: feedback
+    (mem_dir / "already-quoted.md").write_text(
+        '---\nname: feedback-expiry-rule\ndescription: "超过10天未回复：不能用\\"已有渠道\\"跳过"\ntype: feedback\n---\n\n正文2\n',
+        encoding="utf-8",
+    )
+
+    store = MarkdownMemoryStore(base_dir=tmp_path / "loong_mem")
+    stats = import_memories(cc_dir, store)
+    assert stats == {"imported": 2, "skipped": 0, "failed": 0}
+
+    for slug, expected_desc in [
+        ("feedback-history-review", '"看/查看历史会话"指本地.jsonl会话记录'),
+        ("feedback-expiry-rule", '超过10天未回复：不能用"已有渠道"跳过'),
+    ]:
+        raw = (store.base_dir / f"{slug}.md").read_text(encoding="utf-8")
+        fm = yaml.safe_load(raw.split("---", 2)[1])
+        assert fm["description"] == expected_desc
+        assert fm["type"] == "feedback"
+        assert store.load(slug)["description"] == expected_desc
+
+
 # ── 会话 ─────────────────────────────────────────────────────────
 
 def _cc_line(type_, content, **extra):

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import json
-
+from loongcli.core.messages import message_text, strip_memory_reminder
 from loongcli.tools.base import Tool
 
 _SNIPPET_RADIUS = 200
@@ -10,26 +9,49 @@ _ROLE_LABELS = {"user": "用户", "assistant": "助手", "tool": "工具结果",
 
 
 def _message_text(msg: dict) -> str:
-    """提取消息的可检索文本：content + 工具调用的参数。"""
+    """提取消息的可检索文本：复用 core/messages.message_text（支持多模态 list content），
+    并剥离 user 消息末尾注入的记忆提醒行（避免搜「记忆」假命中），同时拼接工具调用参数。"""
     parts = []
-    content = msg.get("content")
-    if isinstance(content, str):
-        parts.append(content)
+    content_text = message_text(msg)
+    if msg.get("role") == "user":
+        content_text = strip_memory_reminder(content_text)
+    if content_text:
+        parts.append(content_text)
     for tc in msg.get("tool_calls") or []:
         func = tc.get("function", {})
         parts.append(f"{func.get('name', '')} {func.get('arguments', '')}")
     return "\n".join(p for p in parts if p)
 
 
+def _find_orig_span(text: str, keyword: str) -> tuple[int, int]:
+    """在大小写无关匹配下，把 lower() 命中区间映射回原串下标（兼容 İ 等变长小写字符）。"""
+    lower_text = text.lower()
+    idx = lower_text.find(keyword)
+    if idx == -1:
+        return 0, 0
+    if len(lower_text) == len(text):
+        return idx, idx + len(keyword)
+    orig_pos: list[int] = []
+    for orig_idx, ch in enumerate(text):
+        orig_pos.extend([orig_idx] * len(ch.lower()))
+    match_start = orig_pos[idx]
+    if not keyword:
+        return match_start, match_start
+    last_idx = min(idx + len(keyword) - 1, len(orig_pos) - 1)
+    return match_start, orig_pos[last_idx] + 1
+
+
 def _snippet(text: str, keyword: str) -> str:
-    idx = text.lower().find(keyword)
-    start = max(0, idx - _SNIPPET_RADIUS)
-    end = min(len(text), idx + len(keyword) + _SNIPPET_RADIUS)
+    match_start, match_end = _find_orig_span(text, keyword)
+    start = max(0, match_start - _SNIPPET_RADIUS)
+    end = min(len(text), match_end + _SNIPPET_RADIUS)
     snippet = text[start:end].strip()
+    truncated_tail = False
     if len(snippet) > _MAX_SNIPPET:
         snippet = snippet[:_MAX_SNIPPET]
+        truncated_tail = True
     prefix = "..." if start > 0 else ""
-    suffix = "..." if end < len(text) else ""
+    suffix = "..." if (end < len(text) or truncated_tail) else ""
     return f"{prefix}{snippet}{suffix}"
 
 
@@ -63,15 +85,15 @@ class SearchHistoryTool(Tool):
     async def execute(self, query: str, limit: int = 5) -> str:
         keywords = [k.lower() for k in query.split() if k.strip()]
         if not keywords:
-            return "请提供至少一个检索关键词。"
+            return "错误：请提供至少一个检索关键词。"
         limit = max(1, min(int(limit), 20))
 
         history = self.store.full_history()
         if not history:
             return "当前会话还没有可检索的历史。"
 
-        matches: list[tuple[int, dict, str]] = []
-        seen_texts: set[str] = set()
+        # 归档段与当前 messages 有重叠：按 (role, 完整文本) 去重并保留最新一条
+        dedup: dict[tuple[str, str], tuple[int, dict, str]] = {}
         for i, msg in enumerate(history):
             text = _message_text(msg)
             if not text or len(text) < 2:
@@ -79,13 +101,11 @@ class SearchHistoryTool(Tool):
             lower = text.lower()
             if not all(k in lower for k in keywords):
                 continue
-            # 归档段与当前 messages 有重叠，按文本去重
-            key = text[:300]
-            if key in seen_texts:
-                continue
-            seen_texts.add(key)
-            matches.append((i, msg, text))
+            key = (msg.get("role", ""), text)
+            dedup.pop(key, None)
+            dedup[key] = (i, msg, text)
 
+        matches = list(dedup.values())
         if not matches:
             return f"完整历史（{len(history)} 条消息）中没有匹配 '{query}' 的内容。"
 

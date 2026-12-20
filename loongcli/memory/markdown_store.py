@@ -7,9 +7,20 @@ from pathlib import Path
 
 MEMORY_TYPES = ("user", "feedback", "project", "reference")
 _INDEX_FILENAME = "MEMORY.md"
+_RESERVED_INDEX_STEM = "memory"
 _INDEX_MAX_LINES = 200
 _MAX_INDEX_LINE_LENGTH = 150
 _DEDUP_SIMILARITY = 0.7
+
+
+def is_unsafe_memory_name(name: str) -> bool:
+    """判断记忆名是否含路径穿越/控制字符或为保留索引名 MEMORY（大小写不敏感，兼容 Windows）。"""
+    stripped = name.strip()
+    if not stripped:
+        return True
+    if "/" in stripped or "\\" in stripped or ".." in stripped or "\x00" in stripped:
+        return True
+    return stripped.lower() == _RESERVED_INDEX_STEM
 
 
 def _tokenize(text: str) -> set[str]:
@@ -44,21 +55,38 @@ def _sanitize_name(name: str) -> str:
     result = result.strip("-")
     if not result:
         raise ValueError("Memory name must contain at least one alphanumeric character")
+    if result.lower() == _RESERVED_INDEX_STEM:
+        raise ValueError("Memory name 'MEMORY' is reserved for the index file")
     return result
 
 
+_YAML_NEEDS_QUOTE_RE = re.compile(r'[:#"\\\n\r]|^[\s\-\?\*\[\]\{\}&!%@`\']|\s$')
+
+
 def _quote_value(value: str) -> str:
-    """Quote a YAML value if it contains colons or leading/trailing spaces."""
-    if ":" in value or value != value.strip() or value.startswith('"'):
-        return f'"{value}"'
-    return value
+    """序列化单行 YAML 标量：含冒号/引号/反斜杠/特殊引导符时加双引号并转义内部 \\ 与 \"。"""
+    clean = value.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    if not clean or _YAML_NEEDS_QUOTE_RE.search(clean):
+        escaped = clean.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return clean
 
 
 def _unquote_value(value: str) -> str:
-    """Remove surrounding quotes from a YAML value."""
+    """反序列化单行 YAML 标量：剥除外层配对双引号并还原 \\\" 与 \\\\（兼容旧未转义文件）。"""
     stripped = value.strip()
     if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
-        return stripped[1:-1]
+        inner = stripped[1:-1]
+        out: list[str] = []
+        i = 0
+        while i < len(inner):
+            if inner[i] == "\\" and i + 1 < len(inner) and inner[i + 1] in ('"', "\\"):
+                out.append(inner[i + 1])
+                i += 2
+            else:
+                out.append(inner[i])
+                i += 1
+        return "".join(out)
     return stripped
 
 
@@ -125,7 +153,37 @@ class MarkdownMemoryStore:
         self._write_lock = threading.Lock()
 
     def _file_path(self, name: str) -> Path:
-        return self.base_dir / f"{name}.md"
+        if not name or name.lower() == _RESERVED_INDEX_STEM:
+            raise ValueError(f"Invalid memory name: {name!r}")
+        base_resolved = self.base_dir.resolve()
+        path = (self.base_dir / f"{name}.md").resolve()
+        if not path.is_relative_to(base_resolved) or path.parent != base_resolved:
+            raise ValueError(f"Memory path escapes base directory: {name!r}")
+        return path
+
+    def _resolve_existing_path(self, name: str) -> Path | None:
+        """安全解析已有记忆文件路径：先拦截路径穿越与保留索引名 MEMORY，再兼容 sanitize 后的文件名。"""
+        if not isinstance(name, str) or is_unsafe_memory_name(name):
+            return None
+        stripped = name.strip()
+        candidates = [stripped]
+        try:
+            sanitized = _sanitize_name(stripped)
+        except ValueError:
+            sanitized = None
+        if sanitized and sanitized not in candidates:
+            candidates.append(sanitized)
+
+        base_resolved = self.base_dir.resolve()
+        for cand in candidates:
+            if cand.lower() == _RESERVED_INDEX_STEM:
+                continue
+            path = (self.base_dir / f"{cand}.md").resolve()
+            if not path.is_relative_to(base_resolved) or path.parent != base_resolved:
+                continue
+            if path.is_file():
+                return path
+        return None
 
     def save(self, name: str, description: str, type: str, content: str, source: str = "") -> str:
         """Create or update a memory file. Returns the sanitized name.
@@ -187,15 +245,15 @@ class MarkdownMemoryStore:
 
     def load(self, name: str) -> dict | None:
         """Load a memory by name. Returns None if not found."""
-        path = self._file_path(name)
-        if not path.exists():
+        path = self._resolve_existing_path(name)
+        if path is None:
             return None
 
         text = path.read_text(encoding="utf-8")
         meta, body = _parse_frontmatter(text)
 
         return {
-            "name": meta.get("name", name),
+            "name": meta.get("name", path.stem),
             "description": meta.get("description", ""),
             "type": meta.get("type", "project"),
             "created_at": meta.get("created_at", ""),
@@ -206,8 +264,8 @@ class MarkdownMemoryStore:
     def delete(self, name: str) -> bool:
         """Delete a memory file. Returns True if deleted, False if not found."""
         with self._write_lock:
-            path = self._file_path(name)
-            if not path.exists():
+            path = self._resolve_existing_path(name)
+            if path is None:
                 return False
 
             path.unlink()

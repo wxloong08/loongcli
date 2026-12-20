@@ -199,3 +199,13 @@ class TestParseTokenSize:
             parse_token_size("1X")
 
 
+def test_verify_loop_defaults_false_and_can_opt_in(tmp_path):
+    """verify_loop 参照 auto_recall 默认关闭，可在 config.json 显式设为 true 开启。"""
+    assert Config().verify_loop is False
+    cfg_default = _load(tmp_path, {"providers": {"ds": DS}, "roles": {"main": MAIN}})
+    assert cfg_default.verify_loop is False
+
+    cfg_on = _load(tmp_path, {"providers": {"ds": DS}, "roles": {"main": MAIN}, "verify_loop": True})
+    assert cfg_on.verify_loop is True
+
+

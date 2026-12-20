@@ -432,3 +432,102 @@ def test_compact_puts_brief_approach_last_and_keeps_steps_within_budget(tmp_path
     assert "步骤7" in text                    # 方案再长也不挤掉步骤
     assert text.index("步骤7") < text.index("开头的决定")
     assert len(text) <= 2000 + 40
+
+
+# ── 2026-12-20 边界与错误前缀回归 ──
+
+
+@pytest.mark.asyncio
+async def test_direct_string_criteria_and_invalid_step_status_rejected(plan_tool):
+    tool, store = plan_tool
+    r_str = await tool.execute(
+        operation="create", title="T", approach="A",
+        steps=[{"description": "s1", "criteria": "单测通过"}],
+    )
+    assert r_str.startswith("错误：")
+    assert store.list_plans() == []
+
+    await tool.execute(operation="create", title="T", approach="A", steps=_s("s1"))
+    pid = store.list_plans()[0].id
+    r_st = await tool.execute(operation="update_step", plan_id=pid, step=1, step_status="bogus")
+    assert r_st.startswith("错误：")
+    assert store.load(pid).steps[0].status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_empty_steps_and_no_criteria_avoid_inverted_range(plan_tool):
+    tool, store = plan_tool
+    empty = Plan(title="empty", steps=[])
+    store.save(empty)
+    r_empty = await tool.execute(operation="update_step", plan_id=empty.id, step=1, step_status="in_progress")
+    assert r_empty.startswith("错误：") and "1-0" not in r_empty
+
+    legacy = Plan(title="legacy", steps=[PlanStep(index=0, description="old")])
+    store.save(legacy)
+    r_ev = await tool.execute(
+        operation="update_step", plan_id=legacy.id, step=1,
+        evidence=[{"criterion": 1, "text": "proof"}],
+    )
+    assert r_ev.startswith("错误：") and "1-0" not in r_ev
+
+
+@pytest.mark.asyncio
+async def test_stale_step_output_cannot_bypass_skip_reason_gate(plan_tool):
+    tool, store = plan_tool
+    await tool.execute(operation="create", title="T", approach="A", steps=_s("A"))
+    pid = store.list_plans()[0].id
+    await tool.execute(
+        operation="update_step", plan_id=pid, step=1,
+        step_status="in_progress", step_output="阶段性中间产物",
+    )
+    r_skip = await tool.execute(operation="update_step", plan_id=pid, step=1, step_status="skipped")
+    assert r_skip.startswith("错误：") and "跳过理由" in r_skip
+    assert store.load(pid).steps[0].status == "in_progress"
+
+
+@pytest.mark.asyncio
+async def test_get_without_plan_id_is_read_only_and_does_not_auto_close(plan_tool):
+    tool, store = plan_tool
+    await tool.execute(operation="create", title="DoneStep", approach="A", steps=_s("only"))
+    pid = store.list_plans()[0].id
+    await tool.execute(
+        operation="update_step", plan_id=pid, step=1,
+        step_status="completed", evidence=_ev(),
+    )
+    res = await tool.execute(operation="get")
+    assert "DoneStep" in res and "没有活跃计划" not in res
+    assert store.load(pid).status == "active"
+
+
+@pytest.mark.asyncio
+async def test_closed_plan_rejects_update_step(plan_tool):
+    tool, store = plan_tool
+    await tool.execute(operation="create", title="T", approach="A", steps=_s("A", "B"))
+    pid = store.list_plans()[0].id
+    await tool.execute(operation="update_step", plan_id=pid, step=1, step_status="completed", evidence=_ev())
+    await tool.execute(operation="update_step", plan_id=pid, step=2, step_status="completed", evidence=_ev())
+    await tool.execute(operation="complete", plan_id=pid)
+
+    r_mod = await tool.execute(operation="update_step", plan_id=pid, step=1, step_status="pending")
+    assert r_mod.startswith("错误：")
+    reloaded = store.load(pid)
+    assert reloaded.status == "completed" and reloaded.progress() == (2, 2)
+
+
+@pytest.mark.asyncio
+async def test_all_plan_rejections_and_errors_have_error_prefix(plan_tool):
+    tool, store = plan_tool
+    await tool.execute(operation="create", title="T", approach="A", steps=_s("A"))
+    pid = store.list_plans()[0].id
+
+    results = [
+        await tool.execute(operation="unknown_op"),
+        await tool.execute(operation="update_step", plan_id="nope", step=1),
+        await tool.execute(operation="update_step", plan_id=pid, step=1, step_status="completed"),
+        await tool.execute(operation="update_step", plan_id=pid, step=1, step_status="skipped"),
+        await tool.execute(operation="get", plan_id="nope"),
+        await tool.execute(operation="complete", plan_id="nope"),
+        await tool.execute(operation="complete", plan_id=pid),
+    ]
+    for r in results:
+        assert r.startswith("错误："), r

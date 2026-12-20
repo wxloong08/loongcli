@@ -1,8 +1,10 @@
-"""验证提醒：改了代码、收尾前没有通过的测试，就提醒模型验证一次。
+"""验证提醒：改了代码、收尾前没有通过的测试，就提醒模型验证一次（默认关闭，可通过 config.json 的 verify_loop: true 开启）。
 
 只提醒、不重试。2026-11-15 复盘全部会话里的 5 次验证轮：「改了不测就收尾」真实出现过 1 次（提醒后模型补跑测试
 并加了回归断言）；「测试失败还报通过」0 次——5 次真实测试失败都是模型自己看到、自己修好的。原先「判定失败 →
 自动重试最多 3 轮」的机制没有一次真实收益，却靠启发式判失败，误判一次就多跑一轮并注入一条假的失败消息，故删除。
+2026-12-20 起默认关闭（278 会话复盘中强模型自测基率 >98%，近一月 6 次触发 6/6 全为误报，贝叶斯基率倒挂），保留
+模块与配置开关供无人值守评测按需开启。
 """
 from __future__ import annotations
 
@@ -41,7 +43,7 @@ def filter_code_files(files: list[str]) -> list[str]:
     return [f for f in files if Path(f).suffix.lower() in _CODE_EXTENSIONS and not _is_scratch(f)]
 
 
-_EXIT_CODE_RE = re.compile(r"\[exit code: (\d+)")
+_EXIT_CODE_RE = re.compile(r"\[exit code: (-?\d+)")
 # 测试命令识别。解释器部分不做要求：真机上常是带路径的 venv python.exe，甚至是 shell 变量
 # （`$VENV -m unittest discover`），所以按「-m pytest / -m unittest」认，不按 `python` 这个词认。
 # pytest 也常按路径直接调（`.venv/Scripts/pytest`）、前面带环境变量（`QT_QPA_PLATFORM=offscreen .venv/Scripts/pytest -v`）：
@@ -87,6 +89,9 @@ def detect_test_failure(shell_output: str) -> bool:
     先看测试框架自己的总结行——它不受管道退出码影响，也覆盖了 PowerShell 的误报（pytest 往 stderr
     打弃用警告时退出码为 1，但总结行全通过）。找不到总结行（输出被 head 截掉、非 Python 测试）才看退出码。
     """
+    t = shell_output.lstrip()
+    if t.startswith(("⚠", "错误：")):
+        return True
     if _UNITTEST_FAILED_RE.search(shell_output) or _NO_TESTS_RAN_RE.search(shell_output):
         return True
     counts = _pytest_counts(shell_output)

@@ -1,13 +1,15 @@
 from __future__ import annotations
+
+import io
 from pathlib import Path
+
 from loongcli.core.messages import detect_image_mime, make_image_sentinel, store_image
 from loongcli.tools.base import Tool
 from loongcli.tools.errors import ToolError
+from loongcli.tools.text_io import decode_bytes
 
-_ENCODING_CHAIN = ["utf-8", "utf-8-sig", "gbk", "cp936", "latin-1"]
 _MAX_FILE_MB = 20
 _MAX_LINES_SKIP = 100_000
-_ENCODING_SAMPLE_BYTES = 4096
 # 单次返回的字符预算（约 1 万 token）。超出就在整行边界分页，并告诉模型下一页的 offset。
 # 此前 read_file 只限行数、交给入口通用截断（>8000 字符 → 头 1400 + 尾 600）：dogfood p3-1 里
 # 53 次读文件 7 次被截，全是 8.8K–13.6K 字符的中等文件，丢掉约 80%；模型缩小范围重读仍超 8000 又被截，
@@ -31,10 +33,12 @@ class ReadFileTool(Tool):
             },
             "offset": {
                 "type": "integer",
+                "minimum": 1,
                 "description": "Start reading from this line number (1-based). Default: 1",
             },
             "limit": {
                 "type": "integer",
+                "minimum": 1,
                 "description": "Max number of lines to read. Default: 2000",
             },
         },
@@ -43,6 +47,9 @@ class ReadFileTool(Tool):
 
     async def execute(self, path: str, offset: int = 1, limit: int = 2000) -> str:
         try:
+            if limit <= 0:
+                return f"错误：limit 必须为正整数（当前 {limit}）"
+
             p = Path(path)
             if not p.exists():
                 return f"错误：文件不存在 '{path}'"
@@ -63,11 +70,10 @@ class ReadFileTool(Tool):
             if size_mb > _MAX_FILE_MB:
                 return (
                     f"错误：文件过大（{size_mb:.1f} MB，超过 {_MAX_FILE_MB} MB 上限）。"
-                    f"请使用 offset/limit 分段读取，或通过 Shell 工具处理。"
+                    f"请通过 Shell 工具分段查看或搜索（如 head / tail / grep / Python）。"
                 )
 
-            head = p.read_bytes()[: _ENCODING_SAMPLE_BYTES]
-            _, enc = _decode_with_fallback(head)
+            raw_text, enc = decode_bytes(p.read_bytes(), allow_truncated=False)
 
             start_line = max(1, offset)
             end_line = start_line + limit - 1
@@ -78,32 +84,45 @@ class ReadFileTool(Tool):
             last_shown = start_line - 1
             page_full = False  # 本页已到行数或字符上限，之后只数总行数
             hit_char_budget = False
-            with open(p, encoding=enc) as f:
-                for i, line in enumerate(f, 1):
-                    total_lines = i  # 读到底，给出准确总行数（文件已限 20MB）
-                    if i < start_line:
-                        if i > _MAX_LINES_SKIP:
-                            return (
-                                f"错误：文件超过 {_MAX_LINES_SKIP} 行，"
-                                f"无法跳转到第 {start_line} 行。请减小 offset。"
-                            )
-                        continue
-                    if page_full or i > end_line:
-                        page_full = True
-                        continue
-                    entry = f"{i}\t{line.rstrip(chr(10) + chr(13))}"
-                    if chars + len(entry) + 1 > READ_CHAR_BUDGET:
-                        hit_char_budget = page_full = True
-                        if numbered:
-                            continue
-                        # 单行就超预算（压缩过的 JS、单行 JSON）：截取这一行，否则永远读不出任何内容
-                        entry = (
-                            entry[:READ_CHAR_BUDGET]
-                            + f" …[该行过长，只显示前 {READ_CHAR_BUDGET} 字符，原行 {len(entry)} 字符；完整内容请用 shell 处理]"
+            for i, line in enumerate(io.StringIO(raw_text, newline=None), 1):
+                total_lines = i  # 读到底，给出准确总行数（文件已限 20MB）
+                if i < start_line:
+                    if i > _MAX_LINES_SKIP:
+                        return (
+                            f"错误：文件超过 {_MAX_LINES_SKIP} 行，"
+                            f"无法跳转到第 {start_line} 行。请减小 offset。"
                         )
-                    numbered.append(entry)
-                    chars += len(entry) + 1
-                    last_shown = i
+                    continue
+                if page_full or i > end_line:
+                    page_full = True
+                    continue
+                raw_line = line.rstrip("\r\n")
+                prefix = f"{i}\t"
+                entry = f"{prefix}{raw_line}"
+                sep = 1 if numbered else 0
+                if chars + sep + len(entry) > READ_CHAR_BUDGET:
+                    hit_char_budget = page_full = True
+                    if numbered:
+                        continue
+                    # 单行本身（含行号前缀）就超预算：截取正文，否则永远读不出任何内容
+                    keep = max(0, READ_CHAR_BUDGET - len(prefix))
+                    entry = (
+                        f"{prefix}{raw_line[:keep]}"
+                        f" …[该行过长，只显示前 {keep} 字符，原行 {len(raw_line)} 字符；完整内容请用 shell 处理]"
+                    )
+                numbered.append(entry)
+                chars += sep + len(entry)
+                last_shown = i
+
+            if start_line > 1 and start_line > total_lines:
+                parts = []
+                if enc != "utf-8":
+                    parts.append(f"[编码：{enc}]")
+                if total_lines == 0:
+                    parts.append(f"[偏移超出文件末尾：请求第 {start_line} 行起，文件为空（0 行）]")
+                else:
+                    parts.append(f"[偏移超出文件末尾：请求第 {start_line} 行起，文件共 {total_lines} 行]")
+                return "\n".join(parts)
 
             has_more = last_shown < total_lines
             parts = []
@@ -113,7 +132,13 @@ class ReadFileTool(Tool):
                 parts.append(f"[第 {start_line}-{last_shown} 行 / 共 {total_lines} 行]")
             if has_more:
                 why = f"本次已到约 {READ_CHAR_BUDGET} 字符上限" if hit_char_budget else "本次已到行数上限"
-                parts.append(f"[未读完（{why}）：继续读用 offset={last_shown + 1}]")
+                next_offset = last_shown + 1
+                if next_offset > _MAX_LINES_SKIP + 1:
+                    parts.append(
+                        f"[未读完（{why}）：后续行超出 read_file 跳转上限（{_MAX_LINES_SKIP} 行），请改用 shell 工具分段读取]"
+                    )
+                else:
+                    parts.append(f"[未读完（{why}）：继续读用 offset={next_offset}]")
             if parts:
                 parts.append("")
             parts.append("\n".join(numbered))
@@ -125,20 +150,5 @@ class ReadFileTool(Tool):
 
 
 def _decode_with_fallback(raw: bytes) -> tuple[str, str]:
-    """Try decoding raw bytes with fallback chain.
-    Returns (decoded_text, encoding_used).
-    """
-    if raw.startswith(b"\xef\xbb\xbf"):
-        return raw.decode("utf-8-sig"), "utf-8-sig"
-
-    for enc in _ENCODING_CHAIN:
-        try:
-            return raw.decode(enc), enc
-        except UnicodeDecodeError as e:
-            # Sample may truncate a multi-byte UTF-8 char at the boundary
-            if enc == "utf-8" and e.start > len(raw) - 4:
-                return raw[:e.start].decode(enc), enc
-            continue
-        except LookupError:
-            continue
-    return raw.decode("latin-1"), "latin-1"
+    """兼容采样探测单测导出，底层统一收口至 text_io.decode_bytes。"""
+    return decode_bytes(raw, allow_truncated=True)

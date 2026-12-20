@@ -6,7 +6,9 @@ import re
 from loongcli.core.llm import LLMClient
 from loongcli.core.stream_collector import StreamCollector
 from loongcli.core.attachments import POST_COMPACT_CHAR_BUDGET, build_attachments
-from loongcli.core.messages import message_text, to_content_parts, count_images, ORIGIN_KEY, injected, is_real_user
+from loongcli.core.messages import (
+    message_text, to_content_parts, count_images, recycle_old_images, ORIGIN_KEY, injected, is_real_user,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -299,6 +301,8 @@ class Compactor:
         )
 
         result = _fix_role_alternation(prefix + attachments, kept_messages)
+        # 压缩本就重写历史、重置前缀缓存，此时顺手对保留区超窗旧图回收到低水位（5 张），零额外缓存损失。
+        result, _ = recycle_old_images(result)
         self.note_post_compact(_estimate_tokens(result))
         return result
 

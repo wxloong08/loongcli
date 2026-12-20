@@ -348,11 +348,21 @@ def _write_pattern(path: str) -> str:
 
 def _fetch_key(url: str) -> str | None:
     """web_fetch 的会话白名单 key：按主机名（小写，不含端口），取不到主机名返回 None（每次都确认）。"""
+    if not isinstance(url, str):
+        return None
     try:
-        host = (urlparse((url or "").strip()).hostname or "").lower()
+        host = (urlparse(url.strip()).hostname or "").lower()
     except ValueError:
         host = ""
     return f"fetch:{host}" if host else None
+
+
+def _str_arg(args: object, key: str) -> str:
+    """安全提取字符串参数：值为 None 或非 str 类型时退回空串，防进入 _call 前在正则/路径解析上崩溃。"""
+    if not isinstance(args, dict):
+        return ""
+    val = args.get(key)
+    return val if isinstance(val, str) else ""
 
 
 class PermissionChecker:
@@ -388,7 +398,7 @@ class PermissionChecker:
         下次仍要确认。always_confirm 类片段（rm/kill 等）永不入白名单。
         """
         if tool_name == "shell":
-            for sc in _split_commands(args.get("command", "")):
+            for sc in _split_commands(_str_arg(args, "command")):
                 key, always = _shell_pattern(sc)
                 if key and not always:
                     self._session_allowed.add(key)
@@ -397,25 +407,38 @@ class PermissionChecker:
         if key:
             self._session_allowed.add(key)
 
-    def check_tool(self, tool_name: str, args: dict, is_mcp: bool = False) -> tuple[Decision, str]:
+    def check_tool(
+        self,
+        tool_name: str,
+        args: dict,
+        is_mcp: bool = False,
+        mcp_server: str | None = None,
+    ) -> tuple[Decision, str]:
         if tool_name == "shell":
-            return self._check_shell(args.get("command", ""))
+            return self._check_shell(_str_arg(args, "command"))
 
         if tool_name in ("write_file", "edit_file"):
-            return self._check_file_write(args.get("path", ""))
+            return self._check_file_write(_str_arg(args, "path"))
 
         if tool_name == "read_file":
-            return self._check_file_read(args.get("path", ""))
+            return self._check_file_read(_str_arg(args, "path"))
 
         if tool_name == "web_fetch":
-            return self._check_web_fetch(args.get("url", ""))
+            return self._check_web_fetch(_str_arg(args, "url"))
 
         if is_mcp:
             if self.mode == PermissionMode.SKIP:
                 return Decision.ALLOW, ""
-            # 可信 server（工具名形如 server__tool）免确认
-            server = tool_name.split("__", 1)[0]
-            if server in self._trusted_mcp_servers:
+            # 优先使用 MCPTool 实例上记录的精确 server_name；未显式传入时仅在工具名只含单一 "__"
+            # 分隔符时推导，封堵不可信 server "searxng__evil" 冒用可信 "searxng" 免确认白名单。
+            if mcp_server is not None:
+                server = mcp_server
+            elif "__" in tool_name:
+                head, rest = tool_name.split("__", 1)
+                server = head if "__" not in rest else None
+            else:
+                server = None
+            if server is not None and server in self._trusted_mcp_servers:
                 return Decision.ALLOW, ""
             key = f"mcp:{tool_name}"
             if key in self._session_allowed:
@@ -437,6 +460,11 @@ class PermissionChecker:
         return Decision.CONFIRM, f"读取外部网页（{host}）：URL 会发给 DeepSeek 服务端抓取"
 
     def _check_shell(self, command: str) -> tuple[Decision, str]:
+        if not isinstance(command, str):
+            command = ""
+        if not command.strip():
+            # 空命令不弹确认框，直接放行给 ShellTool 返回明确的参数错误
+            return Decision.ALLOW, ""
         for pattern, reason in CATASTROPHIC_PATTERNS:
             if pattern.search(command):
                 return Decision.DENY, reason
@@ -463,6 +491,8 @@ class PermissionChecker:
 
         规划阶段（用户批准计划之前）放行 shell 的依据。与 DEFAULT 模式免确认的区别：**不认会话学习白名单**
         ——那里是用户批准过的命令（python、pip 等），可以写东西，批准前不能借它执行。"""
+        if not isinstance(command, str):
+            return False
         if any(p.search(command) for p, _ in CATASTROPHIC_PATTERNS):
             return False
         command = _strip_devnull_redirects(command)
@@ -503,7 +533,7 @@ class PermissionChecker:
         return use_session and key in self._session_allowed
 
     def _check_file_write(self, path: str) -> tuple[Decision, str]:
-        if not path:
+        if not isinstance(path, str) or not path:
             return Decision.CONFIRM, "路径为空"
 
         for pattern in SENSITIVE_PATHS:
@@ -537,7 +567,7 @@ class PermissionChecker:
         刻意不进会话白名单（_make_key 无 read 分支）——每次读敏感文件都值得人眼
         看一次。普通文件读取放行（与 Claude Code 的读策略一致）。
         """
-        if not path or self.mode == PermissionMode.SKIP:
+        if not isinstance(path, str) or not path or self.mode == PermissionMode.SKIP:
             return Decision.ALLOW, ""
         for pattern in SENSITIVE_PATHS:
             if pattern.search(path):
@@ -547,16 +577,16 @@ class PermissionChecker:
     def _make_key(self, tool_name: str, args: dict, is_mcp: bool = False) -> str | None:
         """构造工具调用的会话白名单 key；始终需确认的调用返回 None。"""
         if tool_name == "shell":
-            key, always = _shell_pattern(args.get("command", ""))
+            key, always = _shell_pattern(_str_arg(args, "command"))
             return key if not always else None
         if tool_name in ("write_file", "edit_file"):
-            path = args.get("path", "")
+            path = _str_arg(args, "path")
             for pattern in SENSITIVE_PATHS:
                 if pattern.search(path):
                     return None
             return _write_pattern(path)
         if tool_name == "web_fetch":
-            return _fetch_key(args.get("url", ""))
+            return _fetch_key(_str_arg(args, "url"))
         # MCP 由调用方显式告知（工具实例的 is_mcp），不再按名字前缀猜——
         # 真实 MCP 工具名形如 server__tool，永不以 "mcp_" 开头。key 与
         # check_tool 的 is_mcp 分支保持一致，批准才能被正确记住。

@@ -441,3 +441,143 @@ def test_no_event_loop_closed_traceback_on_exit(tool):
     assert r.returncode == 0, r.stderr
     assert "X" in r.stdout
     assert "Event loop is closed" not in r.stderr, r.stderr
+
+
+# ── 参数边界、前缀契约与分块编码读流（2026-12-20 边界审查） ──
+
+
+@pytest.mark.asyncio
+async def test_empty_and_whitespace_command_rejected_without_spawning(tool, monkeypatch):
+    from loongcli.core.agent import _is_tool_error_result
+    from loongcli.security.permissions import Decision, PermissionChecker, PermissionMode
+
+    spawned = False
+
+    async def fail_spawn(*a, **kw):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("空命令不应拉起子进程")
+
+    monkeypatch.setattr(shell_mod.asyncio, "create_subprocess_exec", fail_spawn)
+    monkeypatch.setattr(shell_mod.asyncio, "create_subprocess_shell", fail_spawn)
+
+    for cmd in ("", "   ", "\n\t  "):
+        res = await tool.execute(command=cmd)
+        assert res == "错误：command 不能为空"
+        assert _is_tool_error_result("shell", res, False) is True
+        assert PermissionChecker(PermissionMode.DEFAULT).check_tool("shell", {"command": cmd})[0] == Decision.ALLOW
+    assert not spawned
+
+
+@pytest.mark.asyncio
+async def test_non_positive_timeout_rejected_without_spawning(tool, monkeypatch):
+    from loongcli.core.agent import _is_tool_error_result
+
+    spawned = False
+
+    async def fail_spawn(*a, **kw):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("非正 timeout 不应拉起子进程")
+
+    monkeypatch.setattr(shell_mod.asyncio, "create_subprocess_exec", fail_spawn)
+    monkeypatch.setattr(shell_mod.asyncio, "create_subprocess_shell", fail_spawn)
+
+    for bad_timeout in (0, -1, -120):
+        res = await tool.execute(command="echo should_not_run", timeout=bad_timeout)
+        assert res.startswith("错误：timeout 必须为正整数")
+        assert _is_tool_error_result("shell", res, False) is True
+    assert not spawned
+
+
+@pytest.mark.asyncio
+async def test_clamped_timeout_preserves_exit_code_and_warning_prefixes(tool, monkeypatch):
+    """timeout > _MAX_TIMEOUT 时钳制附注必须置尾，保证首行 [exit code: N] 与 ⚠ 前缀不被冲掉。"""
+    from loongcli.core.agent import _is_tool_error_result
+    from loongcli.tui.tool_display import result_lines
+
+    out_err = await tool.execute(command="exit 1", timeout=900)
+    assert out_err.startswith("[exit code: 1")
+    assert "超过上限" in out_err
+    assert _is_tool_error_result("shell", out_err, False) is True
+    ok_err, _ = result_lines("shell", {"command": "exit 1"}, out_err)
+    assert ok_err is False
+
+    monkeypatch.setattr(shell_mod, "_MAX_TIMEOUT", 1)
+    cmd = "sleep 5" if tool.is_posix else "Start-Sleep -Seconds 5"
+    out_to = await tool.execute(command=cmd, timeout=900)
+    assert out_to.startswith("⚠ 命令超时")
+    assert "超过上限" in out_to
+    assert _is_tool_error_result("shell", out_to, False) is True
+    ok_to, _ = result_lines("shell", {"command": cmd}, out_to)
+    assert ok_to is False
+
+
+@pytest.mark.asyncio
+async def test_single_line_over_64kb_does_not_crash(tool):
+    """单行 > 64 KiB 不能触发 StreamReader.readline 的 LimitOverrunError/ValueError。"""
+    import sys
+    py = sys.executable.replace("\\", "/")
+    result = await tool.execute(command=f'"{py}" -c "print(\'A\' * 70000)"')
+    assert not result.startswith("错误："), result[:200]
+    assert result == "A" * 70000
+
+
+@pytest.mark.asyncio
+async def test_multibyte_utf8_across_chunk_boundaries_and_gbk_fallback(tool):
+    """跨 16 KiB 分块边界的多字节 UTF-8 不产生替换符，且能解码 GBK 字节行。"""
+    import sys
+    py = sys.executable.replace("\\", "/")
+    # 25000 个汉字 = 75000 UTF-8 字节，必然多次跨越 16384 字节的 read 块边界
+    res_utf8 = await tool.execute(command=f'"{py}" -c "print(\'龙\' * 25000)"')
+    assert "\ufffd" not in res_utf8
+    assert res_utf8 == "龙" * 25000
+
+    if platform.system() == "Windows":
+        res_gbk = await tool.execute(
+            command=f'"{py}" -c "import sys; sys.stdout.buffer.write(\'中文GBK输出\\n\'.encode(\'gbk\'))"'
+        )
+        assert res_gbk == "中文GBK输出"
+
+
+def test_trim_incomplete_utf8_tail_unit():
+    from loongcli.tools.shell import _trim_incomplete_utf8_tail
+
+    ch = "龙".encode("utf-8")  # 3 字节: e9 be 99
+    assert _trim_incomplete_utf8_tail(b"abc" + ch[:1]) == (b"abc", ch[:1])
+    assert _trim_incomplete_utf8_tail(b"abc" + ch[:2]) == (b"abc", ch[:2])
+    assert _trim_incomplete_utf8_tail(b"abc" + ch) == (b"abc" + ch, b"")
+    emoji = "🐉".encode("utf-8")  # 4 字节
+    assert _trim_incomplete_utf8_tail(b"x" + emoji[:3]) == (b"x", emoji[:3])
+    assert _trim_incomplete_utf8_tail(b"x" + emoji) == (b"x" + emoji, b"")
+
+
+@pytest.mark.asyncio
+async def test_progress_callback_stops_after_stream_cap(tool, monkeypatch):
+    """达到 _MAX_STREAM_CHARS 后只排空管道，不再无上限往进度回调队列灌事件。"""
+    import sys
+    monkeypatch.setattr(shell_mod, "_MAX_STREAM_CHARS", 50)
+    events = []
+    tool._progress_callback = lambda e: events.append(e)
+    py = sys.executable.replace("\\", "/")
+    out = await tool.execute(command=f'"{py}" -c "[print(\'line_\', i) for i in range(200)]"')
+    assert "输出过多，后续内容已丢弃" in out
+    assert len(events) < 20, f"超限后进度事件未封顶: {len(events)}"
+
+
+def test_timeout_does_not_emit_unretrieved_gathering_future_stderr(tool):
+    """超时取消 readers 后不得在 GC / 退出时向 stderr 打印 _GatheringFuture exception was never retrieved。"""
+    import subprocess
+    import sys
+    cmd = "sleep 5" if tool.is_posix else "Start-Sleep -Seconds 5"
+    code = (
+        "import asyncio, gc\n"
+        "from loongcli.tools.shell import ShellTool\n"
+        "async def main():\n"
+        f"    await ShellTool().execute(command={cmd!r}, timeout=1)\n"
+        "    gc.collect()\n"
+        "asyncio.run(main())\n"
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20)
+    assert r.returncode == 0, r.stderr
+    assert "_GatheringFuture exception was never retrieved" not in r.stderr, r.stderr

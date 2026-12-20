@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from loongcli.tools.base import Tool
-from loongcli.memory.markdown_store import MarkdownMemoryStore, MEMORY_TYPES
+from loongcli.memory.markdown_store import MarkdownMemoryStore, MEMORY_TYPES, is_unsafe_memory_name
 
 
 class MemorizeTool(Tool):
@@ -63,20 +63,34 @@ class MemorizeTool(Tool):
         content: str | None = None,
     ) -> str:
         if operation == "save":
-            if not content:
-                return "错误：save 操作需要 content 参数"
-            if not description:
-                return "错误：save 操作需要 description 参数"
-            saved_name = self.memory.save(
-                name=name, description=description,
-                type=type, content=content,
-                source=self._source(),
-            )
+            if not name or not name.strip():
+                return "错误：记忆名称不能为空，请使用包含英文字母或数字的标识（如 'user-role'）。"
+            if not content or not content.strip():
+                return "错误：save 操作需要非空的 content 参数"
+            if not description or not description.strip():
+                return "错误：save 操作需要非空的 description 参数"
+            if type not in MEMORY_TYPES:
+                return f"错误：无效的记忆类型 {type!r}，可选值：{' / '.join(MEMORY_TYPES)}"
+            try:
+                saved_name = self.memory.save(
+                    name=name, description=description.strip(),
+                    type=type, content=content,
+                    source=self._source(),
+                )
+            except ValueError as e:
+                if "reserved" in str(e).lower():
+                    return "错误：'MEMORY' 是索引保留名，请更换其他名称（如 'memory-notes'）。"
+                return (
+                    f"错误：记忆名称 {name!r} 无效——名称必须包含至少一个英文字母或数字"
+                    "（建议使用短横线英文标识，如 'user-role'、'no-comments'）。"
+                )
             return f"已保存 [{type}] {saved_name}"
 
         if operation == "delete":
+            if is_unsafe_memory_name(name):
+                return f"错误：非法的记忆名称 {name!r}（不能包含路径分隔符/..，且不能删除保留索引 MEMORY）。"
             if self.memory.delete(name):
-                return f"已删除 {name}"
-            return f"未找到 {name}"
+                return f"已删除 {name.strip()}"
+            return f"错误：未找到记忆 {name}"
 
-        return f"未知操作: {operation}"
+        return f"错误：未知操作: {operation}"

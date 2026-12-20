@@ -205,8 +205,13 @@ def _sniff_mime(raw: bytes) -> str | None:
         return "image/gif"
     if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
         return "image/webp"
-    if raw.startswith(b"BM"):
-        return "image/bmp"
+    # BMP 仅看 2 字节 "BM" 会把 "BM25…" 等纯文本误判为图片；
+    # 校验 14 字节 BITMAPFILEHEADER：保留字段 [6:10] 必为 0，且 bfSize >= bfOffBits >= 14。
+    if len(raw) >= 14 and raw[:2] == b"BM" and raw[6:10] == b"\x00\x00\x00\x00":
+        file_size = int.from_bytes(raw[2:6], "little")
+        pixel_offset = int.from_bytes(raw[10:14], "little")
+        if 14 <= pixel_offset <= file_size:
+            return "image/bmp"
     return None
 
 
@@ -386,9 +391,8 @@ def detect_image_mime(path: str) -> str | None:
     用于 read_file 的图片分支判定。
     """
     p = Path(path)
-    mime = _IMAGE_MIME.get(p.suffix.lower())
-    if mime:
-        return mime
+    if p.suffix:
+        return _IMAGE_MIME.get(p.suffix.lower())
     try:
         with open(p, "rb") as f:
             head = f.read(16)

@@ -252,3 +252,95 @@ class TestAgentTelemetry:
         assert "boom" in llm_call["error"]
         # turn end 仍然到达（finally 保证）
         assert events[-1] == {**events[-1], "type": "turn", "phase": "end"}
+
+    @pytest.mark.asyncio
+    async def test_tool_exec_marks_string_and_exit_code_errors(self, tmp_path):
+        """工具返回错误字符串、shell 非零退出码、skill 未找到或早退拦截时，tool_exec.error 必须为 True。"""
+        class _DummyTool(Tool):
+            def __init__(self, tool_name: str, reply: str):
+                self._name = tool_name
+                self._reply = reply
+
+            @property
+            def name(self) -> str:
+                return self._name
+
+            @property
+            def description(self) -> str:
+                return "dummy"
+
+            @property
+            def parameters(self) -> dict:
+                return {"type": "object", "properties": {}}
+
+            async def execute(self, **kwargs) -> str:
+                return self._reply
+
+        registry = ToolRegistry()
+        registry.register(_DummyTool("edit_file", "错误：文件已存在且本会话未读取过"))
+        registry.register(_DummyTool("skill", "未找到技能 'jobhunter'。可用技能: debug"))
+        registry.register(_DummyTool("shell", "[exit code: 2 — 命令用法错误]\nls: invalid"))
+        registry.register(_DummyTool("shell_ok", "Error: log line in stdout\nok"))
+
+        from loongcli.core.events import ConfirmRequest
+
+        registry2 = ToolRegistry()
+        registry2.register(_DummyTool("edit_file", "错误：文件已存在且本会话未读取过"))
+        registry2.register(_DummyTool("skill", "未找到技能 'jobhunter'。可用技能: debug"))
+        registry2.register(_DummyTool("shell", "[exit code: 2 — 命令用法错误]\nls: invalid"))
+        registry2.register(_DummyTool("write_file", "成功写入"))
+        seq = [
+            _tool_call_chunks("c1", "edit_file", {}),
+            _tool_call_chunks("c2", "skill", {}),
+            _tool_call_chunks("c3", "shell", {}),
+            _tool_call_chunks("c4", "unknown_tool", {}),
+            _tool_call_chunks("c5", "write_file", {}),  # 将模拟用户拒绝确认
+            _text_chunks(["done"]),
+        ]
+        idx = 0
+
+        async def mock_stream(**kwargs):
+            nonlocal idx
+            chunks = seq[idx]
+            idx += 1
+            for c in chunks:
+                yield c
+
+        llm = LLMClient(api_key="test")
+        llm.chat_stream = mock_stream
+        agent, events_path = _make_agent(llm, tmp_path, registry2)
+
+        async for ev in agent.run_stream("test errors"):
+            if isinstance(ev, ConfirmRequest):
+                # write_file 模拟用户拒绝，其余放行执行以验证返回串错误判定
+                ev.future.set_result(ev.tool_name != "write_file")
+
+        tool_events = {e["tool_call_id"]: e for e in _read_events(events_path) if e["type"] == "tool_exec"}
+        assert set(tool_events.keys()) == {"c1", "c2", "c3", "c4", "c5"}
+        assert all(ev["error"] is True for ev in tool_events.values())
+
+        # shell 正常输出首行含 "Error:" 但无非零 exit code 头时，不应误判为工具错误
+        from loongcli.core.agent import _is_tool_error_result
+        assert _is_tool_error_result("shell", "Error: line from log file\nall good", False) is False
+        assert _is_tool_error_result("shell", "[exit code: 0]\nok", False) is False
+
+    @pytest.mark.asyncio
+    async def test_turn_start_records_input_images(self, tmp_path):
+        """纯图片输入时 turn(phase='start') 应记录 input_images 数量。"""
+        llm = LLMClient(api_key="test", vision=True)
+
+        async def mock_stream(**kwargs):
+            for c in _text_chunks(["seen"]):
+                yield c
+
+        llm.chat_stream = mock_stream
+        agent, events_path = _make_agent(llm, tmp_path)
+        img = tmp_path / "shot.png"
+        img.write_bytes(b"\x89PNG\r\n\x1a\npixels")
+
+        async for _ in agent.run_stream("", images=[str(img)]):
+            pass
+
+        turn_start = next(e for e in _read_events(events_path) if e["type"] == "turn" and e["phase"] == "start")
+        assert turn_start["input_chars"] == 0
+        assert turn_start["input_images"] == 1

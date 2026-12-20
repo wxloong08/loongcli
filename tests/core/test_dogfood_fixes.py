@@ -238,7 +238,7 @@ async def test_verify_prompt_lists_each_modified_file_once():
         _make_text_chunks(["改完了"]),      # → 触发验证提示
         _make_text_chunks(["验证通过"]),
     ]
-    agent = _agent(_scripted_llm(script), [EditTool()])
+    agent = _agent(_scripted_llm(script), [EditTool()], services=AgentServices(verify_loop=True))
     holder["agent"] = agent
 
     [e async for e in agent.run_stream("改脚本")]

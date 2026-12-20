@@ -154,6 +154,48 @@ def test_status_line_reflects_agent_state():
     assert "打字即插话" in tui._status_line()[0]
 
 
+def test_status_line_shows_running_background_tasks_and_fits_narrow_width():
+    """底栏仅在有 RUNNING 后台任务时追加「N 后台」，为 0 时原样不动，并兼容窄屏渐进降级。"""
+    from prompt_toolkit.utils import get_cwidth
+    from loongcli.core.task import Task, TaskManager, TaskStatus
+    from loongcli.tui.input_bar import _fit_toolbar
+
+    class _LLM:
+        model, thinking, reasoning_effort = "deepseek-v4-pro", True, "max"
+
+    class _Comp:
+        threshold = 987_000
+
+    tm = TaskManager()
+
+    class _A:
+        llm, compactor, _last_prompt_tokens, plan_mode = _LLM(), _Comp(), 45_321, False
+        task_manager = tm
+
+    tui = _tui()
+    tui._agent = _A()
+
+    # 0 个运行中（含已完成任务）：与原样完全一致
+    tm.register(Task(prompt="done", status=TaskStatus.COMPLETED))
+    left0, right0 = tui._status_line()
+    assert right0 == "deepseek-v4-pro · thinking max · 上下文 45K（压缩线 987K）"
+    assert "后台" not in right0
+
+    # 2 个运行中：右侧追加「2 后台」
+    tm.register(Task(prompt="r1", status=TaskStatus.RUNNING))
+    tm.register(Task(prompt="r2", status=TaskStatus.RUNNING))
+    left2, right2 = tui._status_line()
+    assert right2 == "deepseek-v4-pro · thinking max · 上下文 45K（压缩线 987K） · 2 后台"
+
+    # 兼容 _fit_toolbar 窄屏渐进降级：120 列保留完整，60 列平滑裁剪不越宽
+    wide_bar = _fit_toolbar(left2, right2, 120)
+    assert "2 后台" in wide_bar
+    assert get_cwidth(wide_bar) <= 120
+    narrow_bar = _fit_toolbar(left2, right2, 60)
+    assert "deepseek-v4-pro" in narrow_bar
+    assert get_cwidth(narrow_bar) <= 60
+
+
 def test_prompt_shows_mode_and_follows_provider():
     """有模式名时提示符是品红「规划 ❯」；模式被别处清掉（计划批准自动退出）下一次重画就变回绿色「❯」。
     app 侧接线（Shift+Tab 进出）由 e2e guard_input_frame 覆盖。"""

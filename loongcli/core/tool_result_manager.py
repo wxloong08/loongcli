@@ -23,6 +23,28 @@ logger = logging.getLogger(__name__)
 HARD_CAP = 60_000
 PREVIEW_HEAD = 3_000   # 头部：命令、输入回显、首部报错
 PREVIEW_TAIL = 1_000   # 尾部：测试总结行、traceback 里真正的错误行常在末尾
+# 与 tools/read_file.py 的硬顶保持一致：超界时落盘提示直接分流到 shell，避免给出必败的 read_file offset 指针。
+_READ_FILE_MAX_LINES = 100_000
+_READ_FILE_MAX_BYTES = 20 * 1024 * 1024
+_READ_FILE_MAX_LINE_CHARS = 40_000
+_STREAM_CAPPED_MARKER = "... (输出过多，后续内容已丢弃)"
+
+
+def _line_coords(result: str) -> tuple[int, int, int, int, int]:
+    """计算 (总行数, 前段截止行号, 续读起始 offset 行号, 末段起始行号, 最长单行字符数)，行号均为 1-based。"""
+    lines = result.splitlines()
+    total_lines = len(lines) or 1
+    max_line_len = max((len(line) for line in lines), default=0)
+    head = result[:PREVIEW_HEAD]
+    if head.endswith("\n"):
+        head_end_line = max(1, head.count("\n"))
+        next_offset = min(total_lines, head_end_line + 1)
+    else:
+        head_end_line = head.count("\n") + 1
+        # 前段在行中截断：从该行重读，避免丢掉该行后半段
+        next_offset = head_end_line
+    tail_start_line = result[:-PREVIEW_TAIL].count("\n") + 1
+    return total_lines, head_end_line, next_offset, tail_start_line, max_line_len
 
 
 class ToolResultManager:
@@ -34,15 +56,48 @@ class ToolResultManager:
         """结果不超过 HARD_CAP 原样返回；超过则全文落盘，返回头尾预览 + 文件路径。"""
         if len(result) <= HARD_CAP:
             return result
+        total_lines, head_end_line, next_offset, tail_start_line, max_line_len = _line_coords(result)
         path = self._spill(tool_name, result)
         if path:
-            recovery = (
-                f"完整结果已落盘：{path}。找特定内容（报错、失败用例）用 grep 在该文件里搜关键字，"
-                "要通读用 read_file 的 offset 分页读取；不要重跑本工具（结果还是这么大）"
+            saved_label = (
+                f"已捕获结果已落盘（超出单流上限的尾部已在采集期丢弃）：{path}"
+                if _STREAM_CAPPED_MARKER in result
+                else f"完整结果已落盘：{path}"
             )
+            byte_size = len(result.encode("utf-8", errors="replace"))
+            # 恢复指引严格对齐当前实际注册的工具（read_file 与 shell）：
+            # 内置 grep/glob 已下线，搜索一律指引 shell，绝不指向不存在的工具或必败的 read_file 路径。
+            if total_lines == 1:
+                how = (
+                    f"该结果只有 1 行超长文本，read_file 单行仅显示前 {_READ_FILE_MAX_LINE_CHARS} 字符；"
+                    "找特定内容或按字符分段读取请用 shell（如 rg / grep / python 切片）处理"
+                )
+            elif total_lines > _READ_FILE_MAX_LINES or byte_size > _READ_FILE_MAX_BYTES:
+                how = (
+                    f"该文件（{total_lines} 行）超出 read_file 的分页上限（100000 行 / 20 MB），"
+                    "请用 shell（如 rg / grep 搜关键字或 sed -n / python 按行分段）读取"
+                )
+            elif max_line_len > _READ_FILE_MAX_LINE_CHARS:
+                how = (
+                    f"该文件含超长单行（最长 {max_line_len} 字符），read_file 对单行超过 "
+                    f"{_READ_FILE_MAX_LINE_CHARS} 字符的部分会截断；"
+                    "定位或分段读取超长行请用 shell（如 rg / grep / python 切片），"
+                    f"其余普通行可用 read_file（offset={next_offset}）分页读取"
+                )
+            else:
+                how = (
+                    "找特定内容（报错、失败用例）用 shell（如 rg / grep）在该文件里搜关键字，"
+                    f"要从中段继续通读用 read_file（offset={next_offset}）分页读取"
+                )
+            recovery = f"{saved_label}。{how}；不要重跑本工具（结果还是这么大）"
         else:
             recovery = "完整结果未能落盘；需要被省略的部分，请缩小范围重新获取（加过滤条件或分段参数）"
-        return _head_tail_preview(result, recovery)
+        return _head_tail_preview(
+            result, recovery,
+            total_lines=total_lines,
+            head_end_line=head_end_line,
+            tail_start_line=tail_start_line,
+        )
 
     def _spill(self, tool_name: str, result: str) -> str | None:
         """把完整结果写入落盘目录，返回文件路径；无目录或写盘失败返回 None。
@@ -55,18 +110,34 @@ class ToolResultManager:
             self._spill_dir.mkdir(parents=True, exist_ok=True)
             prefix = re.sub(r"[^A-Za-z0-9_-]", "_", tool_name)[:40] or "tool"
             path = self._spill_dir / f"{prefix}-{uuid.uuid4().hex[:12]}.txt"
-            path.write_text(result, encoding="utf-8")
+            # 先在内存按 errors="replace" 编码再 write_bytes：
+            # 1) 遇孤立 surrogate 不会抛 UnicodeEncodeError 丢数据，也不留 0 字节残文件；
+            # 2) 绕开 Windows 文本模式换行翻译，原文 \r\n 与 \n 字节级保真不翻倍成 \r\r\n。
+            raw = result.encode("utf-8", errors="replace")
+            path.write_bytes(raw)
             return str(path)
         except Exception:
             logger.debug("工具结果落盘失败，回落纯头尾预览", exc_info=True)
             return None
 
 
-def _head_tail_preview(result: str, recovery: str) -> str:
-    """留头 PREVIEW_HEAD + 尾 PREVIEW_TAIL，中段换成「已截断」标记（含省略字数与原文总字数）。
+def _head_tail_preview(
+    result: str,
+    recovery: str,
+    *,
+    total_lines: int = 1,
+    head_end_line: int = 1,
+    tail_start_line: int = 1,
+) -> str:
+    """留头 PREVIEW_HEAD + 尾 PREVIEW_TAIL，中段换成「已截断」标记（含省略字数、原文总字数与行号区间）。
 
-    标记必须显式：模型对无声的截断几乎察觉不到，有明确提示才会去取被省略的部分。"""
+    标记必须显式给出行号：read_file 的 offset 是行号而非字符数，只给字符数会诱导模型把字符偏移当行号传越界。"""
     total = len(result)
     omitted = total - PREVIEW_HEAD - PREVIEW_TAIL
-    marker = f"\n\n[... 已截断：中段省略 {omitted} 字符（原文共 {total} 字符）。{recovery} ...]\n\n"
+    line_span = (
+        f"原文共 {total} 字符 / {total_lines} 行；前段至第 {head_end_line} 行，末段自第 {tail_start_line} 行起"
+        if total_lines > 1
+        else f"原文共 {total} 字符 / 1 行"
+    )
+    marker = f"\n\n[... 已截断：中段省略 {omitted} 字符（{line_span}）。{recovery} ...]\n\n"
     return result[:PREVIEW_HEAD] + marker + result[-PREVIEW_TAIL:]

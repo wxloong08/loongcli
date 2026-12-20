@@ -58,6 +58,23 @@ class TestScanBoundary:
         _mk_skill(base / "proj" / ".loongcli" / "skills", "proj-skill")
         assert _registry(tmp_path, base).get("proj-skill")
 
+    def test_current_project_claude_and_loongcli_skills_loaded(self, tmp_path):
+        # 直接在项目目录启动（不挂全局 skill_dirs）：.loongcli/skills 与 .claude/skills 均加载，且 .loongcli 优先
+        proj = tmp_path / "jobhunter-like"
+        _mk_skill(proj / ".claude" / "skills", "jobhunter", desc="claude 版")
+        _mk_skill(proj / ".claude" / "skills", "shared", desc="claude 同名")
+        _mk_skill(proj / ".loongcli" / "skills", "shared", desc="loongcli 同名优先")
+        reg = SkillRegistry(project_dir=proj, personal_dir=tmp_path / "no-personal")
+        assert reg.get("jobhunter") is not None
+        assert reg.get("shared").description == "loongcli 同名优先"
+
+    def test_current_project_root_skill_md_loaded(self, tmp_path):
+        # 直接在单技能仓库根启动（如 cd D:\skills\vps-picker）：自动加载当前目录的 SKILL.md
+        skill_repo = tmp_path / "vps-picker"
+        _mk_skill(tmp_path, "vps-picker")
+        reg = SkillRegistry(project_dir=skill_repo, personal_dir=tmp_path / "no-personal")
+        assert reg.get("vps-picker") is not None
+
     def test_dot_config_dirs_not_swept(self, tmp_path):
         # 别的工具的点配置目录（.claude/skills 位于 skill_dir 根）不被当技能源
         base = tmp_path / "skills"

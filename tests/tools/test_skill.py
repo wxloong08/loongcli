@@ -111,3 +111,62 @@ class TestSkillTool:
         assert "SKILL.md" in result  # 恢复指针指向源文件
         assert "read_file" in result
         assert "重新调用工具" not in result
+
+    def test_dead_args_param_removed_from_schema(self, tmp_path):
+        reg = _make_registry(tmp_path, {"debug": VALID_SKILL})
+        tool = SkillTool(reg)
+        assert "args" not in tool.parameters["properties"]
+
+    async def test_blocks_model_disabled_skill_and_hides_from_error_listing(self, tmp_path):
+        reg = _make_registry(tmp_path, {"debug": VALID_SKILL, "deploy": USER_ONLY_SKILL})
+        tool = SkillTool(reg)
+
+        res_disabled = await tool.execute(name="deploy")
+        assert res_disabled.startswith("错误：")
+        assert "部署步骤" not in res_disabled
+
+        res_missing = await tool.execute(name="nonexistent")
+        assert res_missing.startswith("错误：")
+        assert "debug" in res_missing
+        assert "deploy" not in res_missing
+
+    async def test_strips_name_and_error_prefixes(self, tmp_path):
+        reg = _make_registry(tmp_path, {"debug": VALID_SKILL})
+        tool = SkillTool(reg)
+
+        ok = await tool.execute(name="  debug  ")
+        assert "复现问题" in ok
+
+        empty = await tool.execute(name="   ")
+        assert empty.startswith("错误：")
+
+        # 源文件被删除时 load_content 返回 None → 必须带「错误：」前缀
+        (tmp_path / ".loongcli" / "skills" / "debug" / "SKILL.md").unlink()
+        unreadable = await tool.execute(name="debug")
+        assert unreadable.startswith("错误：") and "无法加载技能" in unreadable
+
+    async def test_oversize_skill_offset_aligns_exactly_with_read_file(self, tmp_path):
+        import re
+        from loongcli.tools.read_file import ReadFileTool
+
+        # 每行带唯一编号，便于断言截断后 read_file(offset=N) 精准接上被截后的第一行
+        body = "".join(f"ROW-{i:05d} 规则内容\n" for i in range(1, 5000))
+        huge_skill = f"---\nname: huge\ndescription: 超大技能\n---\n\n{body}"
+        reg = _make_registry(tmp_path, {"huge": huge_skill})
+        tool = SkillTool(reg)
+        result = await tool.execute(name="huge")
+
+        m = re.search(r"offset=(\d+)", result)
+        assert m is not None, result
+        next_offset = int(m.group(1))
+
+        # 找出截断正文里最后一条 ROW-xxxxx
+        shown_rows = re.findall(r"ROW-(\d{5})", result)
+        assert shown_rows
+        last_shown_idx = int(shown_rows[-1])
+
+        # 用 ReadFileTool 从 next_offset 读取 1 行，应当恰好是 last_shown_idx + 1
+        skill_path = tmp_path / ".loongcli" / "skills" / "huge" / "SKILL.md"
+        reader = ReadFileTool()
+        next_chunk = await reader.execute(path=str(skill_path), offset=next_offset, limit=1)
+        assert f"ROW-{last_shown_idx + 1:05d}" in next_chunk

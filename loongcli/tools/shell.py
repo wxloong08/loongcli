@@ -1,6 +1,7 @@
 from __future__ import annotations
 import asyncio
 import functools
+import locale
 import os
 import platform
 import re
@@ -16,6 +17,8 @@ _GRACEFUL_WAIT = 3  # seconds to wait between terminate and kill
 # 单条流的内存上限：超限后仍持续读取（让子进程别因管道满而阻塞），但不再累积进
 # lines，防 `yes` 这类无限输出在超时窗口内把内存吃满。
 _MAX_STREAM_CHARS = 5_000_000
+_READ_CHUNK_BYTES = 16_384
+_STREAM_TRUNCATED_MARKER = "... (输出过多，后续内容已丢弃)"
 # 单条命令超时上限（与 Claude Code 的 10 分钟同）：Harbor 基线里模型给一条命令传过 920 秒，
 # 而整题时限才 900 秒——一条命令吃光全部预算。更长的任务应后台运行并重定向输出。
 _MAX_TIMEOUT = 600
@@ -57,6 +60,69 @@ async def _drain_detached(readers: asyncio.Future, process) -> None:
         transport = getattr(process, "_transport", None)
         if transport is not None:
             transport.close()
+
+
+async def _cancel_readers(readers: asyncio.Future | None) -> None:
+    """取消读流 gather 任务并回收 CancelledError，防止 GC 打印 _GatheringFuture 未检索异常。"""
+    if readers is None:
+        return
+    if not readers.done():
+        readers.cancel()
+    await asyncio.gather(readers, return_exceptions=True)
+
+
+def _fallback_encodings() -> tuple[str, ...]:
+    """UTF-8 严格解码失败时的候选本地编码（兼容 Windows 原生工具的 GBK/CP936 输出）。"""
+    encs: list[str] = []
+    pref = (locale.getpreferredencoding(False) or "").lower()
+    if pref and pref not in ("utf-8", "utf8", "ascii"):
+        encs.append(pref)
+    if platform.system() == "Windows" and "gbk" not in encs and "cp936" not in encs:
+        encs.append("gbk")
+    return tuple(encs)
+
+
+_FALLBACK_ENCODINGS = _fallback_encodings()
+
+
+def _decode_line_bytes(raw: bytes) -> str:
+    """优先按 UTF-8 严格解码；失败时回退本地编码（如 Windows GBK），最后用 UTF-8 replace 兜底。"""
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    for enc in _FALLBACK_ENCODINGS:
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _trim_incomplete_utf8_tail(data: bytes) -> tuple[bytes, bytes]:
+    """切分无换行的超长字节块前，剥出末尾不完整的 UTF-8 多字节序列（最多 3 字节）留待下一块拼接。"""
+    n = len(data)
+    for offset in range(1, min(4, n)):
+        idx = n - offset
+        b = data[idx]
+        if 0x80 <= b < 0xC0:
+            continue  # 续字节，继续向前找起始字节
+        if b < 0x80:
+            return data, b""  # ASCII 单字节已完整
+        if 0xC0 <= b < 0xE0:
+            need = 2
+        elif 0xE0 <= b < 0xF0:
+            need = 3
+        elif 0xF0 <= b < 0xF8:
+            need = 4
+        else:
+            return data, b""
+        if offset < need and all(0x80 <= x < 0xC0 for x in data[idx + 1:]):
+            return data[:idx], data[idx:]
+        return data, b""
+    return data, b""
 
 
 class _WindowsJob:
@@ -261,6 +327,8 @@ class ShellTool(Tool):
             },
             "timeout": {
                 "type": "integer",
+                "minimum": 1,
+                "maximum": _MAX_TIMEOUT,
                 "description": (
                     f"Timeout in seconds. Default: 120, maximum: {_MAX_TIMEOUT}. For longer jobs (servers, "
                     "big builds), run them in the background with output redirected "
@@ -283,21 +351,68 @@ class ShellTool(Tool):
     async def _read_stream(self, stream, stream_name: str, lines: list[str], state: dict | None = None):
         total = 0
         capped = False
-        async for raw in stream:
-            if state is not None and state.get("detached"):
-                continue  # 工具已返回：只读走丢弃，不再累积、不再推进度
-            line = raw.decode("utf-8", errors="replace").rstrip("\n").rstrip("\r")
-            if total < _MAX_STREAM_CHARS:
-                lines.append(line)
-                total += len(line) + 1
-                if total >= _MAX_STREAM_CHARS and not capped:
-                    lines.append("... (输出过多，后续内容已丢弃)")
-                    capped = True
-            # 超限后继续消费 stream（不 append）——避免管道写满阻塞子进程
+        buf = bytearray()
+
+        def _emit(raw_line: bytes) -> None:
+            nonlocal total, capped
+            if capped:
+                return
+            if raw_line.endswith(b"\r"):
+                raw_line = raw_line[:-1]
+            line = _decode_line_bytes(raw_line)
+            remaining = _MAX_STREAM_CHARS - total
+            if len(line) > remaining:
+                line = line[:remaining]
+            lines.append(line)
+            total += len(line) + 1
             if self._progress_callback:
                 self._progress_callback(ShellOutput(line=line, stream=stream_name))
+            if total >= _MAX_STREAM_CHARS:
+                lines.append(_STREAM_TRUNCATED_MARKER)
+                capped = True
+
+        # 分块 read() 而非 StreamReader.readline()：默认 64 KiB 单行上限会让压缩 JSON/JS 或
+        # 无 \n 的 \r 进度条直接抛 LimitOverrunError/ValueError 丢掉整条命令结果。
+        while True:
+            chunk = await stream.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                if buf and not capped and not (state is not None and state.get("detached")):
+                    _emit(bytes(buf))
+                    buf.clear()
+                break
+            if state is not None and state.get("detached"):
+                if buf:
+                    buf.clear()
+                continue  # 工具已返回：只读走丢弃，不再累积、不再推进度
+            if capped:
+                continue  # 超限后只排空管道防子进程写阻塞，不再解码或推进度队列
+            buf.extend(chunk)
+            while not capped:
+                nl = buf.find(b"\n")
+                if nl != -1:
+                    raw_line = bytes(buf[:nl])
+                    del buf[:nl + 1]
+                    _emit(raw_line)
+                    continue
+                # 单行无 \n 且缓冲已达剩余字符配额对应的最大字节预算（UTF-8 至多 4 字节/字符）：
+                # 先剥离末尾不完整多字节序列再刷出，防无限无换行流撑爆内存。
+                flush_bytes = max(64, (_MAX_STREAM_CHARS - total) * 4)
+                if len(buf) >= flush_bytes:
+                    ready, tail = _trim_incomplete_utf8_tail(bytes(buf))
+                    buf.clear()
+                    if tail and not capped:
+                        buf.extend(tail)
+                    _emit(ready)
+                    if capped:
+                        buf.clear()
+                    break
+                break
 
     async def execute(self, command: str, timeout: int = 120) -> str:
+        if not command or not command.strip():
+            return "错误：command 不能为空"
+        if timeout <= 0:
+            return f"错误：timeout 必须为正整数（当前 {timeout}）"
         # cmd 语法归一：模型（qwen 三次复发）在 Windows 上惯写 `cd /d D:/x`，
         # bash 的 cd 只吃一个参数，`/d` 会导致 "too many arguments"。bash 里
         # `cd /d <路径>` 两参形式无合法含义，确定性改写零误伤；提示层已拦不住。
@@ -305,8 +420,10 @@ class ShellTool(Tool):
             command = re.sub(r"(?<![\w-])cd\s+/[dD]\s+(?=\S)", "cd ", command)
         clamp_note = ""
         if timeout > _MAX_TIMEOUT:
-            clamp_note = (f"[timeout {timeout} 秒超过上限，已按 {_MAX_TIMEOUT} 秒执行；"
-                          "更长的任务请后台运行并重定向输出]\n")
+            clamp_note = (
+                f"[timeout {timeout} 秒超过上限，已按 {_MAX_TIMEOUT} 秒执行；"
+                "更长的任务请后台运行并重定向输出]"
+            )
             timeout = _MAX_TIMEOUT
         process = None
         job = None
@@ -370,10 +487,11 @@ class ShellTool(Tool):
                     if not await _wait_exit(process, max(0.0, deadline - loop.time())):
                         raise asyncio.TimeoutError
             except asyncio.TimeoutError:
-                readers.cancel()
-                return clamp_note + await self._handle_timeout(
+                await _cancel_readers(readers)
+                res = await self._handle_timeout(
                     process, job, timeout, stdout_lines, stderr_lines,
                 )
+                return f"{res}\n{clamp_note}" if clamp_note else res
 
             output = _build_result(stdout_lines, stderr_lines, process.returncode)
             if state["detached"]:
@@ -381,17 +499,21 @@ class ShellTool(Tool):
                 _detached_drains.add(task)
                 task.add_done_callback(_detached_drains.discard)
                 output = f"{output}\n{_BACKGROUND_NOTE}"
-            return clamp_note + output
+            # 钳制提示置尾（同 _BACKGROUND_NOTE）：首行必须保留 [exit code: N] 或 ⚠，
+            # 否则 _is_tool_error_result、Web UI toolBadge 与 TUI 错误渲染全部失配。
+            return f"{output}\n{clamp_note}" if clamp_note else output
 
         except asyncio.CancelledError:
             # stop_task 的取消只在 await 点生效，协程死了子进程不会跟着死——
             # 超时路径有 terminate→kill，取消路径此前没有，孤儿进程会一直跑
-            if readers is not None:
-                readers.cancel()
+            await _cancel_readers(readers)
             if process is not None:
                 await self._shutdown_process(process, job)
             raise
         except Exception as e:
+            await _cancel_readers(readers)
+            if process is not None:
+                await self._shutdown_process(process, job)
             return f"错误：{e}"
         finally:
             # KILL_ON_JOB_CLOSE：正常结束时顺带收掉命令遗留的后台进程；

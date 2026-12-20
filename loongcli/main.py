@@ -146,7 +146,7 @@ def _build_prompt(args) -> str | None:
 
 async def _run_noninteractive(agent: AgentLoop, prompt: str, args, mcp: MCPManager) -> int:
     """非交互执行一次任务，返回进程退出码：执行失败（见 AgentDone.failed）为 1，否则 0。"""
-    from loongcli.core.events import TextDelta, ThinkingDelta, ToolCallStart, ToolCallResult, AgentDone, ConfirmRequest
+    from loongcli.core.events import TextDelta, ThinkingDelta, ToolCallStart, ToolCallResult, AgentDone, ConfirmRequest, PlanApproval
 
     stderr = Console(stderr=True, no_color=True)
     output_json = args.output_format == "json"
@@ -182,6 +182,11 @@ async def _run_noninteractive(agent: AgentLoop, prompt: str, args, mcp: MCPManag
             if verbose:
                 stderr.print(f"⚠ 自动拒绝: {event.tool_name} — {event.risk_reason}")
             event.future.set_result(False)
+
+        elif isinstance(event, PlanApproval):
+            if verbose:
+                stderr.print(f"⚠ 非交互模式无法人工审批计划 {event.plan_id}，自动取消")
+            event.future.set_result("cancel")
 
         elif isinstance(event, AgentDone):
             done = event
@@ -616,6 +621,7 @@ async def _async_main():
             ),
             recall_engine=recall_engine,
             memory_reminder=cfg.memory_reminder and bool(memory.list_all()),
+            verify_loop=cfg.verify_loop,
             auto_extractor=auto_extractor,
             checkpoint_manager=checkpoint_mgr,
             telemetry=telemetry,

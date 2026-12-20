@@ -1,8 +1,11 @@
 from __future__ import annotations
+
 from pathlib import Path
+
 from loongcli.tools.base import Tool
 from loongcli.tools.errors import ToolError
 from loongcli.tools.syntax_check import check_syntax
+from loongcli.tools.text_io import read_text_file, validate_writable_path, write_text_file
 
 _MAX_CONTENT_SIZE = 2 * 1024 * 1024  # 2 MB
 
@@ -27,6 +30,10 @@ class WriteFileTool(Tool):
 
     async def execute(self, path: str, content: str) -> str:
         try:
+            path_err = validate_writable_path(path)
+            if path_err:
+                return path_err
+
             if len(content) > _MAX_CONTENT_SIZE:
                 size_mb = len(content) / (1024 * 1024)
                 return (
@@ -42,9 +49,18 @@ class WriteFileTool(Tool):
                     f"请修正后重写；如确需写入非法语法内容（如测试夹具），请改用 shell 工具写入。"
                 )
             p = Path(path)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content, encoding="utf-8")
+            if p.is_file():
+                prev = read_text_file(p)
+                enc, nl = prev.encoding, prev.newline_style
+            else:
+                enc, nl = "utf-8", None
+
+            write_err = write_text_file(p, content, encoding=enc, newline_style=nl)
+            if write_err:
+                return write_err
             return f"成功写入 {path}（{len(content)} 字符）"
+        except IsADirectoryError:
+            return f"错误：'{path}' 是目录，无法作为文件写入"
         except PermissionError:
             raise ToolError(f"权限不足，无法写入 '{path}'", retryable=True, retry_after=1.0)
         except Exception as e:
