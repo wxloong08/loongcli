@@ -490,21 +490,23 @@ async def test_e2e_code_edit_after_passing_test_nudges():
     )
     assert len(_verify_prompts(agent)) == 1
 
-    def test_scratch_files_in_temp_dir_excluded(self, tmp_path, monkeypatch):
-        """回归（Harbor 基线 protein-assembly）：临时目录里、工作目录外的草稿脚本不算交付物。"""
-        import tempfile
-        from pathlib import Path
-        project = tmp_path / "proj"
-        project.mkdir()
-        monkeypatch.chdir(project)
-        scratch = str(Path(tempfile.gettempdir()) / "loongcli-scratch-probe" / "design.py")
-        assert filter_code_files([scratch, "src/main.py"]) == ["src/main.py"]
 
-    def test_project_inside_temp_dir_still_counted(self, tmp_path, monkeypatch):
-        """工作目录本身在临时目录里（如 tmp_path）时，项目里的文件照常算。"""
-        monkeypatch.chdir(tmp_path)
-        inside = str(tmp_path / "pkg" / "mod.py")
-        assert filter_code_files([inside, "rel.py"]) == [inside, "rel.py"]
+def test_scratch_files_in_temp_dir_excluded(tmp_path, monkeypatch):
+    """回归（Harbor 基线 protein-assembly）：临时目录里、工作目录外的草稿脚本不算交付物。"""
+    import tempfile
+    from pathlib import Path
+    project = tmp_path / "proj"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    scratch = str(Path(tempfile.gettempdir()) / "loongcli-scratch-probe" / "design.py")
+    assert filter_code_files([scratch, "src/main.py"]) == ["src/main.py"]
+
+
+def test_project_inside_temp_dir_still_counted(tmp_path, monkeypatch):
+    """工作目录本身在临时目录里（如 tmp_path）时，项目里的文件照常算。"""
+    monkeypatch.chdir(tmp_path)
+    inside = str(tmp_path / "pkg" / "mod.py")
+    assert filter_code_files([inside, "rel.py"]) == [inside, "rel.py"]
 
 
 @pytest.mark.asyncio

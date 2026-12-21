@@ -74,7 +74,8 @@ class TestCollectGitContext:
 
     def _git(self, tmp_path, cmd):
         import subprocess
-        subprocess.run(cmd, shell=True, cwd=str(tmp_path), capture_output=True)
+        from loongcli.core.subproc import isolated_console_kwargs
+        subprocess.run(cmd, shell=True, cwd=str(tmp_path), capture_output=True, **isolated_console_kwargs())
 
     def _init_repo(self, tmp_path):
         self._git(tmp_path, "git init")

@@ -417,3 +417,39 @@ async def test_fuzzy_locate_empty_string_and_overlapping_window_dedup(tool, tmp_
     res = await tool.execute(path=str(f), old_string=old, new_string=old.replace("601", "700"))
     assert "成功" in res
     assert "/ 700\n" in f.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_fuzzy_candidate_and_ambiguous_rejections_have_error_prefix_and_no_fake_tui_diff(tool, tmp_path):
+    """模糊匹配疑似候选或双候选歧义拒改时必须带『错误：』前缀，避免遥测漏记与 TUI 假成功绿点/伪 diff。"""
+    from loongcli.core.agent import _is_tool_error_result
+    from loongcli.tui.tool_display import result_lines
+
+    f1 = tmp_path / "cand.py"
+    f1.write_text("def calculate_total(items):\n    return sum(items)\n", encoding="utf-8")
+    args1 = {
+        "path": str(f1),
+        "old_string": "def compute_total(elements):",
+        "new_string": "def calc_total(items):",
+    }
+    res1 = await tool.execute(**args1)
+    assert res1.startswith("错误：未找到精确匹配。")
+    assert _is_tool_error_result("edit_file", res1, False) is True
+    ok1, _ = result_lines("edit_file", args1, res1)
+    assert ok1 is False
+
+    f2 = tmp_path / "ambig.py"
+    f2.write_text(
+        "def handle_request(req):\n    pass\n\ndef handle_response(res):\n    pass\n",
+        encoding="utf-8",
+    )
+    args2 = {
+        "path": str(f2),
+        "old_string": "def handle_event(evt):",
+        "new_string": "def handle(evt):",
+    }
+    res2 = await tool.execute(**args2)
+    assert res2.startswith("错误：未找到精确匹配。")
+    assert _is_tool_error_result("edit_file", res2, False) is True
+    ok2, _ = result_lines("edit_file", args2, res2)
+    assert ok2 is False

@@ -15,6 +15,7 @@ import time
 
 import pytest
 
+from loongcli.core.subproc import isolated_console_kwargs
 from loongcli.tools.shell import ShellTool
 
 pytestmark = pytest.mark.skipif(
@@ -39,7 +40,7 @@ def _alive(pid: int) -> bool:
 
 
 def _kill(pid: int) -> None:
-    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, **isolated_console_kwargs())
 
 
 _DIRECT_SPAWNER = textwrap.dedent("""\
@@ -56,11 +57,13 @@ _DIRECT_SPAWNER = textwrap.dedent("""\
 _WMI_SPAWNER = textwrap.dedent("""\
     import subprocess, sys
     cmdline = f'"{sys.executable}" -c "import time; time.sleep(60)"'
-    ps = ("Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
-          f"-Arguments @{{CommandLine='{cmdline}'}} | "
+    ps = ("$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly "
+          "-Property @{ShowWindow=[uint16]0}; "
+          "Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+          f"-Arguments @{{CommandLine='{cmdline}'; ProcessStartupInformation=$si}} | "
           "Select-Object -ExpandProperty ProcessId")
     r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                       capture_output=True, text=True, timeout=30)
+                       capture_output=True, text=True, timeout=30, creationflags=0x08000000)
     print("SLEEPER_PID=" + r.stdout.strip())
 """)
 

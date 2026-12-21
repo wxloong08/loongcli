@@ -305,6 +305,7 @@ def test_app_js_tool_badge_reports_exit_plan_mode_errors():
     import shutil
     import subprocess
     from pathlib import Path
+    from loongcli.core.subproc import isolated_console_kwargs
 
     node = shutil.which("node")
     if not node:
@@ -317,14 +318,16 @@ def test_app_js_tool_badge_reports_exit_plan_mode_errors():
         "eval(m[0]);"
         "console.log(JSON.stringify({"
         "  err: toolBadge('exit_plan_mode', '错误：当前不在规划模式中。', true),"
+        "  exec_err: toolBadge('write_file', '⚠ 工具执行失败: disk full', true),"
         "  warn: toolBadge('exit_plan_mode', '⚠ 操作被禁止', true),"
         "  ok: toolBadge('exit_plan_mode', '计划已批准。', true),"
         "  pending: toolBadge('exit_plan_mode', '', false),"
         "}));"
     )
-    proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True)
+    proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True, **isolated_console_kwargs())
     res = json.loads(proc.stdout)
     assert res["err"] == ["error", "出错"]
+    assert res["exec_err"] == ["error", "出错"]
     assert res["warn"] == ["warn", "被拦下"]
     assert res["ok"] == ["approve", "计划审批"]
     assert res["pending"] == ["approve", "计划审批"]

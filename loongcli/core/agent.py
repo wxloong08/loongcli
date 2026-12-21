@@ -79,7 +79,7 @@ NO_VISION_MSG = (
 
 # read_file 读到图片但模型无视觉时喂给模型的工具结果（明确失败，不静默注入垃圾）
 NO_VISION_READ_MSG = (
-    "该文件是图片，但没有发给你：loongcli 配置里当前角色的 vision 开关是关闭的"
+    "⚠ 该文件是图片，但没有发给你：loongcli 配置里当前角色的 vision 开关是关闭的"
     "（roles.<角色>.vision=false）。这是 harness 的配置开关，不代表模型不支持图片——"
     "向用户转述时请如实说「loongcli 的 vision 配置未开启」，不要说成模型没有视觉能力。"
     "开启方法：在 ~/.loongcli/config.json 把该角色的 vision 设为 true 后重启。"
@@ -919,8 +919,9 @@ class AgentLoop:
 
         # 读后写闸门与本回合改动记录：只在实际写/改成功时更新（工具报错或被拒绝不记，单次新建新文件也正常计入，todo 47.3）
         if isinstance(result, str) and not tool_errored:
-            if tool_name == "read_file" and not result.startswith("错误"):
-                self._record_file_state(args.get("path", ""))
+            if tool_name == "read_file" and not result.startswith(("错误", "⚠")):
+                if not (parse_image_sentinel(result) and not getattr(self.llm, "vision", False)):
+                    self._record_file_state(args.get("path", ""))
             elif tool_name in ("write_file", "edit_file") and result.startswith("成功"):
                 files = self._extract_file_args(tool_name, args)
                 for fp in files:
@@ -1019,7 +1020,7 @@ class AgentLoop:
                     *({"type": "image_url", "image_url": {"url": ref}} for ref, _ in images),
                 ], "image"))
             else:
-                result = f"{extra_text}\n{NO_VISION_READ_MSG}" if extra_text else NO_VISION_READ_MSG
+                result = f"{NO_VISION_READ_MSG}\n{extra_text}" if extra_text else NO_VISION_READ_MSG
 
         yield ToolCallResult(tool_name=tool_name, result=result)
 

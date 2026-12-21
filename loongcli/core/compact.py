@@ -34,7 +34,7 @@ def model_context_window(model: str) -> int:
 
 
 COMPACT_INSTRUCTION = """\
-严禁调用任何工具。不要调用 read_file、shell、grep、glob 或任何其他工具。
+严禁调用任何工具。不要调用 read_file、shell 或任何其他工具。
 工具调用会被拒绝，你只有这一次机会。你的全部回复必须是纯文本。
 
 请总结以上对话历史。

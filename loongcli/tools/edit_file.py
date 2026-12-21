@@ -196,7 +196,7 @@ class EditFileTool(Tool):
         if best_ratio >= FUZZY_CANDIDATE_MIN:
             matched_text = content[best_start:best_end]
             lines = []
-            lines.append(f"未找到精确匹配。文件中有疑似目标（相似度 {best_ratio:.0%}）：")
+            lines.append(f"错误：未找到精确匹配。文件中有疑似目标（相似度 {best_ratio:.0%}）：")
             lines.append(f"<<<文件中的内容>>>\n{matched_text}<<<")
             if is_ambiguous and len(matches) >= 2:
                 alt_text = content[matches[1][2]:matches[1][3]]

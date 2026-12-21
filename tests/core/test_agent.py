@@ -491,7 +491,16 @@ async def test_read_file_image_without_vision_explicit_text(tmp_path):
         pass
 
     tool_msgs = [m for m in agent.messages if m.get("role") == "tool"]
+    from loongcli.core.agent import _is_tool_error_result
+    from loongcli.tui.tool_display import result_lines
+
+    assert NO_VISION_READ_MSG.startswith("⚠ ")
+    assert tool_msgs[0]["content"].startswith("⚠ ")
     assert NO_VISION_READ_MSG in tool_msgs[0]["content"]
+    assert _is_tool_error_result("read_file", tool_msgs[0]["content"], False) is True
+    assert result_lines("read_file", {"path": str(p)}, tool_msgs[0]["content"])[0] is False
+    # 未成功读入的图片不得误记入读后写状态表
+    assert agent._file_read_state == {}
     # 无任何图片注入
     assert not any(isinstance(m.get("content"), list) for m in agent.messages)
 

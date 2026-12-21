@@ -70,7 +70,7 @@ class ReadFileTool(Tool):
             if size_mb > _MAX_FILE_MB:
                 return (
                     f"错误：文件过大（{size_mb:.1f} MB，超过 {_MAX_FILE_MB} MB 上限）。"
-                    f"请通过 Shell 工具分段查看或搜索（如 head / tail / grep / Python）。"
+                    f"请改用 shell 工具运行命令分段查看或搜索（如 head / tail / rg / grep / python）。"
                 )
 
             raw_text, enc = decode_bytes(p.read_bytes(), allow_truncated=False)
@@ -90,7 +90,7 @@ class ReadFileTool(Tool):
                     if i > _MAX_LINES_SKIP:
                         return (
                             f"错误：文件超过 {_MAX_LINES_SKIP} 行，"
-                            f"无法跳转到第 {start_line} 行。请减小 offset。"
+                            f"无法跳转到第 {start_line} 行。请减小 offset，或改用 shell 工具分段读取。"
                         )
                     continue
                 if page_full or i > end_line:

@@ -336,11 +336,13 @@ async def test_cancel_kills_process_tree():
 
     # 孙进程必须随树死掉；给 taskkill 一个短收尾窗
     import subprocess
+    from loongcli.core.subproc import isolated_console_kwargs
     alive = True
     for _ in range(20):
         out = subprocess.run(
             ["tasklist", "/FI", f"PID eq {winpid}"],
             capture_output=True, text=True,
+            **isolated_console_kwargs(),
         ).stdout
         alive = f" {winpid} " in out
         if not alive:
@@ -430,6 +432,7 @@ def test_no_event_loop_closed_traceback_on_exit(tool):
         pytest.skip("非 POSIX shell 环境")
     import subprocess
     import sys
+    from loongcli.core.subproc import isolated_console_kwargs
     code = (
         "import asyncio\n"
         "from loongcli.tools.shell import ShellTool\n"
@@ -437,7 +440,7 @@ def test_no_event_loop_closed_traceback_on_exit(tool):
         "    print(await ShellTool().execute(command='echo X; sleep 5 &', timeout=20))\n"
         "asyncio.run(main())\n"
     )
-    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, **isolated_console_kwargs())
     assert r.returncode == 0, r.stderr
     assert "X" in r.stdout
     assert "Event loop is closed" not in r.stderr, r.stderr
@@ -569,6 +572,7 @@ def test_timeout_does_not_emit_unretrieved_gathering_future_stderr(tool):
     """超时取消 readers 后不得在 GC / 退出时向 stderr 打印 _GatheringFuture exception was never retrieved。"""
     import subprocess
     import sys
+    from loongcli.core.subproc import isolated_console_kwargs
     cmd = "sleep 5" if tool.is_posix else "Start-Sleep -Seconds 5"
     code = (
         "import asyncio, gc\n"
@@ -578,6 +582,6 @@ def test_timeout_does_not_emit_unretrieved_gathering_future_stderr(tool):
         "    gc.collect()\n"
         "asyncio.run(main())\n"
     )
-    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20)
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20, **isolated_console_kwargs())
     assert r.returncode == 0, r.stderr
     assert "_GatheringFuture exception was never retrieved" not in r.stderr, r.stderr

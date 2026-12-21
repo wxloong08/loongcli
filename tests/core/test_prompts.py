@@ -40,9 +40,12 @@ def test_prompt_contains_tool_descriptions():
     for tool in ["read_file", "write_file", "edit_file", "shell",
                   "recall", "memorize", "delegate", "batch_delegate", "task_status"]:
         assert tool in prompt
-    # grep/glob/send_message 不再注册（2026-11-19）：提示里不能再指引模型去调它们，搜索改走 shell
+    # grep/glob/send_message/enter_plan_mode/lsp_* 不再注册（2026-11-19）：提示里不能再指引模型去调它们，搜索改走 shell
     assert "- glob:" not in prompt and "- grep:" not in prompt and "send_message" not in prompt
+    assert "调用 grep" not in prompt and "enter_plan_mode" not in prompt and "lsp_" not in prompt
     assert "git grep" in prompt
+    from loongcli.core.compact import COMPACT_INSTRUCTION
+    assert "grep" not in COMPACT_INSTRUCTION and "glob" not in COMPACT_INSTRUCTION
 
 
 def test_prompt_contains_model_name():
