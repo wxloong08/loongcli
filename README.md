@@ -180,7 +180,7 @@ Local browser interface for archives — zero new dependencies (stdlib `http.ser
 - **Localhost only** — binds 127.0.0.1, path-traversal guarded, tested
 - **Offline replay export** — `loongcli export-replay <session-id> -o <dir>` writes one session as a static page (same renderer as the session view) that opens straight from disk with zero external requests. Before writing, it scans for likely-sensitive strings (paths, IPs, emails, phone numbers, keys/tokens) and asks for confirmation (`--yes` for non-interactive use); system messages are left out unless `--include-system`. `--note` / `--note-file` adds a short Markdown banner at the top of the page (recording conditions, things the reader should know); the note is scanned like the rest. `--title` sets the page title (by default the session title, which is the first message cut to 60 characters, gets a trailing `…` when it was cut). Replay pages drop the sidebar for a single column with a light/dark toggle, and collapsed tool calls carry badges for blocked calls, errors, the plan-approval step and results archived by compaction. The scan is a reminder, not a guarantee — names and other prose still need a human read before publishing.
 
-![Web UI session view](assets/web-ui-session.png)
+See the [live session replays](#session-replays) above for interactive examples rendered with the same Web UI view — including collapsible thinking traces, tool status badges, and compaction archive boundaries.
 
 ### Multi-Provider Support (`loongcli/core/provider.py`)
 
@@ -190,17 +190,44 @@ Local browser interface for archives — zero new dependencies (stdlib `http.ser
 
 ## Setup
 
-Requires Python 3.12+.
-
-### One-command install
+### One-command install (recommended)
 
 ```bash
-uv tool install git+https://github.com/wxloong08/loongcli
-# Or with pipx:
-pipx install git+https://github.com/wxloong08/loongcli
+uv tool install --python 3.12 git+https://github.com/wxloong08/loongcli
 ```
 
-Then run `loongcli` in any directory. On first launch, a 3-step wizard (provider preset for DeepSeek / Gemini / Qwen / custom OpenAI-compatible endpoint → masked API key paste → default model confirmation) writes `~/.loongcli/config.json` and drops straight into the prompt (re-run any time with `loongcli --setup`).
+Only **`git`** and **`uv`** are needed — `uv` automatically downloads a standalone Python 3.12 runtime and installs `loongcli` into an isolated global environment (`~/.local/bin/loongcli`), so you do **not** need Python 3.12 pre-installed by your OS package manager or a manual `.venv`.
+
+Run `loongcli` in any directory. On first launch, a 3-step interactive wizard (arrow-key provider picker for DeepSeek / Gemini / Qwen / custom OpenAI-compatible endpoint → masked API key paste with instant 0-token connectivity check → default model confirmation) writes `~/.loongcli/config.json` and drops straight into the prompt (re-run any time with `loongcli --setup`; upgrade later with `uv tool upgrade loongcli`).
+
+<details>
+<summary><b>Fresh machine / bare VPS prerequisites & troubleshooting (Git, uv, Python 3.12+, PATH)</b></summary>
+
+- **Debian / Ubuntu bare VPS** (e.g. Debian 12 / Ubuntu 22.04 where `apt` ships Python 3.10/3.11 and neither `git` nor `uv` is pre-installed — 3 commands from scratch):
+  ```bash
+  sudo apt update && sudo apt install -y curl git   # omit sudo if logged in as root
+  curl -LsSf https://astral.sh/uv/install.sh | sh && source "$HOME/.local/bin/env"
+  uv tool install --python 3.12 git+https://github.com/wxloong08/loongcli
+  ```
+- **macOS**:
+  ```bash
+  xcode-select --install   # or: brew install git
+  curl -LsSf https://astral.sh/uv/install.sh | sh && source "$HOME/.local/bin/env"
+  uv tool install --python 3.12 git+https://github.com/wxloong08/loongcli
+  ```
+- **Windows (PowerShell)**:
+  ```powershell
+  winget install --id Git.Git -e
+  powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+  # Open a new PowerShell window so PATH refreshes, then:
+  uv tool install --python 3.12 git+https://github.com/wxloong08/loongcli
+  ```
+- **Common errors**:
+  - `uv: command not found` or `loongcli: command not found` right after installing → reload `PATH` via `source "$HOME/.local/bin/env"` (Linux/macOS) or open a new terminal (`uv tool update-shell` persists it across logins).
+  - `Git executable not found` → install `git` first (`apt install -y git`, `dnf install -y git`, or `winget install --id Git.Git -e`).
+  - Installing **without `uv`** (`pipx install git+https://github.com/wxloong08/loongcli` or `From source` below) → requires **`git`** + **Python 3.12+** (including `python3-venv` on Debian/Ubuntu). If your distro's `apt` does not carry `python3.12`, run `uv python install 3.12` instead of compiling from source or adding third-party PPAs.
+
+</details>
 
 ### From source (with automatic PyPI mirror probing)
 

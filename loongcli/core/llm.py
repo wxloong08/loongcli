@@ -4,7 +4,7 @@ import logging
 import random
 from typing import AsyncIterator
 
-import httpx
+import openai
 from openai import AsyncOpenAI
 
 from loongcli.core.messages import (
@@ -26,7 +26,14 @@ MAX_IMAGE_DATA_URL_CHARS = 15 * 1024 * 1024  # ~15MB base64 data URL（约 11MB 
 # 才报错，TUI 体感就是"卡住"。read 超时是相邻 chunk 的间隔上限——thinking
 # 阶段 reasoning delta 也在持续流动，180s 收不到任何字节必属挂死；connect
 # 收紧到 10s 早失败早重试。
-_TIMEOUT = httpx.Timeout(180.0, connect=10.0)
+# 必须用 openai.Timeout 而非 httpx.Timeout：openai>=3.76 已切 httpx2，直接传 httpx.Timeout 会在初始化时抛 TypeError。
+_TIMEOUT = openai.Timeout(180.0, connect=10.0)
+_NON_RETRYABLE_STATUS_CODES = frozenset({401, 402, 403})
+
+
+def _is_non_retryable_error(e: Exception) -> bool:
+    """认证失败（401/403）与余额不足（402）属确定性错误，不走退避重试以免白卡数秒。"""
+    return getattr(e, "status_code", None) in _NON_RETRYABLE_STATUS_CODES
 
 
 def count_and_validate_images(messages: list[dict]) -> int:
@@ -384,6 +391,8 @@ class LLMClient:
                         e = e2
                 last_error = e
                 logger.warning("LLM chat failed (attempt %d/%d): %s", attempt, self.max_retries, e)
+                if _is_non_retryable_error(e):
+                    raise e
                 if attempt < self.max_retries:
                     delay = self.retry_delay * (2 ** (attempt - 1)) + random.uniform(0, 0.5)
                     await asyncio.sleep(delay)
@@ -443,6 +452,8 @@ class LLMClient:
                     raise
                 last_error = e
                 logger.warning("LLM request failed (attempt %d/%d): %s", attempt, self.max_retries, e)
+                if _is_non_retryable_error(e):
+                    raise
                 if attempt < self.max_retries:
                     if yielded_uncommitted:
                         yield StreamRetryReset()
@@ -532,6 +543,8 @@ def describe_error(e: Exception) -> str:
         msg = err.get("message") if isinstance(err, dict) else None
         if isinstance(msg, str) and msg and msg not in text:
             text = f"{text} - {msg}"
+    if getattr(e, "status_code", None) in (401, 403) and "loongcli --setup" not in text:
+        text = f"{text}（API Key 无效或无权限，可运行 loongcli --setup 或 /config open 重新配置）"
     return text
 
 

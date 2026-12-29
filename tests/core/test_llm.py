@@ -73,8 +73,13 @@ async def test_chat_stream_passes_tools():
 
 def test_client_timeout_configured():
     """SDK 默认 timeout 600s——流挂死要等 10 分钟才报错，体感"卡住"。
-    必须显式收紧：read 180s（相邻 chunk 间隔上限）、connect 10s。"""
+    必须显式收紧：read 180s（相邻 chunk 间隔上限）、connect 10s，且类型须为 openai.Timeout 以兼容 httpx2。"""
+    import openai
+    from loongcli.core.llm import _TIMEOUT
+
+    assert isinstance(_TIMEOUT, openai.Timeout)
     c = LLMClient(api_key="test-key")
+    assert isinstance(c.client.timeout, openai.Timeout)
     assert c.client.timeout.read == 180.0
     assert c.client.timeout.connect == 10.0
 
@@ -162,3 +167,43 @@ def test_switch_vision_none_keeps():
                   base_url="https://dashscope.aliyuncs.com/compatible-mode/v1", vision=True)
     c.switch(model="qwen3.7-plus")
     assert c.vision is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [401, 402, 403])
+async def test_non_retryable_auth_and_billing_errors_fail_fast(status_code):
+    """401/402/403 属确定性认证/余额错误，chat 与 chat_stream 均须首跳立即抛出，不浪费 3 次退避等待。"""
+    from loongcli.core.llm import describe_error
+
+    class FakeStatusError(Exception):
+        def __init__(self, code: int):
+            super().__init__(f"Error code: {code}")
+            self.status_code = code
+            self.body = {"error": {"message": "Authentication Fails"}}
+
+    client = LLMClient(api_key="bad-key", max_retries=3, retry_delay=5.0)
+    calls = 0
+
+    async def fail_create(**kwargs):
+        nonlocal calls
+        calls += 1
+        raise FakeStatusError(status_code)
+
+    client.client = AsyncMock()
+    client.client.chat.completions.create = fail_create
+
+    with pytest.raises(FakeStatusError):
+        async for _ in client.chat_stream(messages=[{"role": "user", "content": "hi"}]):
+            pass
+    assert calls == 1
+
+    calls = 0
+    with pytest.raises(FakeStatusError) as exc_info:
+        await client.chat("hi")
+    assert calls == 1
+
+    desc = describe_error(exc_info.value)
+    if status_code in (401, 403):
+        assert "loongcli --setup" in desc
+    else:
+        assert "loongcli --setup" not in desc

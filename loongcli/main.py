@@ -269,18 +269,207 @@ def _brief(args: dict) -> str:
     return ", ".join(parts)
 
 
-def _prompt_secret(label: str) -> str:
-    """读取 API Key：真实交互终端下用星号掩码（防录屏/旁人窥屏且粘贴有 * 反馈），
-    单测 mock builtins.input 或非 TTY 管道下自动回退 input()。"""
-    if builtins.input is not _ORIG_INPUT or not sys.stdin.isatty() or not sys.stdout.isatty():
-        return input(label).strip()
+def _has_running_event_loop() -> bool:
     try:
-        from prompt_toolkit import prompt as pt_prompt
-        return pt_prompt(label, is_password=True).strip()
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
+def _is_interactive_tty() -> bool:
+    return (
+        builtins.input is _ORIG_INPUT
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+    )
+
+
+def _clean_api_key(raw: str) -> str:
+    """剥除粘贴 API Key 时误带的首尾空白、外层配对引号与 Bearer 前缀。"""
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        s = s[1:-1].strip()
+    if s.lower().startswith("bearer ") and len(s) > 7:
+        s = s[7:].strip()
+    return s
+
+
+def _prompt_secret(label: str, *, _input=None, _output=None) -> str:
+    """读取 API Key：真实交互终端下用星号掩码（防录屏/旁人窥屏且粘贴有 * 反馈），
+    运行在外层 asyncio 事件循环内时启用 in_thread=True 防 RuntimeWarning 与回退明文；
+    单测 mock builtins.input 或非 TTY 管道下自动回退 input()。"""
+    if _input is None and _output is None and not _is_interactive_tty():
+        return _clean_api_key(input(label))
+    try:
+        in_thread = _has_running_event_loop()
+        if _input is not None or _output is not None:
+            from prompt_toolkit.shortcuts import PromptSession
+            val = PromptSession(input=_input, output=_output).prompt(
+                label, is_password=True, in_thread=in_thread,
+            )
+        else:
+            from prompt_toolkit import prompt as pt_prompt
+            val = pt_prompt(label, is_password=True, in_thread=in_thread)
+        return _clean_api_key(val)
     except (KeyboardInterrupt, EOFError):
         raise
     except Exception:
-        return input(label).strip()
+        return _clean_api_key(input(label))
+
+
+def _prompt_text(label: str, default: str = "") -> str:
+    """读取单行配置项：真实 TTY 下走 prompt_toolkit 支持退格/方向键编辑，单测/非 TTY 走 input()。"""
+    if not _is_interactive_tty():
+        return input(label).strip() or default
+    try:
+        from prompt_toolkit import prompt as pt_prompt
+        return pt_prompt(label, in_thread=_has_running_event_loop()).strip() or default
+    except (KeyboardInterrupt, EOFError):
+        raise
+    except Exception:
+        return input(label).strip() or default
+
+
+def _select_option_tty(
+    title: str,
+    items: list[tuple[str, str]],
+    *,
+    default_index: int = 0,
+    _input=None,
+    _output=None,
+) -> int:
+    """真实终端方向键单选菜单（↑↓/jk 移动 · 1-9 定位 · Enter 确认 · Esc/Ctrl+C 取消），选完自动擦除收拢。"""
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.layout import Layout
+    from prompt_toolkit.layout.containers import Window
+    from prompt_toolkit.layout.controls import FormattedTextControl
+    from rich.cells import cell_len
+
+    selected = max(0, min(default_index, len(items) - 1))
+    name_width = max((cell_len(name) for name, _ in items), default=8)
+
+    def _render():
+        frags: list[tuple[str, str]] = [
+            ("bold", f"  {title}"),
+            ("fg:ansibrightblack", "  ↑↓ 选择 · 1-4 定位 · Enter 确认 · Esc 取消\n\n"),
+        ]
+        for idx, (name, desc) in enumerate(items):
+            pad = " " * (name_width - cell_len(name) + 3)
+            nl = "\n" if idx < len(items) - 1 else ""
+            if idx == selected:
+                frags.append(("fg:ansicyan bold", f"  ❯ {name}"))
+                frags.append(("", pad))
+                frags.append(("fg:ansiwhite", f"{desc}{nl}"))
+            else:
+                frags.append(("", f"    {name}{pad}"))
+                frags.append(("fg:ansibrightblack", f"{desc}{nl}"))
+        return frags
+
+    kb = KeyBindings()
+
+    @kb.add("up")
+    @kb.add("k")
+    def _up(event):
+        nonlocal selected
+        selected = (selected - 1) % len(items)
+
+    @kb.add("down")
+    @kb.add("j")
+    def _down(event):
+        nonlocal selected
+        selected = (selected + 1) % len(items)
+
+    for digit_idx in range(min(9, len(items))):
+        @kb.add(str(digit_idx + 1))
+        def _pick_digit(event, idx=digit_idx):
+            nonlocal selected
+            selected = idx
+
+    @kb.add("enter")
+    def _confirm(event):
+        event.app.exit(result=selected)
+
+    @kb.add("escape", eager=True)
+    @kb.add("c-c")
+    @kb.add("c-d")
+    def _cancel(event):
+        event.app.exit(exception=KeyboardInterrupt())
+
+    app = Application(
+        layout=Layout(Window(FormattedTextControl(_render, show_cursor=False), always_hide_cursor=True)),
+        key_bindings=kb,
+        erase_when_done=True,
+        full_screen=False,
+        input=_input,
+        output=_output,
+    )
+    return int(app.run(in_thread=_has_running_event_loop()))
+
+
+def _probe_provider_key(base_url: str, api_key: str) -> tuple[str, str]:
+    """0-token 快速探活（GET {base_url}/models，5s 超时）：
+    返回 ('ok', '') | ('auth_error', 简短原因) | ('skipped', 简短原因)。"""
+    if not base_url or not api_key:
+        return "skipped", "无端点"
+    import openai
+    from loongcli.core.llm import describe_error
+
+    try:
+        with openai.OpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            max_retries=0,
+            timeout=openai.Timeout(5.0, connect=4.0),
+        ) as client:
+            client.models.list()
+        return "ok", ""
+    except Exception as e:
+        status = getattr(e, "status_code", None)
+        desc = describe_error(e).lower()
+        if status in (401, 403) or (
+            status == 400 and any(k in desc for k in ("api key", "api_key", "apikey", "invalid key", "authentication"))
+        ):
+            return "auth_error", f"HTTP {status}" if status else "认证失败"
+        return "skipped", f"HTTP {status}" if status else type(e).__name__
+
+
+def _print_onboarding_banner(console: Console, config_path: Path) -> None:
+    """首次配置抬头：复用欢迎页 5×10 金色龙角像素标，视觉与主界面统一。"""
+    from rich.padding import Padding
+    from rich.table import Table
+    from rich.text import Text
+    from loongcli import __version__
+    from loongcli.tui.cards import BRAND_GOLD, LOGO_WIDTH, logo
+
+    try:
+        rel = config_path.resolve().relative_to(Path.home().resolve())
+        display_path = f"~/{rel.as_posix()}"
+    except (ValueError, OSError):
+        display_path = str(config_path)
+
+    body = Text()
+    body.append("loongcli", style=f"bold {BRAND_GOLD}")
+    body.append(f" v{__version__}", style="dim")
+    body.append(" · 首次配置\n", style="bold")
+    body.append("选供应商 → 粘密钥 → 确认模型（3 步直达对话）\n", style="dim")
+    body.append("密钥仅存本机 ", style="dim")
+    body.append(display_path, style="cyan")
+    body.append(" · 随时可运行 ", style="dim")
+    body.append("loongcli --setup", style="cyan")
+    body.append(" 重配", style="dim")
+
+    console.print()
+    if console.width >= 60:
+        grid = Table.grid(padding=(0, 3, 0, 0))
+        grid.add_column(no_wrap=True)
+        grid.add_column(overflow="fold")
+        grid.add_row(logo(), body)
+        console.print(Padding(grid, (0, 2), expand=False))
+    else:
+        console.print(Padding(body, (0, 2), expand=False))
+    console.print()
 
 
 def _infer_default_vision(provider_name: str, model: str) -> bool | None:
@@ -296,60 +485,110 @@ def _infer_default_vision(provider_name: str, model: str) -> bool | None:
     return None
 
 
-def _onboarding(console: Console, cfg: Config) -> Config:
+def _onboarding(console: Console, cfg: Config, *, probe_fn=None) -> Config:
     """首次运行 / --setup 的极简配置向导，写出 providers+roles 规范结构。
 
-    设计取向：3 步直达对话（选供应商 → 粘贴 Key → 确认模型）。
+    设计取向：3 步直达对话（选供应商 → 粘贴 Key 并 0-token 验活 → 确认模型）。
+    - 真实终端下采用方向键点选菜单与真星号掩码输入，选完原地收拢为单行确认；
     - 主力自带视觉时不再追问第二视觉供应商，砍掉新手心智负担；
     - 思考档位按 model_caps 自动对齐（DeepSeek→max、Gemini 4 Neon→xhigh 等），消除首跑档位告警；
     - 不能关思考的模型（Gemini 3/4）为 sub/utility 显式写最低档 low，避免落回服务端默认 high。
     """
     from loongcli.core.llm import _infer_provider
     from loongcli.core.model_caps import OFF, resolve_caps
-    from loongcli.tui.cards import BRAND_GOLD
 
     config_path = Path.home() / ".loongcli" / "config.json"
+    interactive = _is_interactive_tty()
 
-    console.print()
-    console.print(f"  [bold {BRAND_GOLD}]loongcli[/bold {BRAND_GOLD}] [bold]首次配置[/bold]  [dim]（3 步完成，随时可运行 loongcli --setup 重配）[/dim]")
-    console.print()
+    _print_onboarding_banner(console, config_path)
 
-    menu = {
-        "1": ("deepseek", "DeepSeek（推荐，回车默认）", "https://api.deepseek.com",
-              "deepseek-flash", "https://platform.deepseek.com/api_keys"),
-        "2": ("gemini", "Gemini（Google AI Studio）", "https://generativelanguage.googleapis.com/v1beta/openai/",
-              "gemini-4-neon", "https://aistudio.google.com/apikey"),
-        "3": ("qwen", "Qwen / 阿里云百炼", "https://dashscope.aliyuncs.com/compatible-mode/v1",
-              "qwen3.7-plus", "https://bailian.console.aliyun.com/"),
-        "4": ("", "其他 OpenAI 兼容端点", "", "", ""),
-    }
-    console.print("  [bold]1. 选择主力模型供应商[/bold]")
-    for k, (_, label, *_rest) in menu.items():
-        console.print(f"     {k}. {label}")
+    presets = [
+        ("deepseek", "DeepSeek", "推荐 · deepseek-flash · 1M 上下文 + 原生看图",
+         "https://api.deepseek.com", "deepseek-flash", "https://platform.deepseek.com/api_keys"),
+        ("gemini", "Gemini", "Google AI Studio · gemini-4-neon · 原生看图",
+         "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-4-neon", "https://aistudio.google.com/apikey"),
+        ("qwen", "Qwen / 百炼", "阿里云百炼 · qwen3.7-plus · 原生看图",
+         "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.7-plus", "https://bailian.console.aliyun.com/"),
+        ("", "自定义端点", "OpenAI 兼容接口（GLM / OpenRouter / 本地 vLLM 等）",
+         "", "", ""),
+    ]
+    menu = {str(i + 1): item for i, item in enumerate(presets)}
 
     try:
-        choice = input("  选择 [1-4，回车=1]: ").strip() or "1"
-        name, _label, base_url, default_model, key_url = menu.get(choice, menu["1"])
+        picked_idx: int | None = None
+        if interactive:
+            try:
+                picked_idx = _select_option_tty(
+                    "1. 选择主力模型供应商",
+                    [(title, desc) for _, title, desc, *_ in presets],
+                )
+            except (KeyboardInterrupt, EOFError):
+                raise
+            except Exception:
+                picked_idx = None
+
+        if picked_idx is not None:
+            name, short_label, _desc, base_url, default_model, key_url = presets[picked_idx]
+            console.print(f"  [green]✓[/green] 供应商      [bold]{short_label}[/bold]")
+        else:
+            console.print("  [bold]1. 选择主力模型供应商[/bold]")
+            for k, (_, short_label, desc, *_rest) in menu.items():
+                console.print(f"     {k}. {short_label}  [dim]{desc}[/dim]")
+            choice = input("  选择 [1-4，回车=1]: ").strip() or "1"
+            name, short_label, _desc, base_url, default_model, key_url = menu.get(choice, presets[0])
+
         if not name:
-            name = input("  供应商名称（如 glm / openrouter）: ").strip() or "custom"
-            base_url = input("  Base URL: ").strip()
+            name = _prompt_text("  供应商名称（如 glm / openrouter）: ", "custom")
+            base_url = _prompt_text("  Base URL: ")
         if key_url:
-            console.print(f"  [dim]获取 API Key → {key_url}[/dim]")
+            console.print(f"  [dim]  获取密钥 → {key_url}[/dim]")
+
         api_key = _prompt_secret("  2. 粘贴 API Key: ")
         if not api_key:
             console.print("  [yellow]未输入 API Key，已跳过写入[/yellow]")
             console.print(f"  稍后可运行 [cyan]loongcli --setup[/cyan] 或编辑 [cyan]{config_path}[/cyan]")
             return cfg
+
+        # 0-token 在线探活：真实 TTY 默认启用（单测可通过 probe_fn 注入，纯 mock input 单测默认跳过不连外网）
+        active_probe = probe_fn or (_probe_provider_key if interactive and base_url else None)
+        if active_probe is not None and base_url:
+            def _run_probe(url: str, key: str) -> tuple[str, str]:
+                if interactive and console.is_terminal:
+                    with console.status("  [dim]验证 API Key 连接中…[/dim]", spinner="dots"):
+                        return active_probe(url, key)
+                return active_probe(url, key)
+
+            p_status, p_detail = _run_probe(base_url, api_key)
+            if p_status == "ok":
+                console.print("  [green]✓[/green] [dim]API Key 在线验证通过[/dim]")
+            elif p_status == "skipped":
+                console.print("  [dim]  （端点不支持 /models 或网络受限，已跳过在线核验）[/dim]")
+            else:
+                while p_status == "auth_error":
+                    console.print(
+                        f"  [red]✗ API Key 验证未通过（{p_detail}：密钥无效，请检查是否少粘了字符）[/red]"
+                    )
+                    retry_key = _prompt_secret("  重新粘贴 API Key [直接回车保留原值]: ")
+                    if not retry_key:
+                        console.print("  [yellow]⚠ 已跳过在线验证，保留刚才输入的密钥继续[/yellow]")
+                        break
+                    api_key = retry_key
+                    p_status, p_detail = _run_probe(base_url, api_key)
+                    if p_status == "ok":
+                        console.print("  [green]✓[/green] [dim]API Key 在线验证通过[/dim]")
+                    elif p_status == "skipped":
+                        console.print("  [dim]  （端点不支持 /models 或网络受限，已跳过在线核验）[/dim]")
+
         if default_model:
-            model = input(f"  3. 主力模型 [回车={default_model}]: ").strip() or default_model
+            model = _prompt_text(f"  3. 主力模型 [回车={default_model}]: ", default_model)
         else:
-            model = input("  3. 主力模型: ").strip() or "deepseek-flash"
+            model = _prompt_text("  3. 主力模型: ", "deepseek-flash")
 
         known_vision = _infer_default_vision(name, model)
         if known_vision is not None:
             vision = known_vision
         else:
-            vision = input("  该模型支持看图（Vision）？[y/N]: ").strip().lower() in ("y", "yes")
+            vision = _prompt_text("  该模型支持看图（Vision）？[y/N]: ").lower() in ("y", "yes")
         vflag = {"vision": True} if vision else {}
 
         # 按模型能力表选合法最高思考档位（如 DeepSeek 为 max，Gemini 4 Neon 为 xhigh，普通 Gemini 4 / Qwen 为 high）
@@ -373,26 +612,42 @@ def _onboarding(console: Console, cfg: Config) -> Config:
 
         # 主力已支持看图时直接完成，不再盘问第二供应商；仅在主力无视觉时给可选支线
         if not vision:
-            extra = input("  主力模型不支持看图，要补充一个视觉供应商吗？[y/N]: ").strip().lower()
+            extra = _prompt_text("  主力模型不支持看图，要补充一个视觉供应商吗？[y/N]: ").lower()
             if extra in ("y", "yes"):
-                menu2 = {
-                    "1": ("deepseek", "https://api.deepseek.com", "deepseek-flash"),
-                    "2": ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-4-neon"),
-                    "3": ("qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.7-plus"),
-                    "4": ("", "", ""),
-                }
-                console.print("     1. DeepSeek (deepseek-flash)  2. Gemini  3. Qwen  4. 自定义")
-                c2 = input("  选择 [1-4，回车=1]: ").strip() or "1"
-                n2, b2, dm2 = menu2.get(c2, menu2["1"])
+                presets2 = [
+                    ("deepseek", "DeepSeek", "deepseek-flash", "https://api.deepseek.com", "deepseek-flash"),
+                    ("gemini", "Gemini", "gemini-4-neon", "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-4-neon"),
+                    ("qwen", "Qwen / 百炼", "qwen3.7-plus", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.7-plus"),
+                    ("", "自定义端点", "自定义视觉模型", "", ""),
+                ]
+                menu2 = {str(i + 1): (n, b, dm) for i, (n, _lbl, _d, b, dm) in enumerate(presets2)}
+                idx2: int | None = None
+                if interactive:
+                    try:
+                        idx2 = _select_option_tty(
+                            "选择视觉供应商",
+                            [(lbl, d) for _, lbl, d, *_ in presets2],
+                        )
+                    except (KeyboardInterrupt, EOFError):
+                        raise
+                    except Exception:
+                        idx2 = None
+                if idx2 is not None:
+                    n2, lbl2, _d2, b2, dm2 = presets2[idx2]
+                    console.print(f"  [green]✓[/green] 视觉供应商  [bold]{lbl2}[/bold]")
+                else:
+                    console.print("     1. DeepSeek (deepseek-flash)  2. Gemini  3. Qwen  4. 自定义")
+                    c2 = input("  选择 [1-4，回车=1]: ").strip() or "1"
+                    n2, b2, dm2 = menu2.get(c2, menu2["1"])
                 if not n2:
-                    n2 = input("  供应商名称: ").strip() or "provider2"
-                    b2 = input("  Base URL: ").strip()
+                    n2 = _prompt_text("  供应商名称: ", "provider2")
+                    b2 = _prompt_text("  Base URL: ")
                 k2 = _prompt_secret(f"  {n2} 的 API Key: ")
-                m2 = (input(f"  模型 [回车={dm2}]: ").strip() or dm2) if dm2 else input("  模型: ").strip()
+                m2 = _prompt_text(f"  模型 [回车={dm2}]: ", dm2) if dm2 else _prompt_text("  模型: ")
                 if k2 and m2:
                     kv2 = _infer_default_vision(n2, m2)
                     v2 = kv2 if kv2 is not None else (
-                        input("  该模型支持视觉（看图）？[Y/n]: ").strip().lower() not in ("n", "no")
+                        _prompt_text("  该模型支持视觉（看图）？[Y/n]: ").lower() not in ("n", "no")
                     )
                     if n2 in providers and b2 == providers[n2]["base_url"]:
                         pass

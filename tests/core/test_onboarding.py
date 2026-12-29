@@ -225,3 +225,118 @@ def test_sanitize_windows_vt_term_clears_inherited_dumb_only_when_vt100(monkeypa
     with patch("prompt_toolkit.output.windows10.is_win_vt100_enabled", return_value=True):
         assert main_mod._sanitize_windows_vt_term() is False
         assert main_mod.os.environ.get("TERM") == "xterm-256color"
+
+
+@pytest.mark.asyncio
+async def test_prompt_secret_inside_running_event_loop_emits_zero_runtime_warning():
+    """复现 VPS 实测 bug：_async_main() 已启动事件循环时调用真实 PromptSession(is_password=True)，
+    必须走 in_thread=True，零 RuntimeWarning 且自动剥除外层引号与 Bearer 前缀。"""
+    import gc
+    import warnings
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from loongcli.main import _prompt_secret
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with create_pipe_input() as inp:
+            inp.send_text("  'Bearer sk-real-tty-98765'  \n")
+            got = _prompt_secret("  2. 粘贴 API Key: ", _input=inp, _output=DummyOutput())
+            gc.collect()
+    assert got == "sk-real-tty-98765"
+
+
+@pytest.mark.asyncio
+async def test_select_option_tty_arrow_keys_digits_and_cancel_inside_running_loop():
+    """运行中事件循环内，方向键菜单支持 ↓+Enter、数字键定位+Enter（不漏多余换行）与 Esc 取消，且零 RuntimeWarning。"""
+    import gc
+    import warnings
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from loongcli.main import _select_option_tty
+
+    items = [("DeepSeek", "推荐"), ("Gemini", "Google"), ("Qwen / 百炼", "阿里云"), ("自定义端点", "OpenAI 兼容")]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with create_pipe_input() as inp:
+            inp.send_text("\x1b[B\r")  # ↓ + Enter → Gemini (index 1)
+            assert _select_option_tty("选供应商", items, _input=inp, _output=DummyOutput()) == 1
+
+            inp.send_text("3\r")       # 数字 3 定位 + Enter → Qwen (index 2)
+            assert _select_option_tty("选供应商", items, _input=inp, _output=DummyOutput()) == 2
+
+            inp.send_text("\x1b")      # Esc → KeyboardInterrupt
+            with pytest.raises(KeyboardInterrupt):
+                _select_option_tty("选供应商", items, _input=inp, _output=DummyOutput())
+            gc.collect()
+
+
+def test_onboarding_probe_catches_truncated_key_and_allows_repaste(fake_home):
+    """少粘几位错 Key 触发 401 时当场提示并允许立即重粘正确 Key，最终落盘正确 Key。"""
+    probed: list[tuple[str, str]] = []
+
+    def fake_probe(base_url: str, key: str) -> tuple[str, str]:
+        probed.append((base_url, key))
+        if key == "sk-short-bad":
+            return "auth_error", "HTTP 401"
+        return "ok", ""
+
+    console = Console(quiet=True)
+    with patch("builtins.input", side_effect=["1", "sk-short-bad", "sk-valid-full-key", ""]):
+        cfg = _onboarding(console, Config.load(), probe_fn=fake_probe)
+
+    assert [k for _, k in probed] == ["sk-short-bad", "sk-valid-full-key"]
+    assert cfg.providers["deepseek"].api_key == "sk-valid-full-key"
+    assert _config_data(fake_home)["providers"]["deepseek"]["api_key"] == "sk-valid-full-key"
+
+
+def test_onboarding_probe_failure_allows_enter_to_skip_and_keep_key(fake_home):
+    """401 提示后直接回车可跳过在线校验并保留刚才输入的 Key，不锁死离线/特殊中转网关用户。"""
+    console = Console(quiet=True)
+    with patch("builtins.input", side_effect=["1", "sk-keep-me", "", ""]):
+        cfg = _onboarding(console, Config.load(), probe_fn=lambda _u, _k: ("auth_error", "HTTP 401"))
+    assert cfg.providers["deepseek"].api_key == "sk-keep-me"
+
+
+def test_probe_provider_key_classifies_auth_vs_skipped(monkeypatch):
+    """_probe_provider_key：401/403 与 Gemini 400 API key not valid 归为 auth_error；404/网络异常归为 skipped。"""
+    from loongcli.main import _probe_provider_key
+
+    class FakeErr(Exception):
+        def __init__(self, code: int | None, msg: str):
+            super().__init__(msg)
+            self.status_code = code
+            self.body = {"error": {"message": msg}}
+
+    state = {"err": None}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        @property
+        def models(self):
+            return self
+
+        def list(self):
+            if state["err"] is not None:
+                raise state["err"]
+            return []
+
+    monkeypatch.setattr("openai.OpenAI", FakeClient)
+
+    assert _probe_provider_key("https://api.deepseek.com", "sk-ok") == ("ok", "")
+    state["err"] = FakeErr(401, "Authentication Fails")
+    assert _probe_provider_key("https://api.deepseek.com", "sk-bad")[0] == "auth_error"
+    state["err"] = FakeErr(400, "API key not valid. Please pass a valid API key.")
+    assert _probe_provider_key("https://generativelanguage.googleapis.com/v1beta/openai/", "AIza-bad")[0] == "auth_error"
+    state["err"] = FakeErr(404, "Not Found")
+    assert _probe_provider_key("https://proxy.example.com/v1", "sk-x")[0] == "skipped"
+    state["err"] = RuntimeError("ConnectTimeout")
+    assert _probe_provider_key("https://proxy.example.com/v1", "sk-x")[0] == "skipped"
