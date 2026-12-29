@@ -480,7 +480,7 @@ def _infer_default_vision(provider_name: str, model: str) -> bool | None:
         return m.startswith("deepseek-flash")
     if provider_name == "gemini":
         return True
-    if provider_name == "qwen" and (m.startswith("qwen3.7") or "vl" in m or "omni" in m):
+    if provider_name == "qwen" and (m.startswith(("qwen3.7", "qwen3.8", "qwen4")) or "vl" in m or "omni" in m):
         return True
     return None
 
@@ -507,8 +507,8 @@ def _onboarding(console: Console, cfg: Config, *, probe_fn=None) -> Config:
          "https://api.deepseek.com", "deepseek-flash", "https://platform.deepseek.com/api_keys"),
         ("gemini", "Gemini", "Google AI Studio · gemini-4-neon · 原生看图",
          "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-4-neon", "https://aistudio.google.com/apikey"),
-        ("qwen", "Qwen / 百炼", "阿里云百炼 · qwen3.7-plus · 原生看图",
-         "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.7-plus", "https://bailian.console.aliyun.com/"),
+        ("qwen", "Qwen / 百炼", "阿里云百炼 · qwen4-max · 原生看图",
+         "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen4-max", "https://bailian.console.aliyun.com/"),
         ("", "自定义端点", "OpenAI 兼容接口（GLM / OpenRouter / 本地 vLLM 等）",
          "", "", ""),
     ]
@@ -617,7 +617,7 @@ def _onboarding(console: Console, cfg: Config, *, probe_fn=None) -> Config:
                 presets2 = [
                     ("deepseek", "DeepSeek", "deepseek-flash", "https://api.deepseek.com", "deepseek-flash"),
                     ("gemini", "Gemini", "gemini-4-neon", "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-4-neon"),
-                    ("qwen", "Qwen / 百炼", "qwen3.7-plus", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.7-plus"),
+                    ("qwen", "Qwen / 百炼", "qwen4-max", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen4-max"),
                     ("", "自定义端点", "自定义视觉模型", "", ""),
                 ]
                 menu2 = {str(i + 1): (n, b, dm) for i, (n, _lbl, _d, b, dm) in enumerate(presets2)}

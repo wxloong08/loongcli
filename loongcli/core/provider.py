@@ -28,9 +28,11 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     "claude-sonnet-4-6": 200_000,
     "claude-opus-4-6": 200_000,
     "claude-haiku-4-5": 200_000,
-    # qwen3.7 旗舰系（plus/max 均 1M，百炼官方；前缀匹配覆盖 -latest 等变体）
+    # qwen 旗舰系（3.7/3.8/4 plus/max 均原生 1M，百炼官方；前缀匹配覆盖 -latest 等变体）
     "qwen3.7-plus": 1_048_576,
     "qwen3.7-max": 1_048_576,
+    "qwen3.8-max": 1_048_576,
+    "qwen4-max": 1_048_576,
 }
 
 DEFAULT_CONTEXT_WINDOW = 131_072

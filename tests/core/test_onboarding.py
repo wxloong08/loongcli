@@ -86,13 +86,13 @@ class TestOnboarding:
 
     def test_qwen_provider_three_steps(self, fake_home):
         console = Console(quiet=True)
-        # 选项 3 = Qwen（qwen3.7-plus 已知支持看图，3 步直达）
+        # 选项 3 = Qwen（qwen4-max 已知支持看图，3 步直达）
         with patch("builtins.input", side_effect=["3", "sk-q", ""]) as mock_in:
             _onboarding(console, Config.load())
         assert mock_in.call_count == 3
         data = _config_data(fake_home)
         assert "dashscope" in data["providers"]["qwen"]["base_url"]
-        assert data["roles"]["main"]["model"] == "qwen3.7-plus"
+        assert data["roles"]["main"]["model"] == "qwen4-max"
         assert data["roles"]["main"]["reasoning_effort"] == "high"
         assert data["roles"]["main"]["vision"] is True
 
@@ -115,14 +115,14 @@ class TestOnboarding:
         console = Console(quiet=True)
         with patch("builtins.input", side_effect=[
             "", "sk-d", "deepseek-v4-pro", "y",   # deepseek-v4-pro 无视觉 → 选 y 补视觉供应商
-            "3", "sk-q", "",                      # 选 3 = Qwen（qwen3.7-plus 自动识别 vision=True）
+            "3", "sk-q", "",                      # 选 3 = Qwen（qwen4-max 自动识别 vision=True）
         ]):
             _onboarding(console, Config.load())
         data = _config_data(fake_home)
         assert set(data["providers"]) == {"deepseek", "qwen"}
         assert data["roles"]["main"]["provider"] == "deepseek"
         assert data["roles"]["vision"] == {
-            "provider": "qwen", "model": "qwen3.7-plus", "vision": True,
+            "provider": "qwen", "model": "qwen4-max", "vision": True,
         }
 
     def test_prompt_secret_uses_password_mask_in_real_tty(self, monkeypatch):
