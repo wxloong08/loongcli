@@ -1,4 +1,5 @@
 from __future__ import annotations
+from contextvars import ContextVar
 from enum import Enum
 
 
@@ -7,6 +8,20 @@ class AgentRole(Enum):
     COORDINATOR = "coordinator"
     SUBAGENT = "subagent"
     BACKGROUND = "background"
+
+
+# 规划模式下派发的只读调研子代理允许使用的工具白名单（严禁 write_file/edit_file/memorize）
+SUBAGENT_READ_ONLY_TOOLS: frozenset[str] = frozenset({
+    "read_file",
+    "shell",
+    "recall",
+    "web_search",
+    "web_fetch",
+    "skill",
+})
+
+# 执行层在规划模式派发 delegate/batch_delegate 时置位，强制子代理只读（无写工具 + shell 只读）
+PLAN_READ_ONLY_DELEGATE: ContextVar[bool] = ContextVar("PLAN_READ_ONLY_DELEGATE", default=False)
 
 
 SUBAGENT_BLACKLIST: frozenset[str] = frozenset({

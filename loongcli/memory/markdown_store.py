@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 import re
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -138,6 +140,12 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
     return meta, body
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    """同目录临时文件 + os.replace 原子落盘（含 Windows 瞬时读锁短退避重试）；.tmp 后缀不会混入 *.md 枚举。"""
+    from loongcli.core.fs import atomic_write_text
+    atomic_write_text(path, content)
+
+
 class MarkdownMemoryStore:
     """Markdown-file-based memory store with YAML frontmatter.
 
@@ -222,7 +230,7 @@ class MarkdownMemoryStore:
         # Preserve created_at on update
         path = self._file_path(name)
         if path.exists():
-            existing_text = path.read_text(encoding="utf-8")
+            existing_text = path.read_text(encoding="utf-8", errors="replace")
             existing_meta, _ = _parse_frontmatter(existing_text)
             if "created_at" in existing_meta:
                 created_at = existing_meta["created_at"]
@@ -238,7 +246,7 @@ class MarkdownMemoryStore:
             meta["source_session"] = source
 
         file_content = _render_frontmatter(meta) + "\n\n" + content
-        path.write_text(file_content, encoding="utf-8")
+        _atomic_write_text(path, file_content)
 
         self._rebuild_index()
         return name
@@ -249,7 +257,7 @@ class MarkdownMemoryStore:
         if path is None:
             return None
 
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8", errors="replace")
         meta, body = _parse_frontmatter(text)
 
         return {
@@ -282,7 +290,7 @@ class MarkdownMemoryStore:
             if md_file.name == _INDEX_FILENAME:
                 continue
 
-            text = md_file.read_text(encoding="utf-8")
+            text = md_file.read_text(encoding="utf-8", errors="replace")
             meta, _ = _parse_frontmatter(text)
 
             entry_type = meta.get("type", "project")
@@ -324,7 +332,7 @@ class MarkdownMemoryStore:
             lines.append(f"{prefix}{desc}")
 
         index_path = self.base_dir / _INDEX_FILENAME
-        index_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        _atomic_write_text(index_path, "\n".join(lines) + "\n")
 
     def index_is_complete(self, max_bytes: int = 25_000) -> bool:
         """True when MEMORY.md lists every memory — nothing hidden from the model.
@@ -368,8 +376,8 @@ class MarkdownMemoryStore:
             last_nl = truncated.rfind(b"\n")
             if last_nl > 0:
                 truncated = truncated[:last_nl]
-            text = truncated.decode("utf-8")
+            text = truncated.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
             text += f"\n\n> ⚠ 索引已截断（{len(raw)} 字节中只加载了前 {len(truncated)} 字节），部分记忆未显示。使用 recall 工具检索遗漏的条目。\n"
             return text
 
-        return raw.decode("utf-8")
+        return raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")

@@ -6,13 +6,16 @@ import math
 from typing import TYPE_CHECKING, Callable
 
 from loongcli.tools.base import Tool, ToolRegistry
-from loongcli.tools.routing import AgentRole, filter_tools
+from loongcli.tools.routing import (
+    AgentRole, filter_tools, PLAN_READ_ONLY_DELEGATE, SUBAGENT_READ_ONLY_TOOLS,
+)
 from loongcli.tools.agent_tool import SUBAGENT_SYSTEM_PROMPT
 from loongcli.core.task import (
     BATCH_RESULT_BUDGET,
     MIN_TASK_RESULT_CAP,
     TaskManager,
     TaskStatus,
+    salvage_partial_task,
     trace_path_of,
 )
 from loongcli.core.agent import AgentLoop, AgentServices
@@ -85,6 +88,7 @@ class BatchDelegateTool(Tool):
         sub_llm: LLMClient | None = None,
         telemetry=None,
         hook_manager=None,
+        cost_tracker=None,
     ):
         self._task_manager = task_manager
         self._llm = llm
@@ -96,6 +100,7 @@ class BatchDelegateTool(Tool):
         self._telemetry = telemetry
         # 用户 hook 同样约束子代理的工具调用——hook 当安全闸用时子代理不能是旁路
         self._hook_manager = hook_manager
+        self._cost_tracker = cost_tracker
         self._parent_task_id: str | None = None  # 委派树父任务（与 AgentTool 同语义）
         self._progress_callback: Callable[[BatchProgress], None] | None = None
 
@@ -140,13 +145,14 @@ class BatchDelegateTool(Tool):
         timed_out_ids: set[str] = set()
         completed_normally = False
 
+        read_only = PLAN_READ_ONLY_DELEGATE.get()
         try:
             for i, (prompt, tools_arg) in enumerate(validated_tasks):
-                sub_registry = self._build_sub_registry(tools_arg)
+                sub_registry = self._build_sub_registry(tools_arg, read_only=read_only)
                 # 与主 agent 同策略（模型窗口 − 摘要预留），不再硬编码 16k——理由见
                 # agent_tool.execute：16k 会让子代理中途反复压缩、摘掉父代理要的细节。
                 sub_threshold = max(0, model_context_window(self._sub_llm.model) - SUMMARY_TOKEN_RESERVE)
-                compactor = Compactor(llm=self._sub_llm, threshold=sub_threshold)
+                compactor = Compactor(llm=self._sub_llm, threshold=sub_threshold, cost_tracker=self._cost_tracker)
 
                 # 继承父级 checker（而非一律 SKIP），并以非交互方式运行，
                 # 使 CONFIRM 自动拒绝——详见 AgentTool.execute。
@@ -164,6 +170,9 @@ class BatchDelegateTool(Tool):
                         hook_manager=self._hook_manager,
                     ),
                 )
+                sub_agent.cost_tracker = self._cost_tracker
+                if read_only:
+                    sub_agent._force_read_only = True
 
                 task_obj = await self._task_manager.create_and_run(
                     prompt=prompt,
@@ -252,6 +261,7 @@ class BatchDelegateTool(Tool):
                     if tobj.status == TaskStatus.RUNNING:
                         tobj.status = TaskStatus.FAILED
                         tobj.result = "批次被取消"
+                        self._task_manager._persist_trace(tobj)
                     if tobj._async_task and not tobj._async_task.done():
                         tobj._async_task.cancel()
                         to_cancel.append(tobj._async_task)
@@ -269,6 +279,7 @@ class BatchDelegateTool(Tool):
                     tobj,
                     reason=f"探测窗口内零进展，判定卡死并取消（软超时 {timeout:.0f}s 后已续命探测）",
                 )
+                self._task_manager._persist_trace(tobj)
             elif tobj.id in timed_out_ids:
                 tobj.status = TaskStatus.TIMEOUT
                 if not getattr(tobj, "started", True):
@@ -276,6 +287,7 @@ class BatchDelegateTool(Tool):
                 else:
                     reason = f"到达总时长硬顶 {hard_cap:.0f}s，取消时仍在推进——超时不是失败"
                 tobj.result = self._salvage_partial(tobj, reason=reason)
+                self._task_manager._persist_trace(tobj)
 
         results = []
         n_completed = 0
@@ -326,46 +338,13 @@ class BatchDelegateTool(Tool):
         return json.dumps(payload, ensure_ascii=False, indent=2)
 
     def _salvage_partial(self, task_obj, reason: str) -> str:
-        """被取消任务的部分成果打捞——取消前的工具调用与产出仍有价值，不当零结果丢弃。
+        """被取消任务的部分成果打捞（委托 core.task.salvage_partial_task 共用纯函数）。"""
+        return salvage_partial_task(task_obj, reason)
 
-        确定性提取（不用 LLM 补摘要：会编、要钱）：工具调用清单（参数截断，
-        URL 类通常完整保留）+ 最后一段文本输出 + trace 文件路径。"""
-        loop = task_obj._agent_loop
-        calls: list[str] = []
-        last_text = ""
-        for m in list(getattr(loop, "messages", None) or []):
-            if m.get("role") != "assistant":
-                continue
-            for tc in m.get("tool_calls") or []:
-                fn = tc.get("function", {})
-                args = fn.get("arguments", "") or ""
-                if len(args) > 200:
-                    args = args[:200] + "…"
-                calls.append(f"{fn.get('name', '?')} {args}")
-            if m.get("content"):
-                last_text = m["content"]
-
-        lines = [reason + "。"]
-        if calls:
-            shown = calls[-30:]
-            header = f"取消前已执行 {len(calls)} 次工具调用"
-            if len(calls) > len(shown):
-                header += f"（列出最近 {len(shown)} 次）"
-            lines.append(header + "：")
-            lines.extend(f"- {c}" for c in shown)
-        else:
-            lines.append("取消前未完成任何工具调用。")
-        if last_text:
-            if len(last_text) > 500:
-                last_text = last_text[:500] + "…"
-            lines.append(f"最后输出：{last_text}")
-        trace = trace_path_of(task_obj)
-        if trace:
-            lines.append(f"完整现场：{trace}")
-        return "\n".join(lines)
-
-    def _build_sub_registry(self, allowed_tools: list[str] | None) -> ToolRegistry:
+    def _build_sub_registry(self, allowed_tools: list[str] | None, *, read_only: bool = False) -> ToolRegistry:
         visible = filter_tools(self._parent_registry._tools, AgentRole.SUBAGENT)
+        if read_only:
+            visible = {n: t for n, t in visible.items() if n in SUBAGENT_READ_ONLY_TOOLS}
         sub_registry = ToolRegistry()
         for name, tool in visible.items():
             if allowed_tools is not None and name not in allowed_tools:

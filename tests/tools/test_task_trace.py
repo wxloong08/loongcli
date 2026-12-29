@@ -147,3 +147,78 @@ async def test_coordinator_chain_traces_link_up(tmp_path):
     worker_file = tmp_path / f"{worker_meta['task_id']}.json"
     worker_msgs = json.loads(worker_file.read_text(encoding="utf-8"))["messages"]
     assert any("WORKER_DONE" in str(m.get("content", "")) for m in worker_msgs)
+    assert worker_meta["status"] == "completed"
+    assert coord_meta["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_crashed_running_trace_downgraded_to_interrupted_in_new_session(tmp_path):
+    """强杀进程遗留 status=running（或无 status 字段）的历史 trace，在新会话读取时自动降级为 interrupted。"""
+    from loongcli.tools.task_status import TaskStatusTool
+    from loongcli.tools.wait_tasks import WaitTasksTool
+
+    # 模拟旧会话：一个正常完成，一个在 RUNNING 中途进程被强杀（仅落了初始 trace）
+    old_tm = TaskManager(trace_dir=tmp_path)
+    done_task = await old_tm.create_and_run(prompt="已完成调研", agent_loop=_FakeAgent())
+    await asyncio.sleep(0.05)
+
+    started = asyncio.Event()
+
+    class CrashedAgent(_FakeAgent):
+        async def run_stream(self, prompt):
+            self.messages.append({"role": "user", "content": prompt})
+            started.set()
+            await asyncio.sleep(60)
+            yield AgentDone(content="never")
+
+    crashed_task = await old_tm.create_and_run(prompt="强杀中断调研", agent_loop=CrashedAgent())
+    await started.wait()
+
+    # 模拟旧版遗留无 status 字段的 trace 文件
+    legacy_id = "legacy001122"
+    (tmp_path / f"{legacy_id}.json").write_text(
+        json.dumps({
+            "meta": {"session_id": legacy_id, "task_id": legacy_id, "prompt": "旧版无状态任务"},
+            "messages": [{"role": "user", "content": "hi"}],
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    # 清理模拟进程退出（不走 stop()，模拟 taskkill /F 硬杀，磁盘保留 status="running"）
+    crashed_raw = json.loads((tmp_path / f"{crashed_task.id}.json").read_text(encoding="utf-8"))
+    assert crashed_raw["meta"]["status"] == "running"
+    crashed_task._async_task.cancel()
+    try:
+        await crashed_task._async_task
+    except asyncio.CancelledError:
+        pass
+    # 恢复强杀现场（不让当前测试进程内的 cancel 覆盖掉磁盘上的 running 现场）
+    (tmp_path / f"{crashed_task.id}.json").write_text(
+        json.dumps(crashed_raw, ensure_ascii=False), encoding="utf-8"
+    )
+
+    # 新会话：全新 TaskManager（内存 _tasks 为空）
+    new_tm = TaskManager(trace_dir=tmp_path)
+    status_tool = TaskStatusTool(new_tm)
+    wait_tool = WaitTasksTool(new_tm)
+
+    crashed_info = json.loads(await status_tool.execute(crashed_task.id))
+    assert crashed_info["status"] == "interrupted"
+    assert "running" != crashed_info["status"]
+    assert "异常中断" in crashed_info["result"]
+
+    legacy_info = json.loads(await status_tool.execute(legacy_id))
+    assert legacy_info["status"] == "interrupted"
+
+    done_info = json.loads(await status_tool.execute(done_task.id))
+    assert done_info["status"] == "completed"
+    assert done_info["result"] == "done"
+
+    waited = json.loads(await wait_tool.execute([crashed_task.id, done_task.id, "../evil"]))
+    by_id = {r["task_id"]: r for r in waited["results"]}
+    assert by_id[crashed_task.id]["status"] == "interrupted"
+    assert "异常中断" in by_id[crashed_task.id]["result"]
+    assert by_id[done_task.id]["status"] == "completed"
+    assert by_id[done_task.id]["result"] == "done"
+    assert by_id["../evil"]["status"] == "not_found"
+    assert waited["timed_out"] == []

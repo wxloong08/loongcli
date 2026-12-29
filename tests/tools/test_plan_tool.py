@@ -252,43 +252,114 @@ class TestCriteriaGate:
         return store.list_plans()[0].id
 
     @pytest.mark.asyncio
-    async def test_create_rejects_plain_text_steps(self, plan_tool):
+    async def test_create_accepts_plain_text_steps_lightweight(self, plan_tool):
+        """轻量化计划：支持纯字符串步骤且不强制 approach 或 criteria。"""
         tool, store = plan_tool
-        result = await tool.execute(operation="create", approach="背景：测试用方案", title="T", steps=["只有描述"])
-        assert "criteria" in result and "错误" in result
-        assert store.list_plans() == []
+        result = await tool.execute(operation="create", title="T", steps=["分析代码", "修改并验证"])
+        assert "计划已创建" in result
+        plans = store.list_plans()
+        assert len(plans) == 1
+        assert [s.description for s in plans[0].steps] == ["分析代码", "修改并验证"]
+        assert plans[0].approach == ""
+        assert plans[0].steps[0].criteria == []
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("criteria", [[], ["  "], ["a", "b", "c", "d", "e", "f"]])
-    async def test_create_requires_1_to_5_criteria(self, plan_tool, criteria):
+    async def test_create_criteria_optional_max_five(self, plan_tool):
         tool, store = plan_tool
-        result = await tool.execute(operation="create", approach="背景：测试用方案", title="T",
-                                    steps=[{"description": "d", "criteria": criteria}])
-        assert "1-5 条 criteria" in result
-        assert store.list_plans() == []
+        ok = await tool.execute(operation="create", title="T", steps=[{"description": "d", "criteria": []}])
+        assert "计划已创建" in ok
+        too_many = await tool.execute(
+            operation="create", title="T2",
+            steps=[{"description": "d", "criteria": ["a", "b", "c", "d", "e", "f"]}],
+        )
+        assert "最多 5 条" in too_many and too_many.startswith("错误：")
 
     @pytest.mark.asyncio
     async def test_invalid_create_keeps_previous_draft(self, plan_tool):
         """新计划不合格时不能先把旧草稿删了。"""
         tool, store = plan_tool
         await tool.execute(operation="create", approach="背景：测试用方案", title="A", steps=_s("s1"))
-        await tool.execute(operation="create", approach="背景：测试用方案", title="B", steps=["无判据"])
+        await tool.execute(operation="create", approach="背景：测试用方案", title="B", steps=[{"description": ""}])
         assert [p.title for p in store.list_plans()] == ["A"]
 
     @pytest.mark.asyncio
-    async def test_complete_step_without_evidence_rejected(self, plan_tool):
+    async def test_complete_step_without_evidence_allowed_and_optional_evidence_saved(self, plan_tool):
+        """轻量化计划：标 completed 不强迫提交 JSON evidence；传了则照常保存。"""
         tool, store = plan_tool
         pid = await self._plan(tool, store, [
             {"description": "录音落盘", "criteria": ["WAV 头长度一致", "界面线程不写盘"]},
         ])
         result = await tool.execute(operation="update_step", plan_id=pid, step=1,
                                     step_status="completed", evidence=_ev("test_wav 通过"))
-        assert "未标完成" in result
-        assert "界面线程不写盘" in result          # 列出缺的那条
-        assert "WAV 头长度一致" not in result       # 已交证据的不再列
+        assert "步骤 1 已更新 → completed" in result
         step = store.load(pid).steps[0]
-        assert step.status == "pending"             # 状态没变
-        assert step.evidence == ["test_wav 通过", ""]  # 已交证据保存了
+        assert step.status == "completed"
+        assert step.evidence == ["test_wav 通过", ""]
+
+    @pytest.mark.asyncio
+    async def test_update_plan_in_place_during_planning(self, plan_tool):
+        """原位修订计划：保留 plan_id；同名步骤自动保留既有 status / output / criteria（含已有证据）。"""
+        tool, store = plan_tool
+        await tool.execute(
+            operation="create",
+            title="初版",
+            steps=[
+                {"description": "步骤1", "criteria": ["c1"]},
+                {"description": "步骤2", "criteria": ["c2"]},
+            ],
+        )
+        pid = store.list_plans()[0].id
+        await tool.execute(
+            operation="update_step",
+            plan_id=pid,
+            step=1,
+            step_status="completed",
+            step_output="已完成调研",
+            evidence=[{"criterion": 1, "text": "grep ok"}],
+        )
+
+        res = await tool.execute(
+            operation="update",
+            plan_id=pid,
+            title="修订版",
+            approach="补充取舍：走最小 diff",
+            steps=["步骤1", "步骤2（补充测试）", "步骤3（提交）"],
+        )
+        assert f"计划 {pid} 已更新" in res
+        reloaded = store.load(pid)
+        assert reloaded.title == "修订版"
+        assert reloaded.approach == "补充取舍：走最小 diff"
+        assert len(reloaded.steps) == 3
+        assert reloaded.steps[0].status == "completed"
+        assert reloaded.steps[0].output == "已完成调研"
+        assert reloaded.steps[0].criteria == ["c1"]
+        assert reloaded.steps[0].evidence == ["grep ok"]
+        assert reloaded.steps[1].status == "pending"
+        assert len(store.list_plans()) == 1
+
+    @pytest.mark.asyncio
+    async def test_update_step_can_revise_description_and_criteria(self, plan_tool):
+        """update_step 支持顺带微调单步 description / criteria，无需整份计划推倒重建。"""
+        tool, store = plan_tool
+        pid = await self._plan(tool, store, ["旧描述"])
+        res = await tool.execute(
+            operation="update_step",
+            plan_id=pid,
+            step=1,
+            step_status="in_progress",
+            description="新描述（细化到具体函数）",
+            criteria=["单测全绿", "无新告警"],
+        )
+        assert "步骤 1 已更新 → in_progress" in res
+        step = store.load(pid).steps[0]
+        assert step.description == "新描述（细化到具体函数）"
+        assert step.criteria == ["单测全绿", "无新告警"]
+        assert step.evidence == ["", ""]
+
+        # 空 description 应被明确拒绝且不破坏原描述
+        bad = await tool.execute(operation="update_step", plan_id=pid, step=1, description="   ")
+        assert bad.startswith("错误：")
+        assert store.load(pid).steps[0].description == "新描述（细化到具体函数）"
 
     @pytest.mark.asyncio
     async def test_evidence_can_be_given_incrementally(self, plan_tool):
@@ -395,11 +466,12 @@ _APPROACH = "## 背景与范围\n只做 Windows 第一版。\n## 关键决定\n-
 
 
 @pytest.mark.asyncio
-async def test_create_requires_approach(plan_tool):
+async def test_create_approach_is_optional(plan_tool):
     tool, store = plan_tool
     result = await tool.execute(operation="create", title="T", steps=_s("A"))
-    assert "需要 approach" in result
-    assert store.list_plans() == []          # 没建成，不留半个计划
+    assert "计划已创建" in result
+    assert len(store.list_plans()) == 1
+    assert store.list_plans()[0].approach == ""
 
 
 @pytest.mark.asyncio
@@ -522,8 +594,8 @@ async def test_all_plan_rejections_and_errors_have_error_prefix(plan_tool):
 
     results = [
         await tool.execute(operation="unknown_op"),
+        await tool.execute(operation="update", plan_id=pid),
         await tool.execute(operation="update_step", plan_id="nope", step=1),
-        await tool.execute(operation="update_step", plan_id=pid, step=1, step_status="completed"),
         await tool.execute(operation="update_step", plan_id=pid, step=1, step_status="skipped"),
         await tool.execute(operation="get", plan_id="nope"),
         await tool.execute(operation="complete", plan_id="nope"),
@@ -531,3 +603,62 @@ async def test_all_plan_rejections_and_errors_have_error_prefix(plan_tool):
     ]
     for r in results:
         assert r.startswith("错误："), r
+
+
+# ── 2026-12-26 规划期 draft 隔离与禁未批先打卡回归 ──
+
+
+@pytest.mark.asyncio
+async def test_plan_mode_creates_draft_allows_update_and_blocks_step_progress(tmp_path):
+    """规划模式下 create 产出 draft（连建自动覆盖未动工 draft）、允许 update 修订、严禁 update_step 推进状态。"""
+    from types import SimpleNamespace
+
+    store = PlanStore(base_dir=tmp_path / "plans")
+    tool = PlanTool(store)
+    fake_agent = SimpleNamespace(plan_mode=True, _active_plan_id=None)
+    tool.bind_agent(fake_agent)
+
+    r1 = await tool.execute(operation="create", title="初稿", steps=["第一版步骤"])
+    first_id = store.list_plans()[0].id
+    assert store.load(first_id).status == "draft"
+    assert "计划已创建" in r1
+
+    # 规划期二次 create 自动覆盖上一份未动工 draft
+    r2 = await tool.execute(operation="create", title="二稿", steps=["步骤1", "步骤2"])
+    assert "已覆盖未动工草稿" in r2
+    assert store.load(first_id) is None
+    draft = store.list_plans()[0]
+    assert draft.status == "draft"
+
+    # 允许用 update 原位修订 draft
+    upd = await tool.execute(
+        operation="update",
+        plan_id=draft.id,
+        approach="先验证再修改",
+        steps=["步骤1（细化）", "步骤2"],
+    )
+    assert f"计划 {draft.id} 已更新" in upd
+    assert store.load(draft.id).steps[0].description == "步骤1（细化）"
+
+    # 规划期禁止推进步骤状态（in_progress / completed / skipped 全拦）
+    for forbidden in ("in_progress", "completed", "skipped"):
+        err = await tool.execute(
+            operation="update_step",
+            plan_id=draft.id,
+            step=1,
+            step_status=forbidden,
+            step_output="理由",
+        )
+        assert err == (
+            "错误：计划尚未批准执行，规划阶段不能推进步骤状态；"
+            "如需调整步骤描述或判据请用 plan(operation='update')，"
+            "待 exit_plan_mode 获批后再更新执行进度。"
+        )
+    assert [s.status for s in store.load(draft.id).steps] == ["pending", "pending"]
+
+    # 即使 agent 已退出 plan_mode，只要磁盘计划仍是未获批的 draft，依然禁止打卡
+    fake_agent.plan_mode = False
+    err_still_draft = await tool.execute(
+        operation="update_step", plan_id=draft.id, step=1, step_status="completed",
+    )
+    assert err_still_draft.startswith("错误：计划尚未批准执行")

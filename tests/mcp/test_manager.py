@@ -636,3 +636,145 @@ def test_tools_params_tolerates_null_and_boolean_schemas():
         tm = MagicMock(); tm.name = "t"; tm.description = ""; tm.inputSchema = schema
         mt = MCPTool("s", tm, MagicMock())
         assert isinstance(MCPManager._tools_params(mt), list)
+
+
+@pytest.mark.asyncio
+async def test_stdio_server_stderr_isolated_into_logfile(tmp_path, monkeypatch, capfd):
+    """stdio MCP 子进程 stderr 重定向到独立日志文件而非继承主进程控制台 stderr，且断开后句柄正常关闭。"""
+    import sys
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    server_script = tmp_path / "noisy_mcp.py"
+    server_script.write_text(
+        "import json, sys\n"
+        "sys.stderr.write('NOISY_MCP_STDERR_LINE\\n'); sys.stderr.flush()\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    mid, method = msg.get('id'), msg.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        resp = {'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'t','version':'1'}}}\n"
+        "        sys.stdout.write(json.dumps(resp)+'\\n'); sys.stdout.flush()\n"
+        "    elif method == 'tools/list':\n"
+        "        resp = {'jsonrpc':'2.0','id':mid,'result':{'tools':[]}}\n"
+        "        sys.stdout.write(json.dumps(resp)+'\\n'); sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+
+    mgr = MCPManager(servers={"noisy": {"command": sys.executable, "args": ["-u", str(server_script)]}})
+    await mgr.connect_all()
+    await mgr.disconnect_all()
+
+    captured = capfd.readouterr()
+    assert "NOISY_MCP_STDERR_LINE" not in captured.err
+    err_log = tmp_path / ".loongcli" / "logs" / "mcp-noisy.err.log"
+    assert err_log.is_file()
+    assert "NOISY_MCP_STDERR_LINE" in err_log.read_text(encoding="utf-8")
+
+
+# ── 2026-12-28 跨层审计批次 3：每 Server 专职后台 owner Task 根除跨协程 AnyIO CancelScope 注入 ──
+
+
+@pytest.mark.asyncio
+async def test_cross_task_reconnect_with_real_anyio_taskgroup_never_cancels_main_task():
+    """复现跨协程重连炸弹：Task-Warmup 建连 -> 存活的 Task-Main 首次重连 -> Task-Sub 二次重连 & 非 LIFO 关闭；
+    底层使用真实 anyio.create_task_group() 时，Task-Main 绝不被注入 CancelledError，且进出恒在同一 owner Task。"""
+    import anyio
+    from mcp import types
+
+    enter_exit_tasks: list[tuple[asyncio.Task | None, asyncio.Task | None]] = []
+    exit_errors: list[BaseException] = []
+
+    class AnyIOTransport:
+        def __init__(self):
+            self._tg = None
+            self._entered_task = None
+
+        async def __aenter__(self):
+            self._entered_task = asyncio.current_task()
+            self._tg = anyio.create_task_group()
+            await self._tg.__aenter__()
+            return (MagicMock(), MagicMock())
+
+        async def __aexit__(self, exc_type, exc, tb):
+            exited_task = asyncio.current_task()
+            enter_exit_tasks.append((self._entered_task, exited_task))
+            try:
+                self._tg.cancel_scope.cancel()
+                return await self._tg.__aexit__(exc_type, exc, tb)
+            except BaseException as e:
+                exit_errors.append(e)
+                raise
+
+    class AnyIOClientSession:
+        def __init__(self, r, w):
+            self._tg = None
+            self._entered_task = None
+
+        async def __aenter__(self):
+            self._entered_task = asyncio.current_task()
+            self._tg = anyio.create_task_group()
+            await self._tg.__aenter__()
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            exited_task = asyncio.current_task()
+            enter_exit_tasks.append((self._entered_task, exited_task))
+            try:
+                self._tg.cancel_scope.cancel()
+                return await self._tg.__aexit__(exc_type, exc, tb)
+            except BaseException as e:
+                exit_errors.append(e)
+                raise
+
+        async def initialize(self):
+            return MagicMock(instructions=None)
+
+        async def list_tools(self):
+            t = MagicMock(spec=types.Tool)
+            t.name = "ping"
+            t.description = "ping"
+            t.inputSchema = {"type": "object", "properties": {}}
+            return MagicMock(tools=[t])
+
+    with (
+        patch("loongcli.mcp.manager.stdio_client", side_effect=lambda *a, **kw: AnyIOTransport()),
+        patch("loongcli.mcp.manager.ClientSession", side_effect=AnyIOClientSession),
+    ):
+        mgr = MCPManager(servers={
+            "srv_a": {"command": "dummy_a"},
+            "srv_b": {"command": "dummy_b"},
+        })
+
+        # 1. Task-Warmup 预热建连
+        await asyncio.create_task(mgr.connect_all())
+
+        main_survived = False
+        main_ready = asyncio.Event()
+        allow_main_continue = asyncio.Event()
+
+        async def main_loop():
+            nonlocal main_survived
+            # 2. Task-Main 触发 srv_a 与 srv_b 重连（旧实现在此把 CancelScope 挂在 Task-Main 上）
+            await mgr.reconnect_server("srv_a")
+            await mgr.reconnect_server("srv_b")
+            main_ready.set()
+            await allow_main_continue.wait()
+            # 若被旧实现跨协程 cancel，此处 await 会立即炸出 CancelledError
+            await asyncio.sleep(0.02)
+            main_survived = True
+
+        t_main = asyncio.create_task(main_loop())
+        await main_ready.wait()
+
+        # 3. 并发子代理 Task-Sub 以非 LIFO 顺序触发 srv_a 重连
+        await asyncio.create_task(mgr.reconnect_server("srv_a"))
+
+        allow_main_continue.set()
+        await t_main
+        await mgr.disconnect_all()
+
+    assert main_survived is True
+    assert exit_errors == []
+    assert enter_exit_tasks and all(ent is ext and ent is not None for ent, ext in enter_exit_tasks)

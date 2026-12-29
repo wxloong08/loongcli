@@ -6,8 +6,9 @@ import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 from pathlib import Path
 
-from loongcli.core.agent import AgentLoop, PLAN_MODE_TOOLS, PLAN_MODE_SYSTEM_INJECTION, ACTIVE_PLAN_INJECTION_TEMPLATE
+from loongcli.core.agent import AgentLoop, PLAN_MODE_TOOLS
 from loongcli.core.events import PlanApproval
+from loongcli.core.messages import PLAN_MODE_REMINDER, PLAN_EXIT_REMINDER
 from loongcli.tools.enter_plan_mode import EnterPlanModeTool
 from loongcli.tools.exit_plan_mode import ExitPlanModeTool
 from loongcli.tools.routing import AgentRole, SUBAGENT_BLACKLIST
@@ -177,6 +178,27 @@ class TestAgentPlanState:
         assert not agent.plan_mode
         assert agent._active_plan_id is None
 
+    def test_manual_exit_preserves_existing_active_plan_id(self):
+        """手动切出规划模式（plan_id=None）不得冲掉已批准的活跃计划 ID；新计划获批时正常替换。"""
+        agent = _make_agent()
+        agent.enter_plan_mode()
+        agent.exit_plan_mode(plan_id="plan-approved-1")
+        assert agent._active_plan_id == "plan-approved-1"
+        assert agent._plan_exit_notice_pending is False
+
+        # 执行中途再按 Shift+Tab / /plan 进出规划模式：保留既有活跃计划
+        agent.enter_plan_mode()
+        agent.exit_plan_mode()
+        assert not agent.plan_mode
+        assert agent._active_plan_id == "plan-approved-1"
+        assert agent._plan_exit_notice_pending is True
+
+        # 新计划审批通过：更新为新 plan_id
+        agent.enter_plan_mode()
+        agent.exit_plan_mode(plan_id="plan-approved-2")
+        assert agent._active_plan_id == "plan-approved-2"
+        assert agent._plan_exit_notice_pending is False
+
 
 # ── Tool Filtering ────────────────────────────────────────────────
 
@@ -186,6 +208,11 @@ class TestPlanModeToolFiltering:
     def test_plan_mode_tools_constant(self):
         assert "read_file" in PLAN_MODE_TOOLS
         assert "shell" in PLAN_MODE_TOOLS          # 只读：执行层按白名单拦（2026-11-19 替代 glob/grep/lsp_*）
+        assert "skill" in PLAN_MODE_TOOLS
+        assert "web_search" in PLAN_MODE_TOOLS
+        assert "web_fetch" in PLAN_MODE_TOOLS
+        assert "delegate" in PLAN_MODE_TOOLS
+        assert "batch_delegate" in PLAN_MODE_TOOLS
         assert "plan" in PLAN_MODE_TOOLS
         assert "exit_plan_mode" in PLAN_MODE_TOOLS
         assert "write_file" not in PLAN_MODE_TOOLS
@@ -212,15 +239,14 @@ class TestPlanModeToolFiltering:
 
 
 class TestPlanPromptInjection:
+    """保前缀 KV 缓存：进出规划模式与活跃计划推进绝不改写 messages[0]。"""
 
-    def test_plan_mode_injection(self):
+    def test_plan_mode_does_not_mutate_system_prompt(self):
         agent = _make_agent()
         agent.enter_plan_mode()
-        injection = agent._build_plan_injection()
-        assert "规划模式" in injection
-        assert "read_file" in injection
+        assert agent._build_plan_injection() == ""
 
-    def test_active_plan_injection(self, tmp_path):
+    def test_active_plan_does_not_mutate_system_prompt(self, tmp_path):
         agent = _make_agent()
         store = PlanStore(base_dir=tmp_path / "plans")
         plan = Plan(title="My Plan", steps=[
@@ -230,66 +256,20 @@ class TestPlanPromptInjection:
 
         agent.plan_store = store
         agent._active_plan_id = plan.id
-
-        injection = agent._build_plan_injection()
-        # 注入只带恒定信息（计划 id + 去哪儿看），刻意不带 format_summary()——
-        # 它在 messages[0]，随进度改写会废掉整个前缀缓存。全貌走 update_step 返回值。
-        assert plan.id in injection
-        assert "update_step" in injection
-        assert "plan get" in injection
-        assert "do thing" not in injection
+        assert agent._build_plan_injection() == ""
 
     def test_no_injection_normal_mode(self):
         agent = _make_agent()
         injection = agent._build_plan_injection()
         assert injection == ""
 
-    def test_rebuild_includes_plan_injection(self):
-        builder_called = []
-
-        def mock_builder():
-            builder_called.append(1)
-            return "base prompt"
-
+    def test_rebuild_keeps_base_prompt_unchanged_in_plan_mode(self):
         agent = _make_agent()
-        agent._system_prompt_builder = mock_builder
+        agent._system_prompt_builder = lambda: "base prompt"
         agent.enter_plan_mode()
         agent._rebuild_system_prompt()
 
-        content = agent.messages[0]["content"]
-        assert "base prompt" in content
-        assert "规划模式" in content
-
-    def test_goal_injection_set_and_clear(self):
-        """/goal 执行期目标原话 + 审计规则常驻系统提示（系统消息不参与 compact，目标不会丢）；结束后撤掉。"""
-        agent = _make_agent()
-        agent._system_prompt_builder = lambda: "base prompt"
-        agent.set_goal("实施 P1 和 P2，P2 做完就停", "plan123")
-        content = agent.messages[0]["content"]
-        assert "实施 P1 和 P2，P2 做完就停" in content
-        assert "plan123" in content
-        assert "局部验证通过不等于目标完成" in content
-        assert agent._active_plan_id == "plan123"
-
-        agent.clear_goal()
-        content = agent.messages[0]["content"]
-        assert "实施 P1 和 P2" not in content
-        assert agent._active_plan_id is None
-
-    def test_goal_injection_has_no_progress(self, tmp_path):
-        """目标注入期间恒定：不带步骤进度，否则每完成一步改写 messages[0]、废掉前缀缓存。"""
-        agent = _make_agent()
-        store = PlanStore(base_dir=tmp_path / "plans")
-        plan = Plan(title="T", steps=[PlanStep(index=0, description="do thing", criteria=["c"])])
-        store.save(plan)
-        agent.plan_store = store
-        agent._system_prompt_builder = lambda: "base"
-        agent.set_goal("目标", plan.id)
-        before = agent._build_plan_injection()
-        plan.steps[0].status = "completed"
-        store.save(plan)
-        assert agent._build_plan_injection() == before
-        assert "do thing" not in before
+        assert agent.messages[0]["content"] == "base prompt"
 
 
 # ── Routing Blacklist ─────────────────────────────────────────────
@@ -326,7 +306,7 @@ class TestPlanApprovalEvent:
 class TestPlanCommand:
 
     @pytest.mark.asyncio
-    async def test_no_args_shows_usage(self):
+    async def test_no_args_toggles_enter_plan_mode(self):
         from loongcli.tui.commands import PlanCommand, CommandContext
         from rich.console import Console
         from io import StringIO
@@ -337,15 +317,19 @@ class TestPlanCommand:
         agent._active_plan_id = None
         agent.plan_store = None
         tui = MagicMock()
+        tui._bar = None
+        tui._handle_agent_response = AsyncMock()
         ctx = CommandContext(console=console, agent=agent, memory=None, registry=MagicMock(), tui=tui)
 
         cmd = PlanCommand()
         await cmd.run([], ctx)
+        agent.enter_plan_mode.assert_called_once()
+        tui._handle_agent_response.assert_not_called()
         output = console.file.getvalue()
-        assert "用法" in output
+        assert "已进入规划模式" in output
 
     @pytest.mark.asyncio
-    async def test_no_args_in_plan_mode(self):
+    async def test_no_args_in_plan_mode_toggles_exit(self):
         from loongcli.tui.commands import PlanCommand, CommandContext
         from rich.console import Console
         from io import StringIO
@@ -354,12 +338,56 @@ class TestPlanCommand:
         agent = MagicMock()
         agent.plan_mode = True
         tui = MagicMock()
+        tui._bar = None
+        tui._handle_agent_response = AsyncMock()
         ctx = CommandContext(console=console, agent=agent, memory=None, registry=MagicMock(), tui=tui)
 
         cmd = PlanCommand()
         await cmd.run([], ctx)
+        agent.exit_plan_mode.assert_called_once()
+        tui._handle_agent_response.assert_not_called()
         output = console.file.getvalue()
-        assert "规划模式" in output
+        assert "已退出规划模式" in output
+
+    @pytest.mark.asyncio
+    async def test_off_exits_plan_mode_without_sending_task(self):
+        from loongcli.tui.commands import PlanCommand, CommandContext
+        from rich.console import Console
+        from io import StringIO
+
+        console = Console(file=StringIO(), force_terminal=True)
+        agent = MagicMock()
+        agent.plan_mode = True
+        tui = MagicMock()
+        tui._bar = None
+        tui._handle_agent_response = AsyncMock()
+        ctx = CommandContext(console=console, agent=agent, memory=None, registry=MagicMock(), tui=tui)
+
+        cmd = PlanCommand()
+        await cmd.run(["off"], ctx)
+        agent.exit_plan_mode.assert_called_once()
+        tui._handle_agent_response.assert_not_called()
+        assert "已退出规划模式" in console.file.getvalue()
+
+    @pytest.mark.asyncio
+    async def test_off_when_not_in_plan_mode_does_not_send_task(self):
+        from loongcli.tui.commands import PlanCommand, CommandContext
+        from rich.console import Console
+        from io import StringIO
+
+        console = Console(file=StringIO(), force_terminal=True)
+        agent = MagicMock()
+        agent.plan_mode = False
+        tui = MagicMock()
+        tui._bar = None
+        tui._handle_agent_response = AsyncMock()
+        ctx = CommandContext(console=console, agent=agent, memory=None, registry=MagicMock(), tui=tui)
+
+        cmd = PlanCommand()
+        await cmd.run(["off"], ctx)
+        agent.enter_plan_mode.assert_not_called()
+        tui._handle_agent_response.assert_not_called()
+        assert "未处于规划模式" in console.file.getvalue()
 
     @pytest.mark.asyncio
     async def test_with_args_enters_plan_mode(self):
@@ -373,6 +401,7 @@ class TestPlanCommand:
         agent._active_plan_id = None
         agent.plan_store = None
         tui = MagicMock()
+        tui._bar = None
         tui._handle_agent_response = AsyncMock()
         ctx = CommandContext(console=console, agent=agent, memory=None, registry=MagicMock(), tui=tui)
 
@@ -383,28 +412,6 @@ class TestPlanCommand:
         tui._handle_agent_response.assert_called_once()
         call_args = tui._handle_agent_response.call_args
         assert "refactor auth" in call_args[0][1]
-
-    @pytest.mark.asyncio
-    async def test_no_args_shows_active_plan(self):
-        from loongcli.tui.commands import PlanCommand, CommandContext
-        from rich.console import Console
-        from io import StringIO
-
-        console = Console(file=StringIO(), force_terminal=True)
-        agent = MagicMock()
-        agent.plan_mode = False
-        agent._active_plan_id = "abc123"
-        mock_plan = MagicMock()
-        mock_plan.format_summary.return_value = "**Test Plan** (0/1 完成)\n  ○ 0. step one"
-        agent.plan_store = MagicMock()
-        agent.plan_store.load.return_value = mock_plan
-        tui = MagicMock()
-        ctx = CommandContext(console=console, agent=agent, memory=None, registry=MagicMock(), tui=tui)
-
-        cmd = PlanCommand()
-        await cmd.run([], ctx)
-        output = console.file.getvalue()
-        assert "活跃计划" in output
 
 
 # ── 活跃计划注入的前缀稳定性 ───────────────────────
@@ -435,16 +442,15 @@ class TestActivePlanInjectionCacheStability:
         agent.plan_store = store
         agent._active_plan_id = plan.id
 
-        before = agent._build_plan_injection()
-        assert plan.id in before
+        before = agent.messages[0]["content"]
+        assert agent._build_plan_injection() == ""
 
         tool = PlanTool(store)
         asyncio.run(tool.execute(operation="update_step", plan_id=plan.id,
                                  step=1, step_status="completed"))
 
-        after = agent._build_plan_injection()
-        assert after == before, "计划推进后活跃计划注入必须字节不变"
-        assert "step 0" not in after, "注入不得携带步骤全文（那会随进度变化）"
+        assert agent._build_plan_injection() == ""
+        assert agent.messages[0]["content"] == before, "计划推进后 messages[0] 必须字节不变"
 
     def test_update_step_result_carries_full_plan(self, tmp_path):
         """全貌改走工具返回值——落在对话尾部，走缓存，零额外代价。"""
@@ -459,18 +465,14 @@ class TestActivePlanInjectionCacheStability:
         assert "1/3" in result
 
 
-def test_plan_mode_injection_design_guidance():
-    # 第 23.2 项：方案四块；调研深度随任务（删掉一刀切的「一两次调用足矣」）；判据查内容不查格式
-    for word in ("approach", "背景与范围", "放弃了什么", "需要用户拍板", "说出理由", "查内容不查格式", "章节数"):
-        assert word in PLAN_MODE_SYSTEM_INJECTION, word
-    assert "简单任务一两次调用足矣" not in PLAN_MODE_SYSTEM_INJECTION
+def test_plan_mode_tail_reminders_replace_dead_system_injection():
+    """规划模式改走消息尾注（PLAN_MODE_REMINDER / PLAN_EXIT_REMINDER），不再在 agent.py 保留死常量注入。"""
+    import loongcli.core.agent as agent_mod
 
-
-def test_wrap_up_gives_next_steps():
-    # 第 23.4 项：收尾给 1-2 条下一步建议（用户：Manus 做完一步会引导下一步做什么）
-    from loongcli.core.agent import GOAL_INJECTION_TEMPLATE
-    assert "下一步建议" in GOAL_INJECTION_TEMPLATE and "不是核对表" in GOAL_INJECTION_TEMPLATE
-    assert "下一步建议" in ACTIVE_PLAN_INJECTION_TEMPLATE
+    assert not hasattr(agent_mod, "PLAN_MODE_SYSTEM_INJECTION")
+    assert not hasattr(agent_mod, "ACTIVE_PLAN_INJECTION_TEMPLATE")
+    assert "exit_plan_mode" in PLAN_MODE_REMINDER
+    assert "已退出规划模式" in PLAN_EXIT_REMINDER
 
 
 # ── 2026-12-20 安全与审批回归（#19, #21, #22, #23） ──
@@ -478,11 +480,14 @@ def test_wrap_up_gives_next_steps():
 
 @pytest.mark.asyncio
 async def test_enter_plan_mode_mid_turn_recomputes_turn_tools_and_blocks_writes():
-    """#19：回合中途进入规划模式必须立即重算 _turn_tools 与 _turn_tool_names，封死当轮写工具。"""
+    """#19 + 第三刀改造 A：回合中途进入规划模式立即收紧执行层 _turn_tool_names 封死写工具，
+    同时保持发往模型的 _turn_tools 与 messages[0] 原样不变以保住 KV 缓存。"""
     agent = _make_agent()
     epm = EnterPlanModeTool()
     epm.bind_agent(agent)
     agent._prepare_turn_tools(False, None)
+    before_schemas = list(agent._turn_tools or [])
+    before_sys = agent.messages[0]["content"]
     assert "write_file" in agent._turn_tool_names
     assert "edit_file" in agent._turn_tool_names
 
@@ -490,8 +495,8 @@ async def test_enter_plan_mode_mid_turn_recomputes_turn_tools_and_blocks_writes(
     assert agent.plan_mode is True
     assert "write_file" not in agent._turn_tool_names
     assert "edit_file" not in agent._turn_tool_names
-    turn_schema_names = {s["function"]["name"] for s in (agent._turn_tools or [])}
-    assert "write_file" not in turn_schema_names
+    assert agent._turn_tools == before_schemas
+    assert agent.messages[0]["content"] == before_sys
     # #23：文案不再推荐已移除的 glob / grep
     assert "glob" not in msg and "grep" not in msg
 
@@ -523,3 +528,194 @@ async def test_exit_plan_mode_includes_approach_and_requires_active_status(tmp_p
         store.save(plan)
         err = await tool.execute(plan_id=plan.id)
         assert err.startswith("错误：") and closed_status in err
+
+
+# ── 2026-12-26 纯调研出口、draft 审批升级、MCP 注解防线与前置硬闸不扣配额 ──
+
+
+@pytest.mark.asyncio
+async def test_pure_research_exit_clause_and_no_hardcoded_web_tools():
+    """规划期三处提示统一去掉写死的 web_search/web_fetch，并明确纯调研免建计划直接输出结论。"""
+    from loongcli.core.events import ToolCallResult
+    from tests.core.test_agent import _make_text_chunks, _make_tool_call_chunks
+
+    assert "web_search" not in PLAN_MODE_REMINDER and "web_fetch" not in PLAN_MODE_REMINDER
+    assert "不要创建 plan，也不要调用 `exit_plan_mode`" in PLAN_MODE_REMINDER
+
+    agent = _make_agent()
+    epm = EnterPlanModeTool()
+    epm.bind_agent(agent)
+    enter_msg = await epm.execute()
+    assert "web_search" not in enter_msg and "web_fetch" not in enter_msg
+    assert "不要创建 plan，也不要调用 `exit_plan_mode`" in enter_msg
+
+    script = [
+        _make_tool_call_chunks("c_w", "write_file", {"path": "a.py", "content": "x"}),
+        _make_text_chunks(["仅做只读汇报"]),
+    ]
+
+    async def fake_stream(**kw):
+        for c in script.pop(0):
+            yield c
+
+    agent.llm.chat_stream = fake_stream
+    results = [ev.result async for ev in agent.run_stream("看看代码") if isinstance(ev, ToolCallResult)]
+    assert results and "web_search" not in results[0] and "web_fetch" not in results[0]
+    assert "不要创建 plan" in results[0]
+
+
+@pytest.mark.asyncio
+async def test_approve_promotes_draft_to_active_and_pre_gates_do_not_consume_budget(tmp_path):
+    """exit_plan_mode 接受 draft 提交并在批准后将其升级为 active；前置硬闸拦截不消耗 _tool_call_count；max_tool_calls<=0 安全拦截。"""
+    from loongcli.core.events import ToolCallResult
+    from loongcli.tools.base import Tool
+    from loongcli.tools.plan_tool import PlanTool
+    from tests.core.test_agent import _make_text_chunks, _make_tool_call_chunks
+
+    store = PlanStore(base_dir=tmp_path / "plans")
+    plan_tool = PlanTool(store)
+    exit_tool = ExitPlanModeTool()
+    exit_tool.bind_plan_store(store)
+
+    class _StrictEcho(Tool):
+        name = "read_file"
+        description = "read"
+        parameters = {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        }
+
+        async def execute(self, path: str) -> str:
+            return f"read:{path}"
+
+    class _WriteTool(Tool):
+        name = "write_file"
+        description = "write"
+        parameters = {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"],
+        }
+
+        async def execute(self, path: str, content: str) -> str:
+            return "成功写入"
+
+    class _ShellTool(Tool):
+        name = "shell"
+        description = "shell"
+        parameters = {
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+        }
+
+        async def execute(self, command: str) -> str:
+            return "ran"
+
+    reg = ToolRegistry()
+    for t in (_StrictEcho(), _WriteTool(), _ShellTool(), plan_tool, exit_tool):
+        reg.register(t)
+
+    llm = MagicMock()
+    llm.model = "deepseek-flash"
+    script = [
+        # 3 次前置硬闸拦截（写工具拦截、非只读 shell 拦截、schema 参数错误）：均不应消耗预算
+        _make_tool_call_chunks("g1", "write_file", {"path": "a.py", "content": "x"}),
+        _make_tool_call_chunks("g2", "shell", {"command": "echo x > out.txt"}),
+        _make_tool_call_chunks("g3", "read_file", {"path": 123}),
+        _make_text_chunks(["前置拦截测试完成"]),
+    ]
+
+    async def fake_stream(**kw):
+        for c in script.pop(0):
+            yield c
+
+    llm.chat_stream = fake_stream
+    agent = AgentLoop(
+        llm=llm,
+        tool_registry=reg,
+        permission_checker=PermissionChecker(PermissionMode.SKIP),
+        system_prompt="sys",
+        max_tool_calls=5,
+    )
+    agent.plan_store = store
+    plan_tool.bind_agent(agent)
+    exit_tool.bind_agent(agent)
+    agent.enter_plan_mode()
+
+    async for _ in agent.run_stream("先试硬闸"):
+        pass
+    assert agent.turn_tool_calls == 0
+
+    # 创建 draft → 提交 exit_plan_mode → 用户批准 → 磁盘状态由 draft 变为 active
+    await plan_tool.execute(operation="create", title="升级测试", steps=["步骤1"])
+    draft_id = store.list_plans()[0].id
+    assert store.load(draft_id).status == "draft"
+
+    script.extend([
+        _make_tool_call_chunks("e1", "exit_plan_mode", {"plan_id": draft_id}),
+        _make_text_chunks(["已批准进入执行"]),
+    ])
+    async for ev in agent.run_stream("提交草稿"):
+        if isinstance(ev, PlanApproval):
+            ev.future.set_result("approve")
+
+    assert agent.plan_mode is False
+    assert agent._active_plan_id == draft_id
+    assert store.load(draft_id).status == "active"
+
+    # 边界：max_tool_calls=0 时工具绝不执行
+    agent_zero = AgentLoop(
+        llm=llm,
+        tool_registry=reg,
+        permission_checker=PermissionChecker(PermissionMode.SKIP),
+        system_prompt="sys",
+        max_tool_calls=0,
+    )
+    script.extend([
+        _make_tool_call_chunks("z1", "read_file", {"path": "README.md"}),
+    ])
+    zero_results = [ev.result async for ev in agent_zero.run_stream("零配额") if isinstance(ev, ToolCallResult)]
+    assert zero_results and "上限" in zero_results[0]
+    assert agent_zero.turn_tool_calls == 0
+
+
+def test_mcp_annotations_exclude_destructive_or_non_readonly_in_plan_mode():
+    """MCP 规划期零误伤防线：仅显式 destructiveHint=True 或 readOnlyHint=False 在规划期排除；未声明注解默认放行。"""
+    from types import SimpleNamespace
+    from loongcli.mcp.manager import MCPTool
+
+    def _make_mcp(name: str, annotations):
+        raw = MagicMock()
+        raw.name = name
+        raw.description = name
+        raw.inputSchema = {"type": "object", "properties": {}}
+        raw.annotations = annotations
+        return MCPTool("srv", raw, MagicMock())
+
+    t_unannotated = _make_mcp("searxng_search", None)
+    t_readonly = _make_mcp("list_items", SimpleNamespace(readOnlyHint=True, destructiveHint=False))
+    t_destructive = _make_mcp("drop_db", SimpleNamespace(destructiveHint=True))
+    t_writable = _make_mcp("post_tweet", SimpleNamespace(readOnlyHint=False))
+
+    assert t_unannotated.is_read_only_incompatible is False
+    assert t_readonly.is_read_only_incompatible is False
+    assert t_destructive.is_read_only_incompatible is True
+    assert t_writable.is_read_only_incompatible is True
+
+    agent = _make_agent()
+    for t in (t_unannotated, t_readonly, t_destructive, t_writable):
+        agent.tool_registry.register(t)
+
+    agent._prepare_turn_tools(False, None)
+    normal_schemas = list(agent._turn_tools or [])
+    assert {"srv__searxng_search", "srv__list_items", "srv__drop_db", "srv__post_tweet"} <= agent._turn_tool_names
+
+    agent.enter_plan_mode()
+    # 发往模型的 tools schema 不变（保 KV 缓存），但执行层 _turn_tool_names 排除破坏性/写 MCP
+    assert agent._turn_tools == normal_schemas
+    assert "srv__searxng_search" in agent._turn_tool_names
+    assert "srv__list_items" in agent._turn_tool_names
+    assert "srv__drop_db" not in agent._turn_tool_names
+    assert "srv__post_tweet" not in agent._turn_tool_names

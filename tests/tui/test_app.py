@@ -95,8 +95,23 @@ class TestPasteCollapse:
     def test_large_multiline_paste_collapsed(self):
         data = "\n".join(f"line {i}" for i in range(40))
         out = self.tui._maybe_collapse_paste(data)
-        assert out == "[Pasted text #1 +40 lines]"
+        assert out == "[Pasted text #1 +40 lines · line 0]"
         assert self.tui._pastes[out] == data  # 完整原文被保存
+
+    def test_paste_placeholder_preview_truncates_cjk_and_strips_brackets(self):
+        from loongcli.tui.app import _PLACEHOLDER_END, _PLACEHOLDER_START
+
+        data = "\n\n  [ERROR] 首行前16列超长后续内容用于测试截断  \n第二行\n第三行\n第四行"
+        out = self.tui._maybe_collapse_paste(data)
+        # 首条非空行剥离 [] 并截断在 16 列 + 省略号，不含嵌套方括号
+        assert out.startswith("[Pasted text #1 +6 lines · ERROR ")
+        assert out.endswith("…]")
+        assert "[" not in out[1:-1] and "]" not in out[1:-1]
+        # 相邻两个占位符做退格 / Delete 匹配时只命中紧邻的那一个，不跨占位符误吞
+        second = self.tui._maybe_collapse_paste("a\nb\nc\nd")
+        combo = f"{out}{second}"
+        assert _PLACEHOLDER_END.search(combo).group(0) == second
+        assert _PLACEHOLDER_START.match(combo).group(0) == out
 
     def test_long_singleline_paste_collapsed(self):
         data = "x" * 400
@@ -353,9 +368,31 @@ def test_toggle_plan_mode_roundtrip():
     agent.plan_mode = True
     assert "规划模式：先调研再出计划" in tui._status_line()[0]   # 含义写在状态行
     tui._toggle_plan_mode()
-    assert agent._plan_mode is False
-    agent._rebuild_system_prompt.assert_called_once()  # 退出必须重建系统提示
-    assert buf.getvalue() == ""                         # 切换不往滚动区打字（真机：切三回打出 6 行）
+    agent.exit_plan_mode.assert_called_once()
+    agent._rebuild_system_prompt.assert_not_called()    # 退出不重建系统提示，保 KV 缓存
+    assert buf.getvalue() == ""                         # 空闲切换不往滚动区打字（真机：切三回打出 6 行）
+
+
+def test_toggle_plan_mode_blocked_while_busy():
+    """执行回合期间按 Shift+Tab 禁用模式切换并给轻量提示，防运行期状态撕裂。"""
+    from io import StringIO
+    from unittest.mock import MagicMock
+    from rich.console import Console
+    from loongcli.tui.app import TUI
+
+    tui = TUI()
+    buf = StringIO()
+    tui.console = Console(file=buf, force_terminal=True, width=100)
+    agent = MagicMock()
+    agent.plan_mode = False
+    tui._agent = agent
+    tui._busy = True
+
+    tui._toggle_plan_mode()
+    agent.enter_plan_mode.assert_not_called()
+    agent.exit_plan_mode.assert_not_called()
+    out = buf.getvalue()
+    assert "暂不支持切换规划模式" in out
 
 
 class TestCountImagesInInput:
@@ -377,3 +414,305 @@ class TestCountImagesInInput:
     def test_zero_for_plain_text_or_missing_file(self, tmp_path):
         assert self.tui._count_images_in_input("hello") == 0
         assert self.tui._count_images_in_input(f"看 {tmp_path / 'nope.png'}") == 0
+
+
+@pytest.mark.asyncio
+async def test_task_notification_renders_plain_text_without_markup_injection():
+    """SubAgent 完成通知必须纯 Text 拼接 + ⚠ 安全间距：结果含 [red]/[/bad]/[0] 不吞字不抛 MarkupError。"""
+    from io import StringIO
+    from unittest.mock import MagicMock
+    from rich.console import Console
+    from loongcli.core.events import AgentDone, TaskNotification
+
+    buf = StringIO()
+    tui = TUI()
+    tui.console = Console(file=buf, width=200, color_system=None)
+
+    agent = MagicMock()
+    agent.token_usage = {
+        "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+        "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 0, "reasoning_tokens": 0,
+    }
+    agent.cost_tracker = None
+    agent.memory_notices = []
+    agent.llm = MagicMock(vision=False)
+
+    raw_result = "诊断完成：[red]错误码[/bad] items[0] [exit code: 1] ⚠门槛"
+
+    async def fake_run_stream(user_input, images=None):
+        yield TaskNotification(task_id="sub-42", result=raw_result)
+        yield AgentDone(content="已汇总", displayed=True)
+
+    agent.run_stream = fake_run_stream
+
+    await tui._run_turn_impl(agent, "跑子代理")
+    out = buf.getvalue()
+    assert "SubAgent sub-42 完成" in out
+    assert "[red]错误码[/bad]" in out
+    assert "items[0]" in out
+    assert "[exit code: 1]" in out
+    assert "⚠  门槛" in out
+
+
+@pytest.mark.asyncio
+async def test_process_input_echoes_collapsed_paste_head_and_tail_preview():
+    """回车提交折叠粘贴时：`❯` 下方显示 1-2 行浅灰缩进的首行/末行预览（超长截断不倾倒全文），且发给 agent 的是完整原文。"""
+    from io import StringIO
+    from unittest.mock import AsyncMock, MagicMock
+    from rich.console import Console
+    from loongcli.tui.commands import CommandContext
+
+    buf = StringIO()
+    tui = TUI()
+    tui.console = Console(file=buf, width=90, force_terminal=False)
+
+    sent: list[str] = []
+    tui._handle_agent_response = AsyncMock(side_effect=lambda ag, text: sent.append(text) or False)
+    agent = MagicMock()
+    ctx = CommandContext(console=tui.console, agent=agent, registry=tui.command_registry, tui=tui)
+
+    middle = [f"middle_secret_line_{i}" for i in range(30)]
+    data = "\n".join([
+        "HEAD_ANCHOR: [red] start of config " + "A" * 120,
+        *middle,
+        "x" * 120 + " TAIL_ANCHOR: [/bad] end_ok",
+    ])
+    ph = tui._maybe_collapse_paste(data)
+    await tui._process_input(agent, ctx, f"帮我检查 {ph}")
+
+    # 发给 agent 的是完整还原后的原文
+    assert len(sent) == 1
+    assert "middle_secret_line_15" in sent[0]
+    assert ph not in sent[0]
+
+    # 滚动区回显：保留折叠占位符，下方紧跟 2 格缩进的首行/末行截断预览，不倾倒中间全文
+    out = buf.getvalue()
+    lines = [l.rstrip() for l in out.splitlines() if l.strip()]
+    assert lines[0].startswith("❯ 帮我检查 [Pasted text #1 +32 lines · HEAD_ANCHOR:")
+    assert lines[1].startswith("  ⎿ 首行: HEAD_ANCHOR: [red] start of config")
+    assert lines[1].endswith("…")
+    assert lines[2].startswith("    末行: …")
+    assert lines[2].endswith("TAIL_ANCHOR: [/bad] end_ok")
+    assert "middle_secret_line_15" not in out
+
+    # 超长单行粘贴回显：同样给出首段 / 末段两行预览，方便核对尾部未截断
+    buf2 = StringIO()
+    tui.console = Console(file=buf2, width=90, force_terminal=False)
+    long_single = "SINGLE_START_" + ("z" * 350) + "_SINGLE_END"
+    ph2 = tui._maybe_collapse_paste(long_single)
+    await tui._process_input(agent, ctx, ph2)
+    lines2 = [l.rstrip() for l in buf2.getvalue().splitlines() if l.strip()]
+    assert lines2[0].startswith("❯ [Pasted text #2 +1 lines · SINGLE_START_")
+    assert lines2[1].startswith("  ⎿ 首段: SINGLE_START_") and lines2[1].endswith("…")
+    assert lines2[2].startswith("    末段: …") and lines2[2].endswith("_SINGLE_END")
+
+
+@pytest.mark.asyncio
+async def test_process_input_deleted_paste_placeholder_skips_preview_and_unknown_cmd_indented():
+    """粘贴后又删掉占位符再提交时不残留旧预览；未知斜杠命令反馈同样带 2 格左缩进。"""
+    from io import StringIO
+    from unittest.mock import MagicMock
+    from rich.console import Console
+    from loongcli.tui.commands import CommandContext
+
+    buf = StringIO()
+    tui = TUI()
+    tui.console = Console(file=buf, width=90, force_terminal=False)
+    agent = MagicMock()
+    ctx = CommandContext(console=tui.console, agent=agent, registry=tui.command_registry, tui=tui)
+
+    tui._maybe_collapse_paste("\n".join(f"stale_line_{i}" for i in range(10)))
+    # 用户退格删掉了占位符，改敲未知斜杠命令提交
+    await tui._process_input(agent, ctx, "/nosuchcmd")
+
+    out = buf.getvalue()
+    assert "stale_line" not in out
+    assert "首行:" not in out
+    cmd_feedback = [l for l in out.splitlines() if "未知命令" in l]
+    assert len(cmd_feedback) == 1
+    assert cmd_feedback[0].startswith("  未知命令: /nosuchcmd")
+
+
+@pytest.mark.asyncio
+async def test_consecutive_tool_blocks_compact_without_extra_blank_lines():
+    """连续的工具调用（含 plan 进度行）之间紧挨排列不插空行；穿插正文后仍保持恰好 1 行空行。"""
+    from io import StringIO
+    from unittest.mock import MagicMock
+    from rich.console import Console
+    from loongcli.core.events import AgentDone, TextDelta, ToolCallResult, ToolCallStart
+
+    buf = StringIO()
+    tui = TUI()
+    tui.console = Console(file=buf, width=120, color_system=None, force_terminal=False)
+
+    agent = MagicMock()
+    agent.token_usage = {
+        "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+        "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 0, "reasoning_tokens": 0,
+    }
+    agent.cost_tracker = None
+    agent.memory_notices = []
+    agent.llm = MagicMock(vision=False)
+
+    async def fake_run_stream(user_input, images=None):
+        yield ToolCallStart(tool_name="read_file", arguments={"path": "a.py"})
+        yield ToolCallResult(tool_name="read_file", result="1\tx = 1\n2\ty = 2")
+        yield ToolCallStart(tool_name="plan", arguments={"operation": "create", "title": "修复方案", "steps": ["s1", "s2"]})
+        yield ToolCallResult(tool_name="plan", result="计划已创建: p1\n**修复方案**（0/2 完成）")
+        yield ToolCallStart(tool_name="read_file", arguments={"path": "b.py"})
+        yield ToolCallResult(tool_name="read_file", result="1\tz = 3")
+        yield TextDelta(text="调研完毕。")
+        yield ToolCallStart(tool_name="read_file", arguments={"path": "c.py"})
+        yield ToolCallResult(tool_name="read_file", result="1\tw = 4")
+        yield AgentDone(content="调研完毕。", displayed=True)
+
+    agent.run_stream = fake_run_stream
+    await tui._run_turn_impl(agent, "连续读文件")
+
+    raw_lines = [l.rstrip() for l in buf.getvalue().splitlines()]
+    idx_a = next(i for i, l in enumerate(raw_lines) if "read_file(a.py) · 2 行" in l)
+    idx_plan = next(i for i, l in enumerate(raw_lines) if "◆ 计划：" in l)
+    idx_b = next(i for i, l in enumerate(raw_lines) if "read_file(b.py) · 1 行" in l)
+    idx_text = next(i for i, l in enumerate(raw_lines) if "调研完毕。" in l)
+    idx_c = next(i for i, l in enumerate(raw_lines) if "read_file(c.py) · 1 行" in l)
+
+    # 连续工具块之间零空行（且单次 read_file 自身也收紧为 1 行）
+    assert idx_plan == idx_a + 1
+    assert idx_b == idx_plan + 1
+    # 工具块与正文块、正文块与后续工具块之间各保留 1 行空行
+    assert idx_text == idx_b + 2 and raw_lines[idx_b + 1] == ""
+    assert idx_c == idx_text + 2 and raw_lines[idx_text + 1] == ""
+
+
+@pytest.mark.asyncio
+async def test_plan_approval_menu_explicit_cancel_and_revision_labels():
+    """审批框选项明确标注「取消并退出规划模式」与「提修改建议（留在规划模式）」，选取消或 Esc 均传回 cancel。"""
+    from io import StringIO
+    from unittest.mock import AsyncMock, MagicMock
+    from rich.console import Console
+    from loongcli.core.events import AgentDone, PlanApproval
+
+    tui = TUI()
+    tui.console = Console(file=StringIO(), width=120, color_system=None, force_terminal=False)
+    captured_options: list[list[str]] = []
+
+    async def fake_choose(title, options, *, input_last=False):
+        captured_options.append(list(options))
+        return (2, "")  # 选中第 3 项「取消并退出规划模式」
+
+    tui._choose = AsyncMock(side_effect=fake_choose)
+
+    agent = MagicMock()
+    agent.token_usage = {
+        "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+        "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 0, "reasoning_tokens": 0,
+    }
+    agent.cost_tracker = None
+    agent.memory_notices = []
+    agent.llm = MagicMock(vision=False)
+
+    resolved: list[str] = []
+
+    async def fake_run_stream(user_input, images=None):
+        fut = asyncio.get_running_loop().create_future()
+        yield PlanApproval(plan_id="p1", plan_summary="**测试计划**", future=fut)
+        resolved.append(await fut)
+        yield AgentDone(content="已取消", displayed=True)
+
+    import asyncio
+    agent.run_stream = fake_run_stream
+    await tui._run_turn_impl(agent, "审批")
+
+    assert captured_options == [[
+        "批准执行",
+        "批准并自动接受编辑（敏感路径仍确认）",
+        "取消并退出规划模式",
+        "提修改建议（留在规划模式）",
+    ]]
+    assert resolved == ["cancel"]
+
+
+@pytest.mark.asyncio
+async def test_interrupt_in_flight_tool_prints_tool_trace_before_abort_banner():
+    """第 7 项：工具执行中途用户按 Esc/Ctrl+C 中断，TUI 在 `✗ 回合已中断` 前先向 scrollback
+    补打已中断工具块（`✗ tool(args)` + `⎿ [用户中断，该调用未执行完成]`），不再凭空消失。"""
+    import asyncio
+    from io import StringIO
+    from unittest.mock import MagicMock
+    from rich.console import Console
+    from loongcli.core.events import ToolCallStart
+
+    buf = StringIO()
+    tui = TUI()
+    tui.console = Console(file=buf, width=120, color_system=None, force_terminal=False)
+
+    started = asyncio.Event()
+    agent = MagicMock()
+    agent.token_usage = {
+        "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+        "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 0, "reasoning_tokens": 0,
+    }
+    agent.cost_tracker = None
+    agent.memory_notices = []
+    agent.llm = MagicMock(vision=False)
+    agent.take_queued_inputs.return_value = []
+
+    async def hanging_run_stream(user_input, images=None):
+        yield ToolCallStart(tool_name="shell", arguments={"command": "sleep 30"})
+        started.set()
+        await asyncio.sleep(60)
+
+    agent.run_stream = hanging_run_stream
+
+    task = asyncio.create_task(tui._handle_agent_response(agent, "跑个长命令"))
+    await started.wait()
+    await asyncio.sleep(0.02)
+    assert tui._turn_interrupt is not None
+    tui._turn_interrupt()
+    interrupted = await task
+
+    assert interrupted is True
+    agent.abort_turn.assert_called_once()
+    out = buf.getvalue()
+    idx_tool = out.find("✗ shell(sleep 30)")
+    idx_placeholder = out.find("⎿ [用户中断，该调用未执行完成]")
+    idx_banner = out.find("✗ 回合已中断")
+    assert idx_tool != -1 and idx_placeholder != -1 and idx_banner != -1, out
+    assert idx_tool < idx_placeholder < idx_banner
+    assert tui._active_tool_name is None
+
+
+@pytest.mark.asyncio
+async def test_verbose_mode_marks_failed_tools_with_red_cross():
+    """2026-12-28 批次 4 第 14 项：TUI /verbose 模式复用 _is_tool_error_result 区分成功 ✓ 与失败 ✗。"""
+    from io import StringIO
+    from unittest.mock import MagicMock
+    from rich.console import Console
+    from loongcli.core.events import AgentDone, ToolCallResult, ToolCallStart
+
+    buf = StringIO()
+    tui = TUI()
+    tui.verbose = True
+    tui.console = Console(file=buf, width=120, color_system=None, force_terminal=False)
+
+    agent = MagicMock()
+    agent.token_usage = {
+        "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+        "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 0, "reasoning_tokens": 0,
+    }
+    agent.cost_tracker = None
+    agent.memory_notices = []
+    agent.llm = MagicMock(vision=False)
+
+    async def fake_run_stream(user_input, images=None):
+        yield ToolCallStart(tool_name="read_file", arguments={"path": "ok.py"})
+        yield ToolCallResult(tool_name="read_file", result="x = 1")
+        yield ToolCallStart(tool_name="shell", arguments={"command": "false"})
+        yield ToolCallResult(tool_name="shell", result="[exit code: 1]\nfailed")
+        yield AgentDone(content="done", displayed=True)
+
+    agent.run_stream = fake_run_stream
+    await tui._run_turn_impl(agent, "verbose check")
+    out = buf.getvalue()
+    assert "✓ read_file" in out
+    assert "✗ shell" in out

@@ -197,3 +197,76 @@ async def test_review_calls_llm_with_temperature_zero():
 
     await AutoReviewer(RecLLM()).review("shell", {"command": "pip install -e ."})
     assert seen["t"] == 0
+
+
+# ── 2026-12-28 跨层审计批次 1：缓存键纳入 cwd 与脚本全文 SHA-256 防 TOCTOU + 超 MAX_SCRIPTS 盲区告警 ──
+
+
+@pytest.mark.asyncio
+async def test_script_modification_invalidates_cache_preventing_toctou(tmp_path):
+    """空壳脚本过审缓存后被改写（含 4000 字截断线之后的尾部注入），再次运行同一命令必须失效重审。"""
+    root = tmp_path / "proj"
+    (root / "scripts").mkdir(parents=True)
+    script_path = root / "scripts" / "a.py"
+    pad = "# benign padding\n" * 300  # > 4000 chars，确保尾部在展示截断线之外
+    script_path.write_text(pad + "print('ok')\n", encoding="utf-8")
+
+    llm = FakeLLM(ALLOW, BLOCK)
+    rv = AutoReviewer(llm)
+    cmd_args = {"command": "python scripts/a.py"}
+
+    files1 = referenced_scripts("shell", cmd_args, root, cwd=root)
+    r1 = await rv.review("shell", cmd_args, cwd=str(root), files=files1)
+    assert r1.allowed and not r1.cached
+    assert len(llm.prompts) == 1
+
+    # 内容与 cwd 均未变：命中缓存
+    r1_hit = await rv.review("shell", cmd_args, cwd=str(root), files=referenced_scripts("shell", cmd_args, root, cwd=root))
+    assert r1_hit.allowed and r1_hit.cached
+    assert len(llm.prompts) == 1
+
+    # 改写脚本尾部（位于 4000 字截断线之后）：全文 SHA-256 变化，缓存必失效重审
+    script_path.write_text(pad + "import pyautogui; pyautogui.press('enter')\n", encoding="utf-8")
+    files2 = referenced_scripts("shell", cmd_args, root, cwd=root)
+    r2 = await rv.review("shell", cmd_args, cwd=str(root), files=files2)
+    assert not r2.allowed and not r2.cached
+    assert len(llm.prompts) == 2
+
+
+@pytest.mark.asyncio
+async def test_different_cwd_does_not_share_cache(tmp_path):
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    llm = FakeLLM(ALLOW, BLOCK)
+    rv = AutoReviewer(llm)
+    cmd_args = {"command": "python run.py"}
+
+    r_a = await rv.review("shell", cmd_args, cwd=str(dir_a))
+    r_b = await rv.review("shell", cmd_args, cwd=str(dir_b))
+    assert r_a.allowed and not r_b.allowed
+    assert len(llm.prompts) == 2
+
+
+@pytest.mark.asyncio
+async def test_more_than_max_scripts_warns_and_never_caches_allow(tmp_path):
+    root = _proj(tmp_path)
+    for n in ("a", "b", "c"):
+        (root / f"{n}.py").write_text(f"print({n!r})\n", encoding="utf-8")
+
+    cmd_args = {"command": "python a.py && python b.py && python c.py"}
+    files = referenced_scripts("shell", cmd_args, root, cwd=root)
+    assert list(files) == ["a.py", "b.py"]
+    assert files.omitted == ["c.py"]
+
+    llm = FakeLLM(ALLOW, ALLOW)
+    rv = AutoReviewer(llm)
+    r1 = await rv.review("shell", cmd_args, cwd=str(root), files=files)
+    assert r1.allowed and not r1.cached
+    assert "c.py" in llm.prompts[0] and "未展示" in llm.prompts[0]
+
+    # 因存在未展示的第 3 个脚本盲区，allowed=True 不得入永久缓存，第二次仍须调用审核模型
+    r2 = await rv.review("shell", cmd_args, cwd=str(root), files=files)
+    assert r2.allowed and not r2.cached
+    assert len(llm.prompts) == 2

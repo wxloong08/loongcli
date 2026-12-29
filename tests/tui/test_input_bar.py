@@ -191,12 +191,12 @@ async def test_draft_restored_after_text_ask():
 async def test_menu_space_follows_completion_count():
     """预留行数 = 补全菜单实际项数（上限 MENU_ROWS）；没有补全项就不预留——打完完整命令、清掉输入都要缩回去。"""
     from prompt_toolkit.completion import WordCompleter
-    words = ["/goal", "/compact", "/clear", "/help", "/exit"]
+    words = ["/plan", "/compact", "/clear", "/help", "/exit"]
     async with _Rig(completer=WordCompleter(words, sentence=True)) as r:
         assert r.bar.session.reserve_space_for_menu == 0
         await r.send("/", settle=0.4)
         assert r.bar.session.reserve_space_for_menu == len(words)
-        await r.send("go", settle=0.4)
+        await r.send("pl", settle=0.4)
         assert r.bar.session.reserve_space_for_menu == 1
         await r.send(BACKSPACE * 3 + "普通文字", settle=0.4)
         assert r.bar.session.reserve_space_for_menu == 0
@@ -342,3 +342,157 @@ def test_renderer_corrects_cursor_after_narrowing():
     out.cols = 60
     r._correct_for_reflow()                       # 横线 120 列 → 2 行，空行 1 行，共上移 3 行
     assert r._cursor_pos == Point(x=2, y=3) and r._last_screen is None
+
+
+@pytest.mark.asyncio
+async def test_ctrl_o_detail_viewer_alternate_screen_preserves_draft_and_buffers_main_writes():
+    """Ctrl+O 打开详情页：
+    1. 切入备选屏（enter_alternate_screen）并暂存当前输入草稿；
+    2. 打开期间后台到达的 bar.write() 暂存在 _pending，绝不刷进备选屏（防退出备选屏后主屏丢行）；
+    3. 支持滚动/搜索，按 Esc 退出备选屏（quit_alternate_screen）且不触发回合中断，草稿恢复、暂存输出落主屏。"""
+    from prompt_toolkit.key_binding import KeyBindings
+    from loongcli.tui.detail_viewer import DetailStore, DetailViewer
+
+    class _AltSpyOut(_Out):
+        def __init__(self):
+            self.in_alt = False
+            self.alt_transitions: list[str] = []
+            self.main_raw: list[str] = []
+            self.alt_raw: list[str] = []
+
+        def enter_alternate_screen(self):
+            self.in_alt = True
+            self.alt_transitions.append("enter")
+
+        def quit_alternate_screen(self):
+            self.in_alt = False
+            self.alt_transitions.append("quit")
+
+        def write_raw(self, data: str):
+            if self.in_alt:
+                self.alt_raw.append(data)
+            else:
+                self.main_raw.append(data)
+
+    store = DetailStore()
+    store.start_turn("排查 bug")
+    store.append_thinking("深入分析根因")
+    store.finish_thinking(2.0)
+    for idx in range(15):
+        store.start_tool("read_file", {"path": f"mod_{idx}.py"})
+        store.finish_tool("read_file", f"content_{idx}\nline2")
+
+    pipe_ctx = create_pipe_input()
+    inp = pipe_ctx.__enter__()
+    spy_out = _AltSpyOut()
+    interrupts = []
+    ext_kb = KeyBindings()
+
+    bar_holder: list[InputBar] = []
+
+    @ext_kb.add("c-o")
+    def _(event):
+        bar_holder[0].toggle_viewer(lambda: DetailViewer(store))
+
+    bar = InputBar(
+        input=inp, output=spy_out, key_bindings=ext_kb,
+        on_interrupt=lambda: interrupts.append(1),
+    )
+    bar_holder.append(bar)
+    task = asyncio.create_task(bar.run())
+    try:
+        await asyncio.sleep(0.1)
+        inp.send_text("半截草稿")
+        await asyncio.sleep(0.1)
+        assert bar.session.default_buffer.text == "半截草稿"
+
+        # 按 Ctrl+O 进入备选屏详情页
+        inp.send_text("\x0f")
+        await asyncio.sleep(0.15)
+        assert bar.viewing is True
+        assert spy_out.in_alt is True
+        assert spy_out.alt_transitions == ["enter"]
+        assert bar.session.default_buffer.text == ""
+
+        # 详情页打开期间，后台流式向滚动区写入主屏文本 → 必须暂存、不得落入 alt_raw
+        bar.write("后台主屏新增行_SECRET_ANCHOR\n")
+        await asyncio.sleep(0.1)
+        assert not any("后台主屏新增行_SECRET_ANCHOR" in chunk for chunk in spy_out.alt_raw)
+        assert any("后台主屏新增行_SECRET_ANCHOR" in chunk for chunk in bar._pending)
+
+        # 在详情页内滚动与搜索、Esc 退出搜索、再 Esc 退出详情页
+        inp.send_text("jj/mod_12")
+        await asyncio.sleep(0.1)
+        assert bar._viewer.searching is True and bar._viewer.query == "mod_12"
+        inp.send_text(ESC)          # 第 1 次 Esc：清除搜索，仍留在详情页
+        await asyncio.sleep(0.1)
+        assert bar.viewing is True and bar._viewer.searching is False and bar._viewer.query == ""
+
+        inp.send_text(ESC)          # 第 2 次 Esc：关闭详情页切回主屏，不触发回合中断
+        await asyncio.sleep(0.15)
+        assert bar.viewing is False
+        assert spy_out.in_alt is False
+        assert spy_out.alt_transitions == ["enter", "quit"]
+        assert interrupts == []
+        assert bar.session.default_buffer.text == "半截草稿"
+        assert bar._pending == []
+        assert any("后台主屏新增行_SECRET_ANCHOR" in chunk for chunk in spy_out.main_raw)
+    finally:
+        bar.stop()
+        await asyncio.wait_for(task, 2)
+        pipe_ctx.__exit__(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_input_bar_exits_alt_screen_on_unexpected_crash():
+    """处于 ?1049h 备选屏期间若外层循环意外抛异常退出，finally / atexit 兜底也必须发 ?1049l 切回主屏。"""
+    from prompt_toolkit.key_binding import KeyBindings
+    from loongcli.tui.detail_viewer import DetailStore, DetailViewer
+    from loongcli.tui.input_bar import _restore_alt_screens_at_exit
+
+    class _AltSpyOut(_Out):
+        def __init__(self):
+            self.in_alt = False
+            self.alt_transitions: list[str] = []
+
+        def enter_alternate_screen(self):
+            self.in_alt = True
+            self.alt_transitions.append("enter")
+
+        def quit_alternate_screen(self):
+            self.in_alt = False
+            self.alt_transitions.append("quit")
+
+    store = DetailStore()
+    store.start_turn("crash test")
+    pipe_ctx = create_pipe_input()
+    inp = pipe_ctx.__enter__()
+    spy_out = _AltSpyOut()
+    ext_kb = KeyBindings()
+    bar_holder: list[InputBar] = []
+
+    @ext_kb.add("c-o")
+    def _(event):
+        bar_holder[0].toggle_viewer(lambda: DetailViewer(store))
+
+    @ext_kb.add("c-x")
+    def _(event):
+        event.app.exit(exception=RuntimeError("boom in alt screen"))
+
+    bar = InputBar(input=inp, output=spy_out, key_bindings=ext_kb)
+    bar_holder.append(bar)
+    task = asyncio.create_task(bar.run())
+    try:
+        await asyncio.sleep(0.1)
+        inp.send_text("\x0f")   # Ctrl+O 进入备选屏
+        await asyncio.sleep(0.12)
+        assert spy_out.in_alt is True
+        inp.send_text("\x18")   # Ctrl+X 注入未捕获 RuntimeError
+        with pytest.raises(RuntimeError, match="boom in alt screen"):
+            await asyncio.wait_for(task, 2)
+        # 即使 app.is_running 已变 False，run() 的 finally 仍必须发 quit_alternate_screen
+        assert spy_out.in_alt is False
+        assert spy_out.alt_transitions == ["enter", "quit"]
+    finally:
+        _restore_alt_screens_at_exit()
+        pipe_ctx.__exit__(None, None, None)

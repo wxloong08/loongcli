@@ -226,7 +226,51 @@ function pairToolResults(messages) {
 /* 折叠状态下也能一眼看出要紧的调用：被拦下 / 出错 / 计划审批，以及压缩后只剩占位的结果。
    一页几十个长得一样的工具条，读者不点开就看不到护栏起作用的那几次（2026-12-09 演示回放）。
    这些前缀要和工具结果的写法一致：⚠ … 来自权限 / 规划拦截，「错误：」来自工具异常，[exit code: N] 来自 shell */
-const BLOCK_REASONS = ["操作被禁止", "规划阶段", "用户拒绝", "拦截", "不在本轮允许", "需用户确认"];
+const BLOCK_REASONS = ["操作被禁止", "规划阶段", "规划模式下", "工具调用上限", "用户拒绝", "拦截", "不在本轮允许", "需用户确认"];
+const HARD_WARN_PREFIXES = ["⚠ 工具执行失败", "⚠ 命令超时", "⚠ 工具参数不是合法 JSON", "⚠ 检测到循环"];
+const INTERRUPT_PREFIXES = ["[用户中断，该调用未执行完成]", "[上次会话异常中断，该工具调用未完成]"];
+const TASK_JSON_TOOLS = new Set(["delegate", "batch_delegate", "task_status", "wait_tasks"]);
+const WAIT_NON_SUCCESS = new Set(["failed", "timeout", "not_found", "running (timeout)"]);
+
+function truncatedTaskFailureBadge(name, trimmed) {
+  if (name === "wait_tasks") {
+    if (/"status"\s*:\s*"(?:completed|running)"/.test(trimmed)) return null;
+    if (/"status"\s*:\s*"(?:failed|not_found)"/.test(trimmed)) return ["error", "失败"];
+    if (/"status"\s*:\s*"(?:timeout|running \(timeout\))"/.test(trimmed)) return ["error", "已超时"];
+    return null;
+  }
+  const topHead = trimmed.slice(0, 600).split(/"results?"\s*:/)[0].slice(0, 400);
+  const m = /"status"\s*:\s*"(failed|timeout)"/.exec(topHead);
+  if (m) return ["error", m[1] === "failed" ? "失败" : "已超时"];
+  if (name === "batch_delegate" && /"completed"\s*:\s*0\b/.test(topHead)) {
+    if (/"failed"\s*:\s*[1-9]\d*/.test(topHead)) return ["error", "失败"];
+    if (/"timed_out"\s*:\s*[1-9]\d*/.test(topHead)) return ["error", "已超时"];
+  }
+  return null;
+}
+
+function delegateFailureBadge(name, trimmed) {
+  if (!TASK_JSON_TOOLS.has(name) || !trimmed.startsWith("{")) return null;
+  try {
+    const data = JSON.parse(trimmed);
+    if (!data || typeof data !== "object") return null;
+    if (data.status === "failed") return ["error", "失败"];
+    if (data.status === "timeout") return ["error", "已超时"];
+    if (name === "batch_delegate" && data.completed === 0) {
+      if ((data.failed || 0) > 0) return ["error", "失败"];
+      if ((data.timed_out || 0) > 0) return ["error", "已超时"];
+    }
+    if (name === "wait_tasks" && Array.isArray(data.results) && data.results.length > 0) {
+      if (data.results.every(e => e && WAIT_NON_SUCCESS.has(e.status))) {
+        return data.results.some(e => e.status === "failed" || e.status === "not_found")
+          ? ["error", "失败"] : ["error", "已超时"];
+      }
+    }
+  } catch {
+    return truncatedTaskFailureBadge(name, trimmed);
+  }
+  return null;
+}
 
 function toolBadge(name, resultText, hasResult) {
   if (!hasResult) {
@@ -234,13 +278,30 @@ function toolBadge(name, resultText, hasResult) {
   }
   const t = String(resultText).trimStart();
   if (t.startsWith("[工具已执行，结果见摘要]")) return ["archived", "结果已归档"];
-  if (t.startsWith("⚠ 工具执行失败")) return ["error", "出错"];
+  if (INTERRUPT_PREFIXES.some(p => t.startsWith(p))) return ["warn", "已中断"];
+  if (HARD_WARN_PREFIXES.some(p => t.startsWith(p))) return ["error", "出错"];
   if (t.startsWith("⚠")) return ["warn", BLOCK_REASONS.some(k => t.includes(k)) ? "被拦下" : "提示"];
-  if (t.startsWith("错误：") || t.startsWith("Error") || t.startsWith("未找到技能 ") || t.startsWith("MCP tool error")) return ["error", "出错"];
+  if (t.startsWith("错误：") || t.startsWith("未找到技能 ") || t.startsWith("MCP tool error")) return ["error", "出错"];
+  if (name !== "shell" && (t.startsWith("Error:") || t.startsWith("Error ") || t.startsWith("Failed to "))) return ["error", "出错"];
+  const delBadge = delegateFailureBadge(name, t);
+  if (delBadge) return delBadge;
   const exit = /^\[exit code: (-?\d+)/.exec(t);
   if (exit && exit[1] !== "0") return ["error", `退出码 ${exit[1]}`];
   if (name === "exit_plan_mode") return ["approve", "计划审批"];
   return null;
+}
+
+function renderReasoningBlock(reasoning) {
+  const text = String(reasoning ?? "");
+  const preview = text.replace(/\s+/g, " ").trim().slice(0, 80);
+  return `
+    <details class="tool-block reasoning-block">
+      <summary>
+        <span class="tool-name">思考过程（${text.length.toLocaleString()} 字）</span>
+        <span class="tool-args-preview">${esc(preview)}</span>
+      </summary>
+      <div class="tool-body"><pre>${esc(text)}</pre></div>
+    </details>`;
 }
 
 function renderToolBlock(tc, result) {
@@ -248,8 +309,7 @@ function renderToolBlock(tc, result) {
   let argsPretty = args;
   try { argsPretty = JSON.stringify(JSON.parse(args), null, 2); } catch { /* 保持原样 */ }
   const preview = args.replace(/\s+/g, " ").slice(0, 80);
-  const resultText = typeof result?.content === "string"
-    ? result.content : result ? JSON.stringify(result.content) : "(无结果)";
+  const resultText = result ? contentText(result.content) : "(无结果)";
   const name = tc.function?.name || "?";
   const badge = toolBadge(name, resultText, Boolean(result));
   const cls = ["tool-block", name === "plan" || name === "exit_plan_mode" ? "tool-plan" : "",
@@ -321,6 +381,7 @@ const ORIGIN_LABELS = {
 };
 
 function contentText(content) {
+  if (content == null) return "";
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return JSON.stringify(content);
   // 多模态：文字原样，图片记一个占位（原先 JSON 原文整段显示）
@@ -353,6 +414,9 @@ function renderMessage(m, toolResults) {
         `<span class="role-label">ACK</span>${esc(m.content)}</div>`;
     }
     let html = "";
+    if (typeof m._reasoning === "string" && m._reasoning.trim()) {
+      html += renderReasoningBlock(m._reasoning);
+    }
     if (m.content) html += md(m.content);
     for (const tc of m.tool_calls || []) {
       html += renderToolBlock(tc, toolResults.get(resultKey(m, tc.id)));

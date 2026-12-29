@@ -298,6 +298,27 @@ class TestSessions:
         status, _ = api.get_session("nope", "f" * 12)
         assert status == 404
 
+    def test_get_session_downgrades_stale_running_subagent_attachment(self, api):
+        """强杀遗留在会话恢复附件中的『[运行中]』子任务，Web UI 读取时自动降级为已中断。"""
+        from loongcli.core.attachments import ATTACHMENT_MARKER
+        sid = "a1b2c3d4e5f6"
+        att_msg = {
+            "role": "user",
+            "_origin": "attachment",
+            "content": f"{ATTACHMENT_MARKER}\n\n## 子任务状态\n- [运行中] deadbeef1234: 后台检索任务",
+        }
+        p = make_session(api.projects_root, "proj", sid, messages=[att_msg])
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        raw["compact_messages"] = [dict(att_msg)]
+        p.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+        status, data = api.get_session("proj", sid)
+        assert status == 200
+        assert "[运行中]" not in data["messages"][0]["content"]
+        assert "[已中断（上次会话已结束）] deadbeef1234:" in data["messages"][0]["content"]
+        assert "[运行中]" not in data["compact_messages"][0]["content"]
+        assert "[已中断（上次会话已结束）] deadbeef1234:" in data["compact_messages"][0]["content"]
+
 
 # ── HTTP 层：路由 / 只读 / 路径穿越 ───────────────────────
 

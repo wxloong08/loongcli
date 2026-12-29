@@ -1,21 +1,50 @@
 from __future__ import annotations
 import argparse
 import asyncio
+import builtins
 import json
 import logging
 import logging.handlers
+import os
 import sys
 from pathlib import Path
+
+_ORIG_INPUT = builtins.input
+
+
+def _sanitize_windows_vt_term() -> bool:
+    """Windows 真实 VT100 控制台防伪 TERM=dumb 退化与模态框死锁。
+
+    Windows 原生控制台默认不设 TERM；若由非交互父进程/IDE 任务启动并继承了 TERM=dumb/unknown，
+    但当前句柄实测支持 Win32 VT100（Windows Terminal / ConPTY / WinPTY），保留 TERM=dumb 会让
+    Rich 退化为 80 列无色、prompt_toolkit 进入不重绘 _message 的 Dumb Terminal，导致确认框/审批框/
+    选择器因模态键绑定吞键而画面不渲染（真机录制 plan 审批死锁实锤）。仅在确认为真实 Win32 VT100
+    控制台时清除伪 TERM；管道或非 VT100 环境原样不动。
+    """
+    if sys.platform != "win32":
+        return False
+    term = os.environ.get("TERM", "")
+    if term.lower() not in ("dumb", "unknown"):
+        return False
+    try:
+        from prompt_toolkit.output.windows10 import is_win_vt100_enabled
+        if is_win_vt100_enabled():
+            os.environ.pop("TERM", None)
+            return True
+    except Exception:
+        pass
+    return False
 
 from rich.console import Console
 from rich.panel import Panel
 
-from loongcli.core.config import LEGACY_TOP_LEVEL_KEYS, Config, ConfigError, ProfileError, resolve_profile
-from loongcli.core.agent import AgentLoop, AgentServices
+from loongcli.core.config import (
+    LEGACY_TOP_LEVEL_KEYS, Config, ConfigError, ProfileError, atomic_write_config, resolve_profile,
+)
+from loongcli.core.agent import AgentLoop, AgentServices, _is_tool_error_result
 from loongcli.core.compact import Compactor
 from loongcli.core.prompts import get_system_prompt
-from loongcli.core.git_context import collect_git_context
-from loongcli.core.project_context import find_project_context_files
+from loongcli.core.git_context import GitContext, collect_git_context, read_git_branch_fast
 from loongcli.tools.base import ToolRegistry
 from loongcli.tools.read_file import ReadFileTool
 from loongcli.tools.write_file import WriteFileTool
@@ -100,7 +129,7 @@ def _parse_args() -> argparse.Namespace:
     )
     perm_group.add_argument(
         "--auto-permissions", action="store_true",
-        help="本该确认的操作交给小模型自动审核：普通开发操作放行，危险操作拦下并让模型停下来问人（适合 /goal 长跑）",
+        help="本该确认的操作交给小模型自动审核：普通开发操作放行，危险操作拦下并让模型停下来问人（适合多步任务长跑）",
     )
     parser.add_argument(
         "--setup", action="store_true",
@@ -148,7 +177,7 @@ async def _run_noninteractive(agent: AgentLoop, prompt: str, args, mcp: MCPManag
     """非交互执行一次任务，返回进程退出码：执行失败（见 AgentDone.failed）为 1，否则 0。"""
     from loongcli.core.events import TextDelta, ThinkingDelta, ToolCallStart, ToolCallResult, AgentDone, ConfirmRequest, PlanApproval
 
-    stderr = Console(stderr=True, no_color=True)
+    stderr = Console(file=sys.stderr, no_color=True)
     output_json = args.output_format == "json"
     stream = not args.no_stream
     verbose = args.verbose
@@ -174,8 +203,10 @@ async def _run_noninteractive(agent: AgentLoop, prompt: str, args, mcp: MCPManag
 
         elif isinstance(event, ToolCallResult):
             if verbose:
-                preview = event.result[:200] + "..." if len(event.result) > 200 else event.result
-                stderr.print(f"✓ {event.tool_name}: {preview}")
+                raw_res = event.result if isinstance(event.result, str) else str(event.result)
+                preview = raw_res[:200] + "..." if len(raw_res) > 200 else raw_res
+                mark = "✗" if _is_tool_error_result(event.tool_name, event.result, False) else "✓"
+                stderr.print(f"{mark} {event.tool_name}: {preview}", markup=False)
             tool_log.append({"tool": event.tool_name, "result": event.result})
 
         elif isinstance(event, ConfirmRequest):
@@ -238,96 +269,141 @@ def _brief(args: dict) -> str:
     return ", ".join(parts)
 
 
-def _onboarding(console: Console, cfg: Config) -> Config:
-    """首次运行 / --setup 的配置向导，写出 providers+roles 规范结构。
+def _prompt_secret(label: str) -> str:
+    """读取 API Key：真实交互终端下用星号掩码（防录屏/旁人窥屏且粘贴有 * 反馈），
+    单测 mock builtins.input 或非 TTY 管道下自动回退 input()。"""
+    if builtins.input is not _ORIG_INPUT or not sys.stdin.isatty() or not sys.stdout.isatty():
+        return input(label).strip()
+    try:
+        from prompt_toolkit import prompt as pt_prompt
+        return pt_prompt(label, is_password=True).strip()
+    except (KeyboardInterrupt, EOFError):
+        raise
+    except Exception:
+        return input(label).strip()
 
-    设计取向：DeepSeek-first——回车到底即用；第二供应商（如视觉模型）是可选支线
-    不是必答题。只写 providers + roles（2026-12-03 起不再写顶层 api_key/base_url/model），
-    并顺手删掉旧配置里遗留的顶层字段——--setup 因此也是旧配置的迁移入口。
+
+def _infer_default_vision(provider_name: str, model: str) -> bool | None:
+    """已知模型的视觉能力自动判定；返回 None 表示未知、需问用户一句。"""
+    m = model.strip().lower()
+    if provider_name == "deepseek":
+        # 官方 Models & Pricing：deepseek-flash 原生支持 Vision，deepseek-v4-pro 不支持
+        return m.startswith("deepseek-flash")
+    if provider_name == "gemini":
+        return True
+    if provider_name == "qwen" and (m.startswith("qwen3.7") or "vl" in m or "omni" in m):
+        return True
+    return None
+
+
+def _onboarding(console: Console, cfg: Config) -> Config:
+    """首次运行 / --setup 的极简配置向导，写出 providers+roles 规范结构。
+
+    设计取向：3 步直达对话（选供应商 → 粘贴 Key → 确认模型）。
+    - 主力自带视觉时不再追问第二视觉供应商，砍掉新手心智负担；
+    - 思考档位按 model_caps 自动对齐（DeepSeek→max、Gemini 4 Neon→xhigh 等），消除首跑档位告警；
+    - 不能关思考的模型（Gemini 3/4）为 sub/utility 显式写最低档 low，避免落回服务端默认 high。
     """
+    from loongcli.core.llm import _infer_provider
+    from loongcli.core.model_caps import OFF, resolve_caps
+    from loongcli.tui.cards import BRAND_GOLD
+
     config_path = Path.home() / ".loongcli" / "config.json"
 
-    console.print(Panel.fit("[bold]Loong CLI[/bold] — 配置向导", border_style="cyan"))
-    console.print("[dim]回车一路默认即用 DeepSeek；以后可用 loongcli --setup 重新配置[/dim]")
+    console.print()
+    console.print(f"  [bold {BRAND_GOLD}]loongcli[/bold {BRAND_GOLD}] [bold]首次配置[/bold]  [dim]（3 步完成，随时可运行 loongcli --setup 重配）[/dim]")
     console.print()
 
     menu = {
-        # 默认 deepseek-flash：2026-11 起是 DeepSeek 最好的模型（用户 11-23 纠正，比 v4-pro 好），且原生支持看图
-        "1": ("deepseek", "DeepSeek（推荐）", "https://api.deepseek.com",
+        "1": ("deepseek", "DeepSeek（推荐，回车默认）", "https://api.deepseek.com",
               "deepseek-flash", "https://platform.deepseek.com/api_keys"),
-        "2": ("qwen", "Qwen / 阿里云百炼", "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "2": ("gemini", "Gemini（Google AI Studio）", "https://generativelanguage.googleapis.com/v1beta/openai/",
+              "gemini-4-neon", "https://aistudio.google.com/apikey"),
+        "3": ("qwen", "Qwen / 阿里云百炼", "https://dashscope.aliyuncs.com/compatible-mode/v1",
               "qwen3.7-plus", "https://bailian.console.aliyun.com/"),
-        "3": ("", "其他 OpenAI 兼容端点", "", "", ""),
+        "4": ("", "其他 OpenAI 兼容端点", "", "", ""),
     }
-    console.print("[bold]主力供应商：[/bold]")
+    console.print("  [bold]1. 选择主力模型供应商[/bold]")
     for k, (_, label, *_rest) in menu.items():
-        marker = " [dim](回车默认)[/dim]" if k == "1" else ""
-        console.print(f"  {k}. {label}{marker}")
+        console.print(f"     {k}. {label}")
 
     try:
-        choice = input("选择 [1-3，回车=1]: ").strip() or "1"
+        choice = input("  选择 [1-4，回车=1]: ").strip() or "1"
         name, _label, base_url, default_model, key_url = menu.get(choice, menu["1"])
         if not name:
-            name = input("供应商名字（如 glm）: ").strip() or "custom"
-            base_url = input("Base URL: ").strip()
+            name = input("  供应商名称（如 glm / openrouter）: ").strip() or "custom"
+            base_url = input("  Base URL: ").strip()
         if key_url:
-            console.print(f"[dim]获取 Key → {key_url}[/dim]")
-        api_key = input("粘贴 API Key: ").strip()
+            console.print(f"  [dim]获取 API Key → {key_url}[/dim]")
+        api_key = _prompt_secret("  2. 粘贴 API Key: ")
         if not api_key:
-            console.print("[yellow]未输入 API Key[/yellow]")
-            console.print(f"稍后可运行 [cyan]loongcli --setup[/cyan] 或编辑 [cyan]{config_path}[/cyan]")
+            console.print("  [yellow]未输入 API Key，已跳过写入[/yellow]")
+            console.print(f"  稍后可运行 [cyan]loongcli --setup[/cyan] 或编辑 [cyan]{config_path}[/cyan]")
             return cfg
         if default_model:
-            model = input(f"主力模型 [回车={default_model}]: ").strip() or default_model
+            model = input(f"  3. 主力模型 [回车={default_model}]: ").strip() or default_model
         else:
-            model = input("主力模型: ").strip() or "deepseek-v4-pro"
+            model = input("  3. 主力模型: ").strip() or "deepseek-flash"
 
-        # 主力能否看图。代码层只认显式配置、不按模型名猜（见 RoleBinding.vision），所以向导要替用户写上：
-        # DeepSeek 按官方 Models & Pricing 页（2026-11 核实）——deepseek-flash 支持 Vision、deepseek-v4-pro 不支持；
-        # 其他供应商问一句。此前向导从不写 vision，新用户默认就看不了图。
-        if name == "deepseek":
-            vision = model.startswith("deepseek-flash")
+        known_vision = _infer_default_vision(name, model)
+        if known_vision is not None:
+            vision = known_vision
         else:
-            vision = input("主力模型支持看图？[y/N]: ").strip().lower() in ("y", "yes")
+            vision = input("  该模型支持看图（Vision）？[y/N]: ").strip().lower() in ("y", "yes")
         vflag = {"vision": True} if vision else {}
 
+        # 按模型能力表选合法最高思考档位（如 DeepSeek 为 max，Gemini 4 Neon 为 xhigh，普通 Gemini 4 / Qwen 为 high）
+        provider_type = _infer_provider(base_url)
+        caps = resolve_caps(model, provider_type)
+        effort_levels = [lv for lv in caps.levels if lv != OFF]
+        top_effort = effort_levels[-1] if effort_levels else "high"
+        if caps.can_disable:
+            light_thinking: dict = {"thinking": False}
+        else:
+            # Gemini 3/4 无法关闭思考：显式设为最低档 low，防止服务端静默按默认 high 跑子代理与自动审核
+            light_thinking = {"thinking": True, "reasoning_effort": effort_levels[0] if effort_levels else "low"}
+
         providers = {name: {"api_key": api_key, "base_url": base_url}}
-        # utility 走便宜档：DeepSeek 用 flash（正式名；旧名 deepseek-v4-flash 已退役、仅转发）；其他供应商与主力同模型
         utility_model = "deepseek-flash" if name == "deepseek" else model
-        roles = {
-            "main": {"provider": name, "model": model, "thinking": True, "reasoning_effort": "max", **vflag},
-            "sub": {"provider": name, "model": model, "thinking": False, **vflag},
-            "utility": {"provider": name, "model": utility_model, "thinking": False},
+        roles: dict[str, dict] = {
+            "main": {"provider": name, "model": model, "thinking": True, "reasoning_effort": top_effort, **vflag},
+            "sub": {"provider": name, "model": model, **light_thinking, **vflag},
+            "utility": {"provider": name, "model": utility_model, **light_thinking},
         }
 
-        extra = input("配置第二供应商（如视觉模型）？[y/N]: ").strip().lower()
-        if extra in ("y", "yes"):
-            menu2 = {
-                "1": ("qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.7-plus"),
-                "2": ("deepseek", "https://api.deepseek.com", "deepseek-flash"),  # v4-pro 不支持看图
-                "3": ("", "", ""),
-            }
-            console.print("  1. Qwen（视觉推荐）  2. DeepSeek  3. 自定义")
-            c2 = input("选择 [1-3，回车=1]: ").strip() or "1"
-            n2, b2, dm2 = menu2.get(c2, menu2["1"])
-            if not n2:
-                n2 = input("供应商名字: ").strip() or "provider2"
-                b2 = input("Base URL: ").strip()
-            k2 = input(f"{n2} 的 API Key: ").strip()
-            if dm2:
-                m2 = input(f"模型 [回车={dm2}]: ").strip() or dm2
-            else:
-                m2 = input("模型: ").strip()
-            if k2 and m2:
-                v2 = input("该模型支持视觉（看图）？[Y/n]: ").strip().lower() not in ("n", "no")
-                providers[n2] = {"api_key": k2, "base_url": b2}
-                # 独立 vision 角色：不动主力；/model n2:m2 切换时 vision 标志自动继承
-                roles["vision"] = {"provider": n2, "model": m2, "vision": v2}
-            else:
-                console.print("[yellow]第二供应商信息不全，已跳过[/yellow]")
+        # 主力已支持看图时直接完成，不再盘问第二供应商；仅在主力无视觉时给可选支线
+        if not vision:
+            extra = input("  主力模型不支持看图，要补充一个视觉供应商吗？[y/N]: ").strip().lower()
+            if extra in ("y", "yes"):
+                menu2 = {
+                    "1": ("deepseek", "https://api.deepseek.com", "deepseek-flash"),
+                    "2": ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-4-neon"),
+                    "3": ("qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.7-plus"),
+                    "4": ("", "", ""),
+                }
+                console.print("     1. DeepSeek (deepseek-flash)  2. Gemini  3. Qwen  4. 自定义")
+                c2 = input("  选择 [1-4，回车=1]: ").strip() or "1"
+                n2, b2, dm2 = menu2.get(c2, menu2["1"])
+                if not n2:
+                    n2 = input("  供应商名称: ").strip() or "provider2"
+                    b2 = input("  Base URL: ").strip()
+                k2 = _prompt_secret(f"  {n2} 的 API Key: ")
+                m2 = (input(f"  模型 [回车={dm2}]: ").strip() or dm2) if dm2 else input("  模型: ").strip()
+                if k2 and m2:
+                    kv2 = _infer_default_vision(n2, m2)
+                    v2 = kv2 if kv2 is not None else (
+                        input("  该模型支持视觉（看图）？[Y/n]: ").strip().lower() not in ("n", "no")
+                    )
+                    if n2 in providers and b2 == providers[n2]["base_url"]:
+                        pass
+                    else:
+                        providers[n2] = {"api_key": k2, "base_url": b2}
+                    roles["vision"] = {"provider": n2, "model": m2, "vision": v2}
+                else:
+                    console.print("  [yellow]视觉供应商信息不全，已跳过[/yellow]")
     except (KeyboardInterrupt, EOFError):
         console.print()
-        console.print("[dim]已取消[/dim]")
+        console.print("  [dim]已取消配置[/dim]")
         return cfg
 
     try:
@@ -338,23 +414,22 @@ def _onboarding(console: Console, cfg: Config) -> Config:
     data["roles"] = {**data.get("roles", {}), **roles}
     for k in LEGACY_TOP_LEVEL_KEYS:  # 旧版顶层字段已不再支持，留着会让 Config.load 报错
         data.pop(k, None)
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(
+    atomic_write_config(
+        config_path,
         json.dumps(data, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
     )
 
     console.print()
-    console.print(f"[green]✓ 配置已保存[/green] → [cyan]{config_path}[/cyan]")
-    summary = f"  main: {name}:{model}"
+    console.print(f"  [green]✓ 配置已就绪[/green] → [cyan]{config_path}[/cyan]")
+    summary = f"    主力模型: {name}:{model} (thinking {top_effort}" + (" · 支持看图)" if vision else ")")
     if "vision" in roles:
-        summary += f"   vision: {roles['vision']['provider']}:{roles['vision']['model']}"
-    console.print(summary)
+        summary += f"   视觉角色: {roles['vision']['provider']}:{roles['vision']['model']}"
+    console.print(f"[dim]{summary}[/dim]")
 
     try:
         return Config.load()
     except ConfigError as e:  # 向导只管 providers/roles，配置里别处仍有问题时照样报出来
-        console.print(f"[red]配置已写入，但仍有问题：{e}[/red]")
+        console.print(f"  [red]配置已写入，但仍有问题：{e}[/red]")
         return Config()
 
 
@@ -374,7 +449,145 @@ def _apply_profile(llm, cfg: Config, name: str) -> str:
     return ""
 
 
+def _format_cwd_display(cwd: Path | None = None) -> str:
+    """欢迎页展示用工作目录：位于用户主目录下时简写为 ~，其余原样展示。"""
+    p = (cwd or Path.cwd()).resolve()
+    try:
+        rel = p.relative_to(Path.home().resolve())
+        return "~" if str(rel) == "." else f"~/{rel.as_posix()}"
+    except (ValueError, OSError):
+        return str(p)
+
+
+def _format_mcp_status(mcp: MCPManager | None) -> str:
+    """已连接 MCP 的紧凑摘要（如 `MCP: searxng(4)`），不用英文复数模板 `server(s)/tool(s)`。"""
+    if mcp is None or mcp.server_count <= 0:
+        return ""
+    counts: dict[str, int] = {}
+    for srv in getattr(mcp, "_sessions", {}):
+        counts[srv] = 0
+    for tool in getattr(mcp, "_tools", []):
+        srv = getattr(tool, "server_name", "")
+        if srv:
+            counts[srv] = counts.get(srv, 0) + 1
+    parts = [f"{name}({cnt})" for name, cnt in counts.items()]
+    return f"MCP: {', '.join(parts)}" if parts else ""
+
+
+def _build_welcome_status_items(
+    *,
+    cwd: Path | None = None,
+    branch: str = "",
+    perm_mode: PermissionMode = PermissionMode.DEFAULT,
+    mcp: MCPManager | None = None,
+) -> list[str]:
+    """构建欢迎页状态条目：只保留安全锚点（cwd / 分支 / 高危权限），去掉与底栏重复的项。"""
+    items = [_format_cwd_display(cwd)]
+    if branch:
+        items.append(f"分支 {branch}")
+    mcp_brief = _format_mcp_status(mcp)
+    if mcp_brief:
+        items.append(mcp_brief)
+    if perm_mode == PermissionMode.SKIP:
+        items.append("⚠ 权限：跳过确认")
+    elif perm_mode == PermissionMode.AUTO:
+        items.append("权限：自动审核")
+    return items
+
+
+class _WarmupController:
+    """启动期后台预热控制器（完整 git 上下文 + MCP 连接）。
+
+    ensure_ready() 用 asyncio.shield 保护预热任务：慢速 MCP 预热期用户按 Esc 中断首轮时，
+    只取消当前轮次的等待而不杀死后台预热任务，防止已取消的 warmup_task 把后续所有轮次锁死；
+    若预热任务本身被外部取消或抛异常，则清理引用并标记完成以安全降级。
+    """
+
+    def __init__(
+        self,
+        *,
+        mcp: MCPManager,
+        registry: ToolRegistry,
+        warmup_state: dict[str, GitContext],
+        noninteractive: bool = False,
+        collect_git=collect_git_context,
+        on_rebuilt=None,
+    ) -> None:
+        self._mcp = mcp
+        self._registry = registry
+        self._warmup_state = warmup_state
+        self._noninteractive = noninteractive
+        self._collect_git = collect_git
+        self.on_rebuilt = on_rebuilt
+        self.task: asyncio.Task | None = None
+        self.done = False
+
+    async def _run(self) -> None:
+        log = logging.getLogger(__name__)
+        git_res, mcp_res = await asyncio.gather(
+            asyncio.to_thread(self._collect_git),
+            self._mcp.connect_all(),
+            return_exceptions=True,
+        )
+        if isinstance(git_res, GitContext):
+            self._warmup_state["git_ctx"] = git_res
+        elif isinstance(git_res, BaseException):
+            log.warning("后台采集 git 上下文失败，已安全降级: %s", git_res)
+        if isinstance(mcp_res, list):
+            if mcp_res:
+                self._mcp.register_tools(self._registry)
+        elif isinstance(mcp_res, BaseException):
+            log.warning("MCP 后台连接失败，已安全降级: %s", mcp_res)
+            if self._noninteractive:
+                print(f"MCP 连接失败: {mcp_res}", file=sys.stderr)
+        self.done = True
+        if self.on_rebuilt is not None:
+            self.on_rebuilt()
+
+    def start(self) -> None:
+        if self.done or self.task is not None:
+            return
+        self.task = asyncio.create_task(self._run())
+
+    async def ensure_ready(self) -> None:
+        if self.done:
+            return
+        if self.task is not None and self.task.cancelled():
+            logging.getLogger(__name__).warning("启动预热任务已取消，已安全降级")
+            self.task = None
+            self.done = True
+            return
+        if self.task is None:
+            self.start()
+        task = self.task
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.cancelled():
+                    logging.getLogger(__name__).warning("启动预热任务被取消，已安全降级")
+                    self.task = None
+                    self.done = True
+                    cur = asyncio.current_task()
+                    if cur is None or cur.cancelling() == 0:
+                        return
+                raise
+            except Exception as e:
+                logging.getLogger(__name__).warning("启动预热异常，已安全降级: %s", e)
+                self.task = None
+                self.done = True
+
+    async def close(self) -> None:
+        if self.task is not None and not self.task.done():
+            self.task.cancel()
+            try:
+                await self.task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+
 async def _async_main():
+    _sanitize_windows_vt_term()
     args = _parse_args()
     console = Console()
 
@@ -413,7 +626,10 @@ async def _async_main():
             console.print("[red]未配置模型供应商[/red]：运行 loongcli --setup，或按 README「配置」一节编辑 ~/.loongcli/config.json")
             sys.exit(1)
 
+    cost_tracker = CostTracker()
     router = ModelRouter.from_config(cfg)
+    if hasattr(router, "bind_cost_tracker"):
+        router.bind_cost_tracker(cost_tracker)
     llm = router.client("main")
     # 子代理用 sub 角色的 client（默认 thinking=False，更快更省）。不因"模型名与 main
     # 相同"就置 None——LLMClient 还携带 thinking/reasoning_effort/vision 等按角色不同的
@@ -503,17 +719,6 @@ async def _async_main():
         registry.register(web_tool)
 
     mcp = MCPManager(servers=cfg.mcp_servers)
-    mcp_status = ""
-    try:
-        mcp_tools = await mcp.connect_all()
-        if mcp_tools:
-            mcp.register_tools(registry)
-            mcp_status = f"MCP: {mcp.server_count} server(s), {mcp.tool_count} tool(s)"
-    except Exception as e:
-        if not noninteractive:
-            console.print(f"[yellow]MCP 连接失败: {e}[/yellow]")
-        else:
-            print(f"MCP 连接失败: {e}", file=sys.stderr)
 
     skill_registry = SkillRegistry(project_dir=Path.cwd(), extra_dirs=cfg.skill_dirs)
     skill_tool = SkillTool(skill_registry)
@@ -548,6 +753,7 @@ async def _async_main():
         sub_llm=sub_llm,
         telemetry=telemetry,
         hook_manager=hook_manager,
+        cost_tracker=cost_tracker,
     ))
     registry.register(BatchDelegateTool(
         task_manager=task_manager,
@@ -557,6 +763,7 @@ async def _async_main():
         sub_llm=sub_llm,
         telemetry=telemetry,
         hook_manager=hook_manager,
+        cost_tracker=cost_tracker,
     ))
     registry.register(TaskStatusTool(task_manager))
     registry.register(WaitTasksTool(task_manager))
@@ -574,17 +781,30 @@ async def _async_main():
     # messages[0] 就每轮都变，前缀缓存连同其后的全部对话历史一起作废。
     # 三者的实时性都另有更便宜的通道：git 用 git status、计划看 update_step 返回值、
     # 新记忆在 memorize 返回值里，故固定住不损失能力（提示词里各自标了快照）。
-    session_git_ctx = collect_git_context()
+    # 首屏前只做零子进程的 .git/HEAD 读取；完整 session_git_ctx 与 mcp.connect_all()
+    # 推迟到首屏画出 ❯ 后后台并发预热，并在用户发出第一条消息构造请求前 await 确保就绪。
+    fast_branch = read_git_branch_fast()
+    warmup_state: dict[str, GitContext] = {
+        "git_ctx": GitContext(is_repo=bool(fast_branch), branch=fast_branch),
+    }
     session_plan_text = plan_store.format_for_prompt()
     session_memory_index = memory.get_index(max_bytes=25_000)
+
+    warmup = _WarmupController(
+        mcp=mcp,
+        registry=registry,
+        warmup_state=warmup_state,
+        noninteractive=noninteractive,
+    )
 
     # 系统提示词的模型身份必须用实际生效的 main client（roles.main），
     # 身份按实际在用的 llm.model 告诉模型（曾读顶层 cfg.model，会把身份说错，如 qwen 被告知自己是 deepseek；该字段已于 2026-12-03 删除）
     system_prompt = get_system_prompt(model=llm.model, memory=memory, mcp=mcp, plan_store=plan_store,
-                                      skills=skill_registry, git_ctx=session_git_ctx,
+                                      skills=skill_registry, git_ctx=warmup_state["git_ctx"],
                                       plan_text=session_plan_text, memory_index=session_memory_index)
     # 压缩线：配置里写死了就用固定值；否则按当前模型的窗口实时算（/model 换模型后跟着变）
     compactor = Compactor(llm=llm, plan_store=plan_store, task_manager=task_manager, skill_registry=skill_registry,
+                          cost_tracker=cost_tracker,
                           **({"threshold": cfg.compact_threshold} if cfg.compact_threshold
                              else {"window_for": router.context_window_for_model}))
 
@@ -594,14 +814,19 @@ async def _async_main():
         perm_checker.auto_reviewer = AutoReviewer(utility_llm)
     # 自动召回默认关（cfg.auto_recall）：索引全量常驻，主模型需要时自己调 recall（todo 27.3b）
     recall_engine = RecallEngine(memory=memory, llm=utility_llm) if cfg.auto_recall else None
-    auto_extractor = AutoExtractor(
-        memory=memory, llm=utility_llm,
-        # 溯源：lambda 晚绑定，resume 换 session 后写入的记忆仍指向正确会话
-        session_provider=lambda: conversation.session_id,
+    # 退出时自动记忆提取默认关（cfg.auto_extract）：实跑中易产出单次个案/过程噪音，
+    # 设 config.json 的 auto_extract: true 可按需恢复
+    auto_extractor = (
+        AutoExtractor(
+            memory=memory, llm=utility_llm,
+            # 溯源：lambda 晚绑定，resume 换 session 后写入的记忆仍指向正确会话
+            session_provider=lambda: conversation.session_id,
+        )
+        if getattr(cfg, "auto_extract", False)
+        else None
     )
 
     checkpoint_mgr = CheckpointManager(cwd=Path.cwd())
-    cost_tracker = CostTracker()
 
     agent = AgentLoop(
         llm=llm,
@@ -616,7 +841,7 @@ async def _async_main():
             skill_registry=skill_registry,
             system_prompt_builder=lambda: get_system_prompt(
                 model=llm.model, memory=memory, mcp=mcp, plan_store=plan_store,
-                skills=skill_registry, git_ctx=session_git_ctx,
+                skills=skill_registry, git_ctx=warmup_state["git_ctx"],
                 plan_text=session_plan_text, memory_index=session_memory_index,
             ),
             recall_engine=recall_engine,
@@ -625,8 +850,10 @@ async def _async_main():
             auto_extractor=auto_extractor,
             checkpoint_manager=checkpoint_mgr,
             telemetry=telemetry,
+            ensure_ready=warmup.ensure_ready,
         ),
     )
+    warmup.on_rebuilt = agent._rebuild_system_prompt
     agent.cost_tracker = cost_tracker
     agent.plan_store = plan_store
     agent.lsp_manager = lsp_manager
@@ -637,7 +864,7 @@ async def _async_main():
         # Structured resume: rebuild context from state instead of raw messages
         from loongcli.core.compact import SUMMARY_MARKER, SUMMARY_ACK
         from loongcli.core.attachments import (
-            restore_files, plan_status, task_status,
+            restore_files, plan_status, task_status, format_interrupted_tasks,
             ATTACHMENT_MARKER, ATTACHMENT_ACK,
         )
         from loongcli.core.messages import injected
@@ -655,7 +882,7 @@ async def _async_main():
         ps = plan_status(plan_store)
         if ps:
             sections.append(ps)
-        ts = task_status(task_manager)
+        ts = format_interrupted_tasks(structured_state.get("active_tasks")) or task_status(task_manager)
         if ts:
             sections.append(ts)
         if sections:
@@ -688,31 +915,19 @@ async def _async_main():
             exit_code = await _run_noninteractive(agent, prompt, args, mcp)
         else:
             tui = TUI(memory=memory, config=cfg, skill_registry=skill_registry, plan_store=plan_store)
-            status_parts = [f"model: {llm.model}"]
-            if llm.vision:
-                status_parts[-1] += " (vision)"
-            thinking_label = llm.reasoning_effort if llm.thinking else "off"
-            status_parts.append(f"thinking: {thinking_label}")
-            git_ctx = collect_git_context()
-            if git_ctx.is_repo:
-                git_label = f"git: {git_ctx.branch}"
-                if git_ctx.dirty_files:
-                    git_label += f" ({len(git_ctx.dirty_files)} changed)"
-                status_parts.append(git_label)
-            ctx_files = find_project_context_files()
-            if ctx_files:
-                status_parts.append(f"LOONG.md: {len(ctx_files)} loaded")
-            skill_count = len(skill_registry.list_skills())
-            if skill_count:
-                status_parts.append(f"skills: {skill_count}")
-            if mcp_status:
-                status_parts.append(mcp_status)
-            if perm_mode == PermissionMode.SKIP:
-                status_parts.append("⚠ permissions: skip")
-            elif perm_mode == PermissionMode.AUTO:
-                status_parts.append("permissions: 自动审核")
-            await tui.start(agent, resumed=resumed, status_items=status_parts)
+            status_parts = _build_welcome_status_items(
+                cwd=Path.cwd(),
+                branch=fast_branch,
+                perm_mode=perm_mode,
+            )
+            await tui.start(
+                agent,
+                resumed=resumed,
+                status_items=status_parts,
+                on_started=warmup.start,
+            )
     finally:
+        await warmup.close()
         from loongcli.core.compact import _segment_turns, KEEP_RECENT_TURNS
         start = 1 if agent.messages and agent.messages[0].get("role") == "system" else 0
         turns = _segment_turns(agent.messages, start)
@@ -778,8 +993,7 @@ async def _async_main():
         await hook_manager.run(HookEvent.SESSION_END, {
             "session_id": conversation.session_id,
         })
-        if not noninteractive:
-            await mcp.disconnect_all()
+        await mcp.disconnect_all()
         await lsp_manager.shutdown_all()
     return exit_code
 

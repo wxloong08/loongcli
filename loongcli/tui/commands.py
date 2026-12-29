@@ -8,8 +8,11 @@ from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
 from rich.markup import escape
+from rich.padding import Padding
 from loongcli.tui.mdstream import LeftMarkdown as Markdown   # 原版 h1 套满宽盒子，拉窄窗口会碎
-from loongcli.tui.cards import section
+from loongcli.tui.cards import Section, section
+
+_CMD_PADDING = (0, 2)  # 与 TUI.PADDING 对齐：斜杠命令输出统一 2 格左缩进
 
 
 if TYPE_CHECKING:
@@ -45,6 +48,13 @@ class CommandContext:
         self.tui = tui
         self.config = config
 
+    def print(self, renderable: Any, *, highlight: bool = True) -> None:
+        """统一补齐 2 格左缩进（对齐滚动区左缘；Section 自带缩进不重复包裹）。"""
+        if isinstance(renderable, Section):
+            self.console.print(renderable)
+            return
+        self.console.print(Padding(renderable, _CMD_PADDING, expand=False), highlight=highlight)
+
 
 class CommandRegistry:
     def __init__(self):
@@ -70,7 +80,7 @@ class HelpCommand(SlashCommand):
             usage = f" {cmd.usage}" if cmd.usage else ""
             lines.append(f"  [bold cyan]/{cmd.name}[/bold cyan]{usage} — {cmd.description}")
         lines.append(f"  [bold cyan]/exit[/bold cyan] — 退出")
-        ctx.console.print(section("\n".join(lines), title="命令列表"))
+        ctx.print(section("\n".join(lines), title="命令列表"))
 
 
 class ClearCommand(SlashCommand):
@@ -81,10 +91,21 @@ class ClearCommand(SlashCommand):
         agent = ctx.agent
         if agent.conversation_store:
             agent.conversation_store.archive_segment(agent.messages, reason="clear")
-        system_msgs = [m for m in agent.messages if m["role"] == "system"]
-        agent.messages = system_msgs
+        agent.messages = (
+            agent.messages[:1]
+            if agent.messages and agent.messages[0].get("role") == "system"
+            else []
+        )
         agent._last_prompt_tokens = 0
-        ctx.console.print("[cyan]✓ 对话已清空[/cyan]")
+        agent._calibrate_after_compact = False
+        if getattr(agent, "_file_read_state", None) is not None:
+            agent._file_read_state.clear()
+        if getattr(agent, "_queued_user_inputs", None) is not None:
+            agent._queued_user_inputs.clear()
+        if ctx.tui is not None and getattr(ctx.tui, "detail_store", None) is not None:
+            ctx.tui.detail_store.clear()
+        agent._persist()
+        ctx.print("[cyan]✓ 对话已清空[/cyan]")
 
 
 def _vision_for_model(config, model: str) -> bool:
@@ -114,8 +135,8 @@ def _persist_main_role(
     # 会退成 False，无条件写会把用户手工设的 roles.main.vision:true 清掉。显式关闭请编辑 config。
     if vision:
         main["vision"] = True
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    from loongcli.core.config import atomic_write_config
+    atomic_write_config(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     return str(path)
 
 
@@ -125,7 +146,7 @@ def _print_snap(ctx: CommandContext, llm) -> None:
     note = snap_llm(ctx.config, llm)
     if note:
         # highlight=False：Rich 默认把文本里的数字自动上色（gemini-4-hydrogen 的 4 变白）；escape 防模型名里的 [ 被当成标记
-        ctx.console.print(f"[yellow]{escape(note)}[/yellow]", highlight=False)
+        ctx.print(f"[yellow]{escape(note)}[/yellow]", highlight=False)
 
 
 def _switch_entry(ctx: CommandContext, entry, level: str | None = None) -> None:
@@ -134,13 +155,13 @@ def _switch_entry(ctx: CommandContext, entry, level: str | None = None) -> None:
     try:
         note = switch_to(entry, ctx.config, llm, level)
     except ValueError as e:
-        ctx.console.print(f"[red]{e}[/red]")
+        ctx.print(f"[red]{e}[/red]")
         return
     effort = llm.reasoning_effort if llm.thinking else "off"
-    ctx.console.print(f"[green]✓ 已切换到[/green] [bold cyan]{escape(entry.label)}[/bold cyan] "
+    ctx.print(f"[green]✓ 已切换到[/green] [bold cyan]{escape(entry.label)}[/bold cyan] "
                       f"[dim]({escape(entry.model)} · {escape(entry.provider)} · 思考 {effort})[/dim]", highlight=False)
     if note:
-        ctx.console.print(f"[yellow]{escape(note)}[/yellow]", highlight=False)
+        ctx.print(f"[yellow]{escape(note)}[/yellow]", highlight=False)
 
 
 def _switch_provider(ctx: CommandContext, prov_name: str, prov, model: str, save: bool, via: str = "") -> None:
@@ -148,13 +169,13 @@ def _switch_provider(ctx: CommandContext, prov_name: str, prov, model: str, save
     llm = ctx.agent.llm
     llm.switch(model=model, api_key=prov.api_key, base_url=prov.base_url,
                vision=_vision_for_model(ctx.config, model))
-    ctx.console.print(
+    ctx.print(
         f"[green]✓ 已切换到[/green] [bold cyan]{escape(model)}[/bold cyan] "
         f"[dim]@ {escape(prov.base_url)}{escape(via)}[/dim]", highlight=False)
     _print_snap(ctx, llm)
     if save:
         p = _persist_main_role(model, prov_name, llm.vision)
-        ctx.console.print(f"[dim]✓ 已持久化到 roles.main → {escape(str(p))}[/dim]", highlight=False)
+        ctx.print(f"[dim]✓ 已持久化到 roles.main → {escape(str(p))}[/dim]", highlight=False)
 
 
 async def _open_model_picker(ctx: CommandContext, query: str = "") -> bool:
@@ -172,7 +193,7 @@ async def _open_model_picker(ctx: CommandContext, query: str = "") -> bool:
     picker = ModelPicker(entries, current=current_index(entries, llm), level=current_level(llm), query=query)
     picked = await tui._bar.pick_model(picker)
     if picked is None:
-        ctx.console.print("[dim]切换模型 → （Esc，未改动）[/dim]")
+        ctx.print("[dim]切换模型 → （Esc，未改动）[/dim]")
         return True
     entry, level = picked
     _switch_entry(ctx, entry, level)
@@ -191,11 +212,11 @@ class ModelCommand(SlashCommand):
         args = [a for a in args if not a.startswith("--")]
         providers = ", ".join(ctx.config.providers) if ctx.config and ctx.config.providers else "无"
         if unknown:
-            ctx.console.print(f"[red]未知选项：{escape(' '.join(unknown))}[/red]（/model 只认 --save）", highlight=False)
+            ctx.print(f"[red]未知选项：{escape(' '.join(unknown))}[/red]（/model 只认 --save）", highlight=False)
             return
         if len(args) > 1:
             # 第二个词以前被静默丢掉（/model gemini-4-hydrogen google 照样留在原端点）：明确拒绝，指向已有的 provider:model 写法
-            ctx.console.print(
+            ctx.print(
                 f"[red]/model 只接受一个模型参数[/red]，多出：{escape(' '.join(args[1:]))}。"
                 f"跨供应商用 /model <provider>:<model>，如 /model gemini:gemini-4-hydrogen（已配置的 provider：{escape(providers)}）",
                 highlight=False)
@@ -204,16 +225,16 @@ class ModelCommand(SlashCommand):
             return
         if not args:
             vision_label = " [magenta](vision)[/magenta]" if getattr(llm, "vision", False) else ""
-            ctx.console.print(
+            ctx.print(
                 f"当前模型: [bold cyan]{escape(llm.model)}[/bold cyan]{vision_label} "
                 f"[dim]{escape(getattr(llm, 'base_url', ''))}[/dim]", highlight=False
             )
             if ctx.config and ctx.config.model_profiles:
                 names = ", ".join(ctx.config.list_profiles())
-                ctx.console.print(f"可用 profiles: [dim]{names}[/dim]")
+                ctx.print(f"可用 profiles: [dim]{names}[/dim]")
             if ctx.config and ctx.config.providers:
                 names = ", ".join(ctx.config.providers)
-                ctx.console.print(f"可用 providers: [dim]{names}[/dim]（跨供应商用 /model <provider>:<model>）")
+                ctx.print(f"可用 providers: [dim]{names}[/dim]（跨供应商用 /model <provider>:<model>）")
             return
 
         name = args[0]
@@ -223,7 +244,7 @@ class ModelCommand(SlashCommand):
             prov_name, _, model = name.partition(":")
             prov = (ctx.config.providers or {}).get(prov_name) if ctx.config else None
             if not prov or not model:
-                ctx.console.print(f"[red]未配置 provider '{escape(prov_name)}'[/red]（见 config.json providers 段，"
+                ctx.print(f"[red]未配置 provider '{escape(prov_name)}'[/red]（见 config.json providers 段，"
                                   f"已配置：{escape(providers)}）", highlight=False)
                 return
             _switch_provider(ctx, prov_name, prov, model, save)
@@ -236,10 +257,10 @@ class ModelCommand(SlashCommand):
             try:
                 p = resolve_profile(ctx.config, name)
             except ProfileError as e:
-                ctx.console.print(f"[red]{e}[/red]")
+                ctx.print(f"[red]{e}[/red]")
                 return
             llm.switch(model=p.model, api_key=p.api_key, base_url=p.base_url, vision=p.vision)
-            ctx.console.print(
+            ctx.print(
                 f"[green]✓ 已切换到 profile[/green] [bold cyan]{escape(name)}[/bold cyan] "
                 f"(model={escape(p.model)}, base_url={escape(p.base_url)})", highlight=False
             )
@@ -256,7 +277,7 @@ class ModelCommand(SlashCommand):
                 if await _open_model_picker(ctx, query=name):
                     return
                 names = "、".join(f"{e.label}（{e.model}）" for e in found)
-                ctx.console.print(f"[yellow]「{escape(name)}」匹配到多个模型：{escape(names)}。请写得更具体些[/yellow]",
+                ctx.print(f"[yellow]「{escape(name)}」匹配到多个模型：{escape(names)}。请写得更具体些[/yellow]",
                                   highlight=False)
                 return
 
@@ -273,26 +294,26 @@ class ModelCommand(SlashCommand):
                 return
             where = escape(getattr(llm, "base_url", ""))
             if not matches:
-                ctx.console.print(
+                ctx.print(
                     f"[red]未切换：{escape(name)} 是 {family} 的模型，当前端点 {where} 只提供 {here} 的模型，"
                     f"config 里也没有 {family} 的 provider[/red]（已配置：{escape(providers)}）", highlight=False)
             else:
                 opts = "、".join(f"/model {n}:{name}" for n in matches)
-                ctx.console.print(
+                ctx.print(
                     f"[red]未切换：{escape(name)} 不在当前端点 {where} 上，有多个 {family} provider 可选[/red]：{escape(opts)}",
                     highlight=False)
             return
 
         # 裸模型名：同供应商换模型（端点不动）；vision 按 roles 同名绑定解析
         llm.switch(model=name, vision=_vision_for_model(ctx.config, name))
-        ctx.console.print(
+        ctx.print(
             f"[green]✓ 模型已切换为[/green] [bold cyan]{escape(name)}[/bold cyan] "
             f"[dim]（端点不变: {escape(getattr(llm, 'base_url', ''))}）[/dim]", highlight=False
         )
         _print_snap(ctx, llm)
         if save:
             p = _persist_main_role(name, None, llm.vision)
-            ctx.console.print(f"[dim]✓ 已持久化到 roles.main → {escape(str(p))}[/dim]", highlight=False)
+            ctx.print(f"[dim]✓ 已持久化到 roles.main → {escape(str(p))}[/dim]", highlight=False)
 
 
 class CompactCommand(SlashCommand):
@@ -302,22 +323,46 @@ class CompactCommand(SlashCommand):
     async def run(self, args: list[str], ctx: CommandContext) -> None:
         agent = ctx.agent
         if not agent.compactor:
-            ctx.console.print("[yellow]Compact 未启用[/yellow]")
+            ctx.print("[yellow]Compact 未启用[/yellow]")
             return
         before = len(agent.messages)
         if before <= 12:
-            ctx.console.print("[dim]对话太短，无需压缩[/dim]")
+            ctx.print("[dim]对话太短，无需压缩[/dim]")
             return
+        active_skill_fn = getattr(agent, "_detect_active_skill", None)
+        active_skill = active_skill_fn() if callable(active_skill_fn) else None
+        if not isinstance(active_skill, str):
+            active_skill = None
+        pre_tokens = getattr(agent, "_last_prompt_tokens", 0)
+        if not isinstance(pre_tokens, int):
+            pre_tokens = 0
         if agent.conversation_store:
             agent.conversation_store.archive_segment(agent.messages, reason="manual-compact")
         try:
-            agent.messages = await agent.compactor.compact(agent.messages)
+            agent.messages = await agent.compactor.compact(
+                agent.messages,
+                active_skill=active_skill,
+                mode="manual",
+                pre_tokens=pre_tokens,
+            )
         except Exception as e:
+            if getattr(agent, "_compact_breaker", None) is not None:
+                agent._compact_breaker.record_failure()
+            if getattr(agent, "telemetry", None) is not None:
+                agent.telemetry.emit("compact", mode="manual", before=before, after=len(agent.messages), ok=False)
             # 压缩失败（如空摘要守卫触发）保留原历史，不让手动 /compact 击穿 TUI
-            ctx.console.print(f"[yellow]压缩失败，历史未变动: {e}[/yellow]")
+            ctx.print(f"[yellow]压缩失败，历史未变动: {e}[/yellow]")
             return
+        if getattr(agent, "_compact_breaker", None) is not None:
+            agent._compact_breaker.record_success()
+        agent._rebuild_system_prompt()
+        agent._last_prompt_tokens = 0
+        agent._calibrate_after_compact = True
+        agent._persist()
         after = len(agent.messages)
-        ctx.console.print(f"[cyan]✓ 已压缩: {before} → {after} 条消息[/cyan]")
+        if getattr(agent, "telemetry", None) is not None:
+            agent.telemetry.emit("compact", mode="manual", before=before, after=after, ok=True)
+        ctx.print(f"[cyan]✓ 已压缩: {before} → {after} 条消息[/cyan]")
 
 
 class RememberCommand(SlashCommand):
@@ -327,15 +372,15 @@ class RememberCommand(SlashCommand):
 
     async def run(self, args: list[str], ctx: CommandContext) -> None:
         if not ctx.memory:
-            ctx.console.print("[red]记忆功能未启用[/red]")
+            ctx.print("[red]记忆功能未启用[/red]")
             return
         if len(args) < 3:
-            ctx.console.print(f"[yellow]用法: /{self.name} {self.usage}[/yellow]")
+            ctx.print(f"[yellow]用法: /{self.name} {self.usage}[/yellow]")
             return
         name, description = args[0], args[1]
         content = " ".join(args[2:])
         saved = ctx.memory.save(name=name, description=description, type="project", content=content)
-        ctx.console.print(f"[green]✓ 已保存[/green] {saved}: {description}")
+        ctx.print(f"[green]✓ 已保存[/green] {saved}: {description}")
 
 
 class ForgetCommand(SlashCommand):
@@ -345,16 +390,16 @@ class ForgetCommand(SlashCommand):
 
     async def run(self, args: list[str], ctx: CommandContext) -> None:
         if not ctx.memory:
-            ctx.console.print("[red]记忆功能未启用[/red]")
+            ctx.print("[red]记忆功能未启用[/red]")
             return
         if len(args) < 1:
-            ctx.console.print(f"[yellow]用法: /{self.name} {self.usage}[/yellow]")
+            ctx.print(f"[yellow]用法: /{self.name} {self.usage}[/yellow]")
             return
         name = args[0]
         if ctx.memory.delete(name):
-            ctx.console.print(f"[green]✓ 已删除[/green] {name}")
+            ctx.print(f"[green]✓ 已删除[/green] {name}")
         else:
-            ctx.console.print("[yellow]未找到对应记忆[/yellow]")
+            ctx.print("[yellow]未找到对应记忆[/yellow]")
 
 
 class MemoriesCommand(SlashCommand):
@@ -363,16 +408,16 @@ class MemoriesCommand(SlashCommand):
 
     async def run(self, args: list[str], ctx: CommandContext) -> None:
         if not ctx.memory:
-            ctx.console.print("[red]记忆功能未启用[/red]")
+            ctx.print("[red]记忆功能未启用[/red]")
             return
         entries = ctx.memory.list_all()
         if not entries:
-            ctx.console.print("[dim]（暂无记忆）[/dim]")
+            ctx.print("[dim]（暂无记忆）[/dim]")
             return
         lines = []
         for e in entries:
             lines.append(f"[{e['type']}] {e['name']} — {e['description']}")
-        ctx.console.print(section("\n".join(lines), title="记忆"))
+        ctx.print(section("\n".join(lines), title="记忆"))
 
 
 class InitCommand(SlashCommand):
@@ -383,11 +428,11 @@ class InitCommand(SlashCommand):
         from pathlib import Path
         target = Path.cwd() / "LOONG.md"
         if target.exists():
-            ctx.console.print(f"[yellow]LOONG.md 已存在: {target}[/yellow]")
+            ctx.print(f"[yellow]LOONG.md 已存在: {target}[/yellow]")
             return
         target.write_text(LOONG_TEMPLATE, encoding="utf-8")
-        ctx.console.print(f"[green]✓ 已创建 LOONG.md[/green] — {target}")
-        ctx.console.print("[dim]编辑此文件来配置项目指引，重启 loongcli 后生效[/dim]")
+        ctx.print(f"[green]✓ 已创建 LOONG.md[/green] — {target}")
+        ctx.print("[dim]编辑此文件来配置项目指引，重启 loongcli 后生效[/dim]")
 
 
 class ThinkCommand(SlashCommand):
@@ -403,30 +448,30 @@ class ThinkCommand(SlashCommand):
         caps = caps_for(ctx.config, llm)
         if not args:
             status = "开启" if llm.thinking else "关闭"
-            ctx.console.print(
+            ctx.print(
                 f"思考模式: [bold cyan]{status}[/bold cyan]  "
                 f"强度: [bold cyan]{llm.reasoning_effort}[/bold cyan]"
             )
             note = "" if caps.verified else "（供应商默认、未核实；可在 config 里用 thinking_levels 覆盖）"
-            ctx.console.print(f"[dim]{llm.model} 可选档位: {' / '.join(caps.levels)}{note}[/dim]")
+            ctx.print(f"[dim]{llm.model} 可选档位: {' / '.join(caps.levels)}{note}[/dim]")
             return
 
         arg = args[0].lower()
         if arg == "on":
             level = caps.snap(llm.reasoning_effort)
             if level == "off":
-                ctx.console.print(f"[yellow]{llm.model} 没有可开启的思考档位[/yellow]")
+                ctx.print(f"[yellow]{llm.model} 没有可开启的思考档位[/yellow]")
                 return
             apply_level(llm, level)
-            ctx.console.print(f"[green]✓ 思考模式已开启[/green] (effort={level})")
+            ctx.print(f"[green]✓ 思考模式已开启[/green] (effort={level})")
         elif arg in caps.levels:
             apply_level(llm, arg)
             if arg == "off":
-                ctx.console.print("[green]✓ 思考模式已关闭[/green]")
+                ctx.print("[green]✓ 思考模式已关闭[/green]")
             else:
-                ctx.console.print(f"[green]✓ 思考模式已开启[/green] effort=[bold cyan]{arg}[/bold cyan]")
+                ctx.print(f"[green]✓ 思考模式已开启[/green] effort=[bold cyan]{arg}[/bold cyan]")
         else:
-            ctx.console.print(f"[yellow]{unsupported_message(caps, llm.model, arg)}[/yellow]")
+            ctx.print(f"[yellow]{unsupported_message(caps, llm.model, arg)}[/yellow]")
 
 
 class UsageCommand(SlashCommand):
@@ -459,7 +504,7 @@ class UsageCommand(SlashCommand):
                         f"({rc.calls} calls, {rc.model}{role_bound})"
                     )
 
-        ctx.console.print(section("\n".join(lines), title="Token 用量"))
+        ctx.print(section("\n".join(lines), title="Token 用量"))
 
 
 LOONG_TEMPLATE = """\
@@ -481,51 +526,50 @@ LOONG_TEMPLATE = """\
 
 class PlanCommand(SlashCommand):
     name = "plan"
-    description = "进入规划模式：先调研、再规划、用户审批后执行"
-    usage = "[任务描述]"
+    description = "切换规划模式（/plan 切换，/plan off 退出，/plan <任务> 进入并规划）"
+    usage = "[off | on | 任务描述]"
+
+    @staticmethod
+    def _refresh_bar(ctx: CommandContext) -> None:
+        bar = getattr(ctx.tui, "_bar", None) if ctx.tui is not None else None
+        if bar is not None:
+            bar._invalidate()
 
     async def run(self, args: list[str], ctx: CommandContext) -> None:
         if not args:
             if ctx.agent.plan_mode:
-                ctx.console.print("[cyan]当前已在规划模式中[/cyan]")
-            elif ctx.agent._active_plan_id and ctx.agent.plan_store:
-                plan = ctx.agent.plan_store.load(ctx.agent._active_plan_id)
-                if plan:
-                    ctx.console.print(section(Markdown(plan.format_summary()), title="活跃计划"))
-                else:
-                    ctx.console.print("[dim]没有活跃计划[/dim]")
+                ctx.agent.exit_plan_mode()
+                ctx.print("[cyan]已退出规划模式 — 恢复正常执行模式[/cyan]")
             else:
-                ctx.console.print(f"[yellow]用法: /{self.name} {self.usage}[/yellow]")
+                ctx.agent.enter_plan_mode()
+                ctx.print("[cyan]已进入规划模式（只读）— 再次输入 /plan 或 /plan off 可退出[/cyan]")
+            self._refresh_bar(ctx)
+            return
+
+        if len(args) == 1 and args[0].lower() == "off":
+            if ctx.agent.plan_mode:
+                ctx.agent.exit_plan_mode()
+                ctx.print("[cyan]已退出规划模式 — 恢复正常执行模式[/cyan]")
+            else:
+                ctx.print("[dim]当前未处于规划模式[/dim]")
+            self._refresh_bar(ctx)
+            return
+
+        if len(args) == 1 and args[0].lower() == "on":
+            if ctx.agent.plan_mode:
+                ctx.print("[cyan]当前已在规划模式中[/cyan]")
+            else:
+                ctx.agent.enter_plan_mode()
+                ctx.print("[cyan]已进入规划模式（只读）— 再次输入 /plan 或 /plan off 可退出[/cyan]")
+            self._refresh_bar(ctx)
             return
 
         ctx.agent.enter_plan_mode()
-        ctx.console.print("[cyan]已进入规划模式 — Agent 将先调研再规划[/cyan]")
+        ctx.print("[cyan]已进入规划模式 — Agent 将先调研再规划[/cyan]")
+        self._refresh_bar(ctx)
 
         task_desc = " ".join(args)
         await ctx.tui._handle_agent_response(ctx.agent, task_desc)
-
-
-class GoalCommand(SlashCommand):
-    name = "goal"
-    description = "设定目标，Agent 自动规划并执行直到完成（/goal stop 结束，/goal 查看状态）"
-    usage = "<目标描述>"
-
-    async def run(self, args: list[str], ctx: CommandContext) -> None:
-        tui = ctx.tui
-        if not args:
-            status = tui.describe_goal() if tui is not None else ""
-            if status:
-                from rich.text import Text
-                ctx.console.print(Text(status))
-            else:
-                ctx.console.print(f"[yellow]用法: /{self.name} {self.usage}；/{self.name} stop 结束当前目标[/yellow]")
-            return
-        if len(args) == 1 and args[0].lower() == "stop":
-            tui.stop_goal(ctx.agent)
-            return
-
-        description = " ".join(args)
-        await tui.run_goal(ctx.agent, description)
 
 
 class WebCommand(SlashCommand):
@@ -548,13 +592,13 @@ class WebCommand(SlashCommand):
                 # ctx.memory 为 None 时 WebAPI 自建全局 store 兜底
                 cls._server = create_server(api=WebAPI(memory_store=ctx.memory))
             except OSError as exc:
-                ctx.console.print(f"[red]Web 服务启动失败: {exc}[/red]")
+                ctx.print(f"[red]Web 服务启动失败: {exc}[/red]")
                 return
             thread = threading.Thread(target=cls._server.serve_forever, daemon=True)
             thread.start()
 
         url = server_url(cls._server)
-        ctx.console.print(f"[cyan]Web 页面: [link={url}]{url}[/link]（随 TUI 退出关闭）[/cyan]")
+        ctx.print(f"[cyan]Web 页面: [link={url}]{url}[/link]（随 TUI 退出关闭）[/cyan]")
         webbrowser.open(url)
 
 
@@ -579,9 +623,9 @@ class ConfigCommand(SlashCommand):
                     import subprocess
                     opener = "open" if sys.platform == "darwin" else "xdg-open"
                     subprocess.Popen([opener, str(path)])
-                ctx.console.print(f"[cyan]✓ 已用系统编辑器打开[/cyan] {path}")
+                ctx.print(f"[cyan]✓ 已用系统编辑器打开[/cyan] {path}")
             except Exception as e:
-                ctx.console.print(f"[red]打开失败: {e}[/red]（路径: {path}）")
+                ctx.print(f"[red]打开失败: {e}[/red]（路径: {path}）")
             return
 
         llm = ctx.agent.llm
@@ -605,7 +649,7 @@ class ConfigCommand(SlashCommand):
                 lines.append(f"  {rname}: {bind.provider}:{bind.model}{vis}")
         lines.append("")
         lines.append(f"[dim]文件: {path}   （/config open 打开编辑；/model x:y --save 持久化主力）[/dim]")
-        ctx.console.print(section("\n".join(lines), title="配置"))
+        ctx.print(section("\n".join(lines), title="配置"))
 
 
 class VerboseCommand(SlashCommand):
@@ -614,13 +658,13 @@ class VerboseCommand(SlashCommand):
 
     async def run(self, args: list[str], ctx: CommandContext) -> None:
         if ctx.tui is None:
-            ctx.console.print("[yellow]当前上下文没有 TUI，无法切换[/yellow]")
+            ctx.print("[yellow]当前上下文没有 TUI，无法切换[/yellow]")
             return
         ctx.tui.verbose = not getattr(ctx.tui, "verbose", False)
         if ctx.tui.verbose:
-            ctx.console.print("[cyan]✓ 详细模式已开启[/cyan]（⚙ 常驻行 + 结果原文）")
+            ctx.print("[cyan]✓ 详细模式已开启[/cyan]（⚙ 常驻行 + 结果原文；也可随时按 Ctrl+O 在全屏详情页查阅）")
         else:
-            ctx.console.print("[cyan]✓ 折叠模式已恢复[/cyan]（● 工具行 + ⎿ 统计/diff）")
+            ctx.print("[cyan]✓ 极简折叠模式已恢复[/cyan]（主界面单行摘要，按 Ctrl+O 查看完整思考与工具输出）")
 
 
 class RollbackCommand(SlashCommand):
@@ -631,11 +675,11 @@ class RollbackCommand(SlashCommand):
     async def run(self, args: list[str], ctx: CommandContext) -> None:
         mgr = getattr(ctx.agent, "checkpoint_manager", None)
         if not mgr:
-            ctx.console.print("[yellow]checkpoint 未启用[/yellow]")
+            ctx.print("[yellow]checkpoint 未启用[/yellow]")
             return
         snaps = mgr.list_checkpoints()
         if not snaps:
-            ctx.console.print("[dim]（本会话暂无快照——write_file/edit_file 修改文件前自动生成）[/dim]")
+            ctx.print("[dim]（本会话暂无快照——write_file/edit_file 修改文件前自动生成）[/dim]")
             return
 
         if not args:
@@ -646,7 +690,7 @@ class RollbackCommand(SlashCommand):
                 label = f"  [dim]({s['label']})[/dim]" if s["label"] else ""
                 lines.append(f"  [bold cyan]{i:>2}[/bold cyan]  {ts}  {files}{label}")
             lines.append("\n  [dim]/rollback <序号> 恢复到该次修改前的内容[/dim]")
-            ctx.console.print(section("\n".join(lines), title="文件快照（新→旧）"))
+            ctx.print(section("\n".join(lines), title="文件快照（新→旧）"))
             return
 
         try:
@@ -654,19 +698,19 @@ class RollbackCommand(SlashCommand):
             if not 1 <= idx <= len(snaps):
                 raise ValueError
         except ValueError:
-            ctx.console.print(f"[red]无效序号：{args[0]}（可选 1–{len(snaps)}）[/red]")
+            ctx.print(f"[red]无效序号：{args[0]}（可选 1–{len(snaps)}）[/red]")
             return
 
         snap = snaps[idx - 1]
         # 回滚本身也可反悔：先对目标文件的当前状态存一个快照，再恢复
         mgr.save(snap["files"], label="rollback 前状态")
         if mgr.restore(snap["id"], keep=True):
-            ctx.console.print(
+            ctx.print(
                 f"[green]✓ 已恢复到快照 {idx}[/green]：{'、'.join(snap['files'])}"
             )
-            ctx.console.print("[dim]反悔可再 /rollback 选「rollback 前状态」快照[/dim]")
+            ctx.print("[dim]反悔可再 /rollback 选「rollback 前状态」快照[/dim]")
         else:
-            ctx.console.print("[red]恢复失败（快照可能已被淘汰）[/red]")
+            ctx.print("[red]恢复失败（快照可能已被淘汰）[/red]")
 
 
 def create_default_registry() -> CommandRegistry:
@@ -679,7 +723,6 @@ def create_default_registry() -> CommandRegistry:
     registry.register(ForgetCommand())
     registry.register(MemoriesCommand())
     registry.register(PlanCommand())
-    registry.register(GoalCommand())
     registry.register(InitCommand())
     registry.register(UsageCommand())
     registry.register(ThinkCommand())

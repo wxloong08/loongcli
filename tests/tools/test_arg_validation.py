@@ -262,6 +262,20 @@ async def test_mcp_anyof_nullable_and_multi_union(probe_reg):
     })
     _assert_err("mcp__fetch", err, "max_chars")
 
+    # 多非空分支 anyOf 拒绝不在任何分支内的布尔/数组等类型，且字符串数字优先走 string 分支不误转 int
+    out_str_digits = json.loads(await reg.execute_by_name("mcp__fetch", {
+        "url": "https://example.com",
+        "nullable_req": "ok",
+        "union_id": "007",
+    }))
+    assert out_str_digits["union_id"] == "007"
+    err_union = await reg.execute_by_name("mcp__fetch", {
+        "url": "https://example.com",
+        "nullable_req": "ok",
+        "union_id": True,
+    })
+    _assert_err("mcp__fetch", err_union, "union_id", "string / integer", "boolean")
+
 
 # ── 6. 真实内建工具端到端回归（背景点名的全部真实事故场景） ──
 
@@ -364,6 +378,25 @@ async def test_real_wait_tasks_and_plan_reject_string_as_array_and_bad_step_stat
     })
     _assert_err("plan", crit_err, "steps[0].criteria", "array")
     assert store.list_plans() == []
+
+    # 多分支 anyOf[string, object]：真实 ToolRegistry 链路同时支持纯字符串步骤与对象步骤，并拒绝非法元素类型
+    bad_step_item = await p_reg.execute_by_name("plan", {
+        "operation": "create",
+        "title": "T",
+        "steps": [123],
+    })
+    _assert_err("plan", bad_step_item, "steps[0]", "string / object", "integer")
+    assert store.list_plans() == []
+
+    str_plan_ok = await p_reg.execute_by_name("plan", {
+        "operation": "create",
+        "title": "轻量字符串步骤",
+        "steps": ["第一步纯文本", {"description": "第二步带判据", "criteria": ["单测全绿"]}],
+    })
+    assert "计划已创建" in str_plan_ok
+    str_pid = store.list_plans()[0].id
+    assert [s.description for s in store.load(str_pid).steps] == ["第一步纯文本", "第二步带判据"]
+    store.delete(str_pid)
 
     # 正常创建计划后，校验 step=True、非法 step_status、evidence 传 dict、evidence[].criterion=True 均被拦且不污染落盘
     await p_reg.execute_by_name("plan", {

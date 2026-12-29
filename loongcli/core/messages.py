@@ -36,6 +36,7 @@ IMAGE_REF_PREFIX = "loongimg://"
 KEEP_RECENT_IMAGES = 5
 IMAGE_DROPPED_PLACEHOLDER = "[图片已省略：超出保留窗口]"
 IMAGE_LOST_PLACEHOLDER = "[图片已丢失：本地图片缓存不存在]"
+NO_VISION_HISTORY_IMAGE_PLACEHOLDER = "[历史图片已省略：当前模型未开启 vision]"
 
 # 识别输入里的图片路径：双/单引号包裹，或无空格的裸路径。终端拖文件通常粘贴成路径。
 _IMG_EXT = r"png|jpe?g|gif|webp|bmp"
@@ -51,16 +52,45 @@ _IMG_PATH_RE = re.compile(
 # REMIND_LINE 一致，改了要重跑评测。只发给模型；回放、会话预览、web 查看时用 strip_memory_reminder 去掉
 MEMORY_REMINDER = "\n\n（回答前对照系统提示里的记忆索引：适用的记忆必须照做，需要细节先用 recall 取正文。）"
 
+# 规划模式尾注（只追加在消息尾部、绝不改写 messages[0]，保住前缀 KV 缓存）
+PLAN_MODE_REMINDER = (
+    "\n\n<system-reminder>"
+    "当前处于规划模式（只读）：禁止写入/修改文件或执行破坏性命令，仅可使用只读调研工具"
+    "（`read_file`、只读 `shell`、`recall`、`search_history`、`skill`、"
+    "只读 `delegate`/`batch_delegate` 及已配置的只读/调研工具）。"
+    "若用户的请求本身仅为只读调研、分析或问答，无需后续修改文件或执行变更操作，"
+    "调研完成后直接输出文字结论即可，不要创建 plan，也不要调用 `exit_plan_mode`。"
+    "若任务需要后续修改或执行变更，请在调研完成后用 plan 工具创建或更新计划，"
+    "再调用 `exit_plan_mode` 提交用户审批。"
+    "</system-reminder>"
+)
+PLAN_EXIT_REMINDER = (
+    "\n\n<system-reminder>"
+    "已退出规划模式，所有工具与写权限已恢复正常。"
+    "</system-reminder>"
+)
+
+_INJECTED_REMINDERS = (MEMORY_REMINDER, PLAN_MODE_REMINDER, PLAN_EXIT_REMINDER)
+_LEGACY_PLAN_REMINDER_RE = re.compile(
+    r"\n*<system-reminder>(?:当前处于规划模式（只读）|已退出规划模式).*?</system-reminder>",
+    re.DOTALL,
+)
+
 
 def strip_memory_reminder(text: str) -> str:
-    """去掉用户消息里的记忆提醒行（给人看的地方用）。
+    """去掉用户消息里自动附加的提醒行（给人看、生成标题的地方用）。
 
     纯文本消息的提醒在最末尾；带图的多模态消息经 message_text 拼接后，提醒后面还会紧跟 `[图片]`
     或 `[图片已省略：超出保留窗口]`，只看 endswith 会漏剥（todo 47.5）。
     """
-    if not isinstance(text, str) or MEMORY_REMINDER not in text:
+    if not isinstance(text, str):
         return text
-    return text.replace(MEMORY_REMINDER, "")
+    for reminder in _INJECTED_REMINDERS:
+        if reminder in text:
+            text = text.replace(reminder, "")
+    if "<system-reminder>" in text:
+        text = _LEGACY_PLAN_REMINDER_RE.sub("", text)
+    return text
 
 
 def strip_reminder_from_content(content):
@@ -93,12 +123,15 @@ def strip_reminder_from_title(title: str) -> str:
 
 # ── 运行时注入的消息（todo 46）──────────────────────────────────
 # loongcli 自己往历史里加的消息——验证提醒、压缩摘要与恢复附件、日期 / resume 标记、子代理来信与任务通知、工具读到的图片、
-# 中断标记、/goal 与计划执行的合成提示——大多只能以 role=user 发给模型，但它们不是用户说的话。轮次计数、压缩保留区的
+# 中断标记、计划执行的合成提示——大多只能以 role=user 发给模型，但它们不是用户说的话。轮次计数、压缩保留区的
 # 「最近 3 轮」、钉任务原文、自动审核取的「目标」、TUI / web / 回放的展示都要把它们和真实用户消息分开。
 # 新消息带 ORIGIN_KEY 标来源（真实用户消息不带）；发请求前 strip_internal_keys 在副本上去掉所有「_」开头的键
 #（LLMClient.chat_stream 单点）。旧会话没有标记：退回下面的前缀 / 固定应答表——字面量与 compact、attachments、
 # resume_gap、verify_loop、task、agent 里的常量一致，tests/core/test_injected_messages.py 逐个核对，改了那边这里要跟着改。
 ORIGIN_KEY = "_origin"
+# 模型思考过程本地留痕键：随会话 .json、归档段与子代理 trace .json 完整落盘供 Web UI / 事故回放审计；
+# 发往任何 LLM API 前由 strip_internal_keys() 自动剥离，零 API 兼容风险、零前缀缓存破坏。
+REASONING_KEY = "_reasoning"
 
 _LEGACY_USER_PREFIXES = (
     "[compact-boundary]", "[对话历史摘要]", "[压缩后上下文恢复]", "[snip]",
@@ -109,6 +142,7 @@ _LEGACY_ACKS = frozenset({
     "好的，我已了解之前的对话内容。请继续。",
     "好的，我已了解恢复的上下文信息，继续工作。",
     "好的，已了解。",
+    "好的，已停止。",
     "好的，我已注意到这段时间跳跃，历史中的相对时间按当时理解。",
     "好的，我已注意到日期变更，后续按新日期推算。",
 })
@@ -193,6 +227,40 @@ def to_content_parts(content) -> list:
     if content:
         return [{"type": "text", "text": content}]
     return []
+
+
+def merge_user_content(a, b):
+    """合并相邻 user 消息的 content：纯文本走字符串拼接；任一为多模态 list 时，
+    归一成内容块列表拼接，保留图片块不丢。"""
+    if isinstance(a, str) and isinstance(b, str):
+        return a + "\n\n" + b
+    return to_content_parts(a) + to_content_parts(b)
+
+
+def merge_consecutive_user_messages(messages: list[dict]) -> list[dict]:
+    """合并相邻 role=='user' 消息，保护多模态图片块与真实用户标记（含任一真实用户则剥离 _origin）。"""
+    if len(messages) < 2:
+        return list(messages)
+    out: list[dict] = []
+    for msg in messages:
+        if (
+            out
+            and isinstance(msg, dict)
+            and isinstance(out[-1], dict)
+            and msg.get("role") == "user"
+            and out[-1].get("role") == "user"
+        ):
+            prev = out[-1]
+            merged = {
+                **prev,
+                "content": merge_user_content(prev.get("content"), msg.get("content")),
+            }
+            if is_real_user(prev) or is_real_user(msg):
+                merged.pop(ORIGIN_KEY, None)
+            out[-1] = merged
+        else:
+            out.append(msg)
+    return out
 
 
 def _sniff_mime(raw: bytes) -> str | None:
@@ -401,10 +469,10 @@ def detect_image_mime(path: str) -> str | None:
     return _sniff_mime(head)
 
 
-# 工具读到图片时的结果 sentinel：工具签名是 -> str，图片放 tool 消息各家兼容性
-# 不一，故约定一个 JSON 串，由 agent 循环识别后把图片转成紧随其后的 user 消息
-# 注入（设计文档 §4）。read_file 单图、MCP 工具（如 Playwright 截图）可多图带文本。
-# sentinel 是瞬态协议：agent 拦截后即替换为占位文本，永不落盘。
+# 工具读到图片时的结果 sentinel：工具签名是 -> str，故约定一个瞬态 JSON 串，
+# 由 agent 循环识别后在 vision 开启时直接把文字说明与 image_url 内容块列表放入
+# 该条 role: "tool" 消息的 content 字段（不再插入假 user 消息，保护本轮推理与 KV 缓存）。
+# read_file 单图、MCP 工具（如 Playwright 截图）可多图带文本；sentinel 永不落盘。
 _IMAGE_SENTINEL_PREFIX = '{"__images__"'
 
 

@@ -98,3 +98,71 @@ def test_load_utf8_chinese(tmp_path):
     (tmp_path / "LOONG.md").write_text("# 项目规则\n使用中文注释", encoding="utf-8")
     result = load_project_context(start=tmp_path)
     assert "使用中文注释" in result
+
+
+def test_agents_md_loaded_when_alone(tmp_path):
+    f = tmp_path / "AGENTS.md"
+    f.write_text("# Agent Rules", encoding="utf-8")
+    assert find_project_context_files(start=tmp_path) == [f]
+    loaded = load_project_context(start=tmp_path)
+    assert "# Agent Rules" in loaded
+
+
+def test_agents_md_takes_priority_over_loong_md_in_same_dir(tmp_path):
+    """同一目录同时存在 AGENTS.md 与 LOONG.md 时，只加载 AGENTS.md，不重复加载两份。"""
+    agents = tmp_path / "AGENTS.md"
+    loong = tmp_path / "LOONG.md"
+    agents.write_text("from AGENTS.md", encoding="utf-8")
+    loong.write_text("from LOONG.md", encoding="utf-8")
+
+    files = find_project_context_files(start=tmp_path)
+    assert files == [agents]
+    loaded = load_project_context(start=tmp_path)
+    assert "from AGENTS.md" in loaded
+    assert "from LOONG.md" not in loaded
+
+
+def test_mixed_hierarchy_agents_and_loong_across_dirs(tmp_path):
+    """父子目录分别使用 AGENTS.md 与 LOONG.md 时按外→内依次加载，同目录仍只取一份。"""
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".git").mkdir()
+    (root / "AGENTS.md").write_text("root agents", encoding="utf-8")
+    (root / "LOONG.md").write_text("root duplicate loong", encoding="utf-8")
+
+    sub = root / "pkg"
+    sub.mkdir()
+    (sub / "LOONG.md").write_text("sub fallback loong", encoding="utf-8")
+
+    files = find_project_context_files(start=sub)
+    assert files == [root / "AGENTS.md", sub / "LOONG.md"]
+    loaded = load_project_context(start=sub)
+    assert "root agents" in loaded
+    assert "sub fallback loong" in loaded
+    assert "root duplicate loong" not in loaded
+    assert loaded.index("root agents") < loaded.index("sub fallback loong")
+
+
+def test_user_global_loong_md_compatible_and_agents_md_preferred(tmp_path):
+    """~/.loongcli/ 保持兼容读取 LOONG.md；若同目录同时存在 AGENTS.md 则优先 AGENTS.md。"""
+    user_dir = Path.home() / ".loongcli"
+    user_dir.mkdir()
+    user_loong = user_dir / "LOONG.md"
+    user_loong.write_text("global loong rule", encoding="utf-8")
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / ".git").mkdir()
+    (proj / "AGENTS.md").write_text("project agents rule", encoding="utf-8")
+
+    assert find_project_context_files(start=proj) == [user_loong, proj / "AGENTS.md"]
+    loaded = load_project_context(start=proj)
+    assert "<!-- ~/.loongcli/LOONG.md -->" in loaded
+    assert loaded.index("global loong rule") < loaded.index("project agents rule")
+
+    user_agents = user_dir / "AGENTS.md"
+    user_agents.write_text("global agents rule", encoding="utf-8")
+    assert find_project_context_files(start=proj) == [user_agents, proj / "AGENTS.md"]
+    loaded2 = load_project_context(start=proj)
+    assert "global agents rule" in loaded2
+    assert "global loong rule" not in loaded2

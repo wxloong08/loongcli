@@ -219,3 +219,21 @@ def test_import_sessions_idempotent_and_meta(tmp_path):
 
     stats2 = import_sessions(cc_dir, sessions_dir=out_dir)
     assert stats2["imported"] == 0 and stats2["skipped"] == 1  # 幂等
+
+
+def test_convert_session_tolerates_truncated_utf8_line_and_idless_tool_use(tmp_path):
+    """CC JSONL 强杀留下半截多字节 UTF-8 尾行或无 id 的残缺 tool_use 时，单行跳过且不产出空 tool_call_id。"""
+    good1 = _cc_line("user", "测试强杀恢复")
+    good2 = _cc_line("assistant", [
+        {"type": "text", "text": "先看文件"},
+        {"type": "tool_use", "id": "", "name": "broken_tool", "input": {}},
+        {"type": "tool_use", "id": "tc_1", "name": "read_file", "input": {"path": "a.py"}},
+    ])
+    half_utf8 = b'{"type":"user","message":{"role":"user","content":"\xe4\xb8'
+    f = tmp_path / "crashed.jsonl"
+    f.write_bytes((good1 + "\n" + good2 + "\n").encode("utf-8") + half_utf8)
+
+    msgs = convert_session(f)
+    assert [m["role"] for m in msgs] == ["user", "assistant", "tool"]
+    assert [tc["id"] for tc in msgs[1]["tool_calls"]] == ["tc_1"]
+    assert msgs[2]["tool_call_id"] == "tc_1"

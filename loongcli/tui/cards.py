@@ -44,27 +44,25 @@ def code_block(code: str, lexer: str, theme: str):
     return Syntax(code, lexer, theme=theme, word_wrap=True, background_color="default", padding=(0, 0, 0, 2))
 
 
-# 3 行高的方块字 LOONG（约 26 列宽：拉到很窄也不会被折断）
-_LOGO = (
-    "█    █▀▀█ █▀▀█ █▄  █ █▀▀▀",
-    "█    █  █ █  █ █ ▀▄█ █ ▀█",
-    "█▄▄▄ █▄▄█ █▄▄█ █   █ █▄▄█",
+BRAND_GOLD = "#E4B343"
+LOGO_WIDTH = 10
+
+# 5 行 × 10 列半块字符金色龙角像素标（与 /web 侧栏 SVG 同源：双叉龙角由角尖高光渐变至暗金底座，右下小方块保持主金）
+_LOGO_ROWS: tuple[tuple[tuple[str, str], ...], ...] = (
+    (("  ▄▀ ▄▄█▀ ", "#F5D076"),),
+    ((" ██▄██▀   ", "#ECC154"),),
+    ((" ███▀ ▄▄▄▄", BRAND_GOLD),),
+    (("▄███  ", "#C99728"), ("████", BRAND_GOLD)),
+    (("████  ", "#B8861B"), ("████", BRAND_GOLD)),
 )
-_FROM, _TO = (0x22, 0xD3, 0xEE), (0x3B, 0x82, 0xF6)    # 青 → 蓝
 
 
-def logo(suffix: Text | None = None) -> Text:
-    """欢迎页 Logo：按列从青到蓝渐变；suffix 接在最后一行右边（版本号）。"""
-    width = max(len(row) for row in _LOGO)
+def logo() -> Text:
+    """欢迎页左侧 5×10 金色龙角像素标（纯前景色半块字符，不铺背景色防终端折行碎裂）。"""
     out = Text()
-    for i, row in enumerate(_LOGO):
-        for x, ch in enumerate(row):
-            t = x / max(1, width - 1)
-            r, g, b = (round(a + (c - a) * t) for a, c in zip(_FROM, _TO))
-            out.append(ch, style=f"bold #{r:02x}{g:02x}{b:02x}")
-        if i == len(_LOGO) - 1 and suffix is not None:
-            out.append("  ")
-            out.append_text(suffix)
-        if i < len(_LOGO) - 1:
+    for i, segs in enumerate(_LOGO_ROWS):
+        for chunk, color in segs:
+            out.append(chunk, style=color)
+        if i < len(_LOGO_ROWS) - 1:
             out.append("\n")
     return out

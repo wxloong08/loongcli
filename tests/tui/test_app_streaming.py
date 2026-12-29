@@ -91,9 +91,9 @@ def test_tool_call_interleaves_cleanly():
     out = _drive(events)
     # 正文在工具行之前完整落盘
     assert "要点三" in out
-    # 折叠模式（默认）：● 工具行 + ⎿ 统计，无 ⚙ 常驻行
-    assert "● read_file" in out and "x.py" in out
-    assert "⎿ 3 行" in out
+    # 折叠模式（默认）：单行 `● read_file(x.py) · 3 行`，无 ⎿ 次行与 ⚙ 常驻行
+    assert "● read_file(x.py) · 3 行" in out
+    assert "⎿" not in out
     assert "⚙" not in out
     # 工具后续写正常
     assert "收尾：完成" in out
@@ -198,6 +198,62 @@ def test_block_spacing_at_most_one_blank_line():
         + [TextDelta(text="第二段正文。\n"), AgentDone(content="")]
     )
     out = _drive(events)
-    assert "第一段正文" in out and "⎿ 3 行" in out and "第二段正文" in out
+    assert "第一段正文" in out and "● read_file(x.py) · 3 行" in out and "第二段正文" in out
     # 不允许 ≥2 个连续空行（3 个连续换行含首尾内容行 = 2 空行）
     assert "\n\n\n\n" not in out
+
+
+def test_silent_thinking_and_consecutive_reads_merge_across_iterations(monkeypatch):
+    """跨多轮静默思考（累计 >= 1s）的连续 read_file 自动合并为 1 行思考耗时 + 1 行探索摘要；
+    亚秒微思考（< 1s）不刷屏但全文进 detail_store；遇到报错立即冲刷并标红。"""
+    from loongcli.tui import app as app_mod
+
+    clock = [100.0]
+    monkeypatch.setattr(app_mod.time, "monotonic", lambda: clock[0])
+
+    class _TimedAgent(_FakeAgent):
+        async def run_stream(self, user_input, allowed_tools=None, images=None, origin=None):
+            for e in self._events:
+                if e == "ADVANCE_2S":
+                    clock[0] += 2.0
+                    continue
+                if e == "ADVANCE_0_2S":
+                    clock[0] += 0.2
+                    continue
+                yield e
+                await asyncio.sleep(0)
+
+    events = [
+        ThinkingDelta(text="先读 parser"),
+        "ADVANCE_2S",
+        ToolCallStart(tool_name="read_file", arguments={"path": "parser.py"}),
+        ToolCallResult(tool_name="read_file", result="1\ta\n2\tb"),
+        ThinkingDelta(text="再读 render"),
+        "ADVANCE_2S",
+        ToolCallStart(tool_name="read_file", arguments={"path": "render.py"}),
+        ToolCallResult(tool_name="read_file", result="1\tc"),
+        ThinkingDelta(text="再读 cli"),
+        "ADVANCE_0_2S",
+        ToolCallStart(tool_name="read_file", arguments={"path": "cli.py"}),
+        ToolCallResult(tool_name="read_file", result="1\td"),
+        ToolCallStart(tool_name="read_file", arguments={"path": "missing.py"}),
+        ToolCallResult(tool_name="read_file", result="错误：文件不存在 'missing.py'"),
+        ThinkingDelta(text="短暂收尾微思考"),
+        "ADVANCE_0_2S",
+        TextDelta(text="排查完成。\n"),
+        AgentDone(content=""),
+    ]
+    buf = io.StringIO()
+    tui = TUI()
+    tui.console = Console(file=buf, force_terminal=True, width=100)
+    asyncio.run(tui._handle_agent_response(_TimedAgent(events), "q"))
+    out = _strip_ansi(buf.getvalue())
+    # 前三轮累计 4.2s 合并为唯一 1 行 `○ 思考了 4s`；末尾 0.2s 亚秒微思考不刷 `<1s` 噪音，但进入 detail_store
+    assert out.count("○ 思考了") == 1
+    assert "○ 思考了 4s" in out
+    assert "<1s" not in out
+    assert any("短暂收尾微思考" in it.body for it in tui.detail_store.turns[-1].items if it.kind == "thinking")
+    assert "● 已读取 3 个文件 (parser.py, render.py, cli.py)" in out
+    assert "✗ read_file(missing.py)" in out
+    assert "⎿ 错误：文件不存在 'missing.py'" in out
+    assert "排查完成。" in out

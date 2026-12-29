@@ -119,6 +119,9 @@ class Config:
     # 每轮自动召回（小模型按描述挑记忆注入）。默认关：实测精度 39%，改为索引全量常驻、主模型按需 recall
     # （2026-12-02 todo 27.3，bench/recall_c_eval.py）。设 true 可恢复旧行为
     auto_recall: bool = False
+    # 会话退出时自动抽取记忆。默认关：与主对话 memorize 重叠，实跑中易产出一次性个案/过程噪音，
+    # 改为只靠主模型克制调用 memorize；设 true 可按需开启
+    auto_extract: bool = False
     # 每条用户消息末尾附一行「对照记忆」提醒（todo 30 方案 D）。默认开；记忆库为空时不附
     memory_reminder: bool = True
     # 改代码收尾前未跑测试时的单次验证提醒。默认关：278 会话实证复盘显示强模型自测基率 >98%，
@@ -207,6 +210,7 @@ class Config:
             compact_threshold=_safe_token_size(file_data.get("compact_threshold", 0), "compact_threshold"),
             skill_dirs=file_data.get("skill_dirs", []),
             auto_recall=bool(file_data.get("auto_recall", False)),
+            auto_extract=bool(file_data.get("auto_extract", False)),
             memory_reminder=bool(file_data.get("memory_reminder", True)),
             verify_loop=bool(file_data.get("verify_loop", False)),
             mcp_servers=file_data.get("mcpServers", {}),
@@ -221,7 +225,13 @@ class Config:
         config_dir = config_path.parent
         config_dir.mkdir(parents=True, exist_ok=True)
         if not config_path.exists():
-            config_path.write_text(_DEFAULT_CONFIG, encoding="utf-8")
+            atomic_write_config(config_path, _DEFAULT_CONFIG)
+
+
+def atomic_write_config(config_path: Path, content: str) -> None:
+    """同目录临时文件 + os.replace 原子落盘（含 Windows 瞬时读锁短退避重试），防强关窗口写半截导致下次启动 ConfigError 拒绝运行。"""
+    from loongcli.core.fs import atomic_write_text
+    atomic_write_text(config_path, content, ensure_parent=True)
 
 
 def _parse_provider(name: str, pdata: Any):

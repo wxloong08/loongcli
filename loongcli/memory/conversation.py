@@ -7,7 +7,68 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from loongcli.core.messages import is_real_user, message_text, strip_memory_reminder, strip_reminder_from_title
+from loongcli.core.messages import (
+    ORIGIN_KEY, is_real_user, merge_consecutive_user_messages, message_text,
+    strip_memory_reminder, strip_reminder_from_title,
+)
+
+
+def repair_dangling_tool_calls(messages: list[dict]) -> list[dict]:
+    """读时自愈未闭合的 tool_calls、无 id 畸形调用与悬空孤儿 tool 消息，确保 resume 永不触发 API HTTP 400。"""
+    if not messages:
+        return []
+    repaired: list[dict] = []
+    i, n = 0, len(messages)
+    while i < n:
+        msg = messages[i]
+        if not isinstance(msg, dict):
+            i += 1
+            continue
+        role = msg.get("role")
+        if role == "assistant" and "tool_calls" in msg and msg.get("tool_calls") is not None:
+            raw_tcs = msg.get("tool_calls")
+            valid_tcs = [
+                tc for tc in (raw_tcs if isinstance(raw_tcs, list) else [])
+                if isinstance(tc, dict) and isinstance(tc.get("id"), str) and tc["id"].strip()
+            ]
+            if not valid_tcs:
+                cleaned = {k: v for k, v in msg.items() if k != "tool_calls"}
+                content = cleaned.get("content")
+                if (isinstance(content, str) and content.strip()) or (isinstance(content, list) and content):
+                    repaired.append(cleaned)
+                i += 1
+                continue
+            if not isinstance(raw_tcs, list) or len(valid_tcs) != len(raw_tcs):
+                repaired.append({**msg, "tool_calls": valid_tcs})
+            else:
+                repaired.append(msg)
+            declared_ids = list(dict.fromkeys(tc["id"] for tc in valid_tcs))
+            declared_set = set(declared_ids)
+            seen_ids: set[str] = set()
+            j = i + 1
+            while j < n and isinstance(messages[j], dict) and messages[j].get("role") == "tool":
+                tmsg = messages[j]
+                tid = tmsg.get("tool_call_id")
+                if tid in declared_set and tid not in seen_ids:
+                    repaired.append(tmsg)
+                    seen_ids.add(tid)
+                j += 1
+            for tc_id in declared_ids:
+                if tc_id not in seen_ids:
+                    repaired.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": "[上次会话异常中断，该工具调用未完成]",
+                        ORIGIN_KEY: "abort",
+                    })
+            i = j
+            continue
+        if role == "tool":
+            i += 1
+            continue
+        repaired.append(msg)
+        i += 1
+    return merge_consecutive_user_messages(repaired)
 
 
 def _path_to_slug(project_dir: Path) -> str:
@@ -115,12 +176,12 @@ def list_project_sessions(slug: str, limit: int = 50, projects_root: Path | None
     sessions: list[dict] = []
     for f in sorted(sessions_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
         try:
-            data = json.loads(f.read_text(encoding="utf-8"))
+            data = json.loads(f.read_text(encoding="utf-8", errors="replace"))
             meta = dict(data["meta"])
             meta["file_size"] = f.stat().st_size
             meta["title"] = strip_reminder_from_title(meta.get("title", ""))   # 旧会话的标题里带着提醒残片
             sessions.append(meta)
-        except (json.JSONDecodeError, KeyError, OSError):
+        except (json.JSONDecodeError, KeyError, OSError, TypeError):
             continue
         if len(sessions) >= limit:
             break
@@ -133,7 +194,7 @@ def load_session(slug: str, session_id: str, projects_root: Path | None = None) 
     if not path.exists():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except (json.JSONDecodeError, OSError):
         return None
     meta = data.get("meta") if isinstance(data, dict) else None
@@ -187,21 +248,17 @@ class ConversationStore:
         if not path.exists():
             return {}
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            return data if isinstance(data, dict) else {}
         except (json.JSONDecodeError, OSError):
             return {}
 
     def _atomic_write(self, path: Path, text: str) -> None:
-        """原子落盘：写同目录临时文件后 os.replace 替换。会话文件是单文件全量重写
+        """原子落盘：写同目录临时文件后 os.replace 替换（含 Windows 瞬时读锁短退避重试）。会话文件是单文件全量重写
         且装着整段历史（当前 messages + 所有归档段），直接 write_text 若写到一半被杀
         会截断毁掉全部不可再生历史；rename 是原子操作，崩溃只会留下无害的 .tmp。"""
-        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
-        try:
-            tmp.write_text(text, encoding="utf-8")
-            os.replace(tmp, path)
-        except Exception:
-            tmp.unlink(missing_ok=True)
-            raise
+        from loongcli.core.fs import atomic_write_text
+        atomic_write_text(path, text)
 
     def save(self, messages: list[dict]):
         if not self._meta["title"] and messages:
@@ -226,19 +283,6 @@ class ConversationStore:
             self._session_path(),
             json.dumps(data, ensure_ascii=False, indent=2),
         )
-
-    def update_meta(self, **fields) -> None:
-        """改 meta 并立刻落盘（不等下一次 save）。
-
-        给 /goal 状态用：暂停往往发生在一次运行收尾之后，之后可能直接退出、不会再 save，
-        等下一次 save 就丢了（todo 26.4 候选 8）。会话文件还不存在时只改内存，首次 save 会一起写。"""
-        self._meta.update(fields)
-        path = self._session_path()
-        if not path.exists():
-            return
-        data = self._read_existing()
-        data["meta"] = self._meta
-        self._atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2))
 
     def archive_segment(self, messages: list[dict], reason: str = "compact"):
         """在压缩/清空等「就地改写 messages」的操作前归档原始消息。
@@ -284,7 +328,8 @@ class ConversationStore:
         # 损坏的会话文件（如上次非原子写崩溃的残留、外部误改）不应让 resume/--continue
         # 硬崩——优雅降级为 None，调用方回退启动新会话。与 _read_existing/list_* 的容错一致。
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            return data if isinstance(data, dict) else None
         except (json.JSONDecodeError, OSError):
             return None
 
@@ -292,12 +337,12 @@ class ConversationStore:
         sessions: list[dict] = []
         for f in sorted(self.base_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
             try:
-                data = json.loads(f.read_text(encoding="utf-8"))
+                data = json.loads(f.read_text(encoding="utf-8", errors="replace"))
                 meta = data["meta"]
                 meta["file_size"] = f.stat().st_size
                 meta["title"] = strip_reminder_from_title(meta.get("title", ""))   # 旧会话的标题里带着提醒残片
                 sessions.append(meta)
-            except (json.JSONDecodeError, KeyError):
+            except (json.JSONDecodeError, KeyError, OSError, TypeError):
                 continue
             if len(sessions) >= limit:
                 break
@@ -311,7 +356,9 @@ class ConversationStore:
         path = self._session_path()
         if not path.exists():
             return
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = self._read_existing()
+        if not data:
+            return
         data["compact_messages"] = compact_messages
         # 胶囊时间戳：resume 时与 meta.updated_at 比新鲜度（见 _capsule_stale）
         data["capsule_saved_at"] = datetime.now(timezone.utc).isoformat()
@@ -348,6 +395,7 @@ class ConversationStore:
         self.archive_segment(messages, reason="resume")
 
     def resume(self, session_id: str) -> list[dict] | None:
+        from loongcli.core.attachments import downgrade_stale_running_tasks
         data = self.load(session_id)
         if not data:
             return None
@@ -356,8 +404,8 @@ class ConversationStore:
         compact = data.get("compact_messages")
         if compact and not self._capsule_stale(data):
             self._archive_for_resume(data)
-            return compact
-        return data.get("messages", [])
+            return downgrade_stale_running_tasks(repair_dangling_tool_calls(compact))
+        return downgrade_stale_running_tasks(repair_dangling_tool_calls(data.get("messages", [])))
 
     def resume_structured(self, session_id: str) -> dict | None:
         """Load structured state for smart resume. Returns the dict or None."""

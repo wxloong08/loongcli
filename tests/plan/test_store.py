@@ -223,10 +223,9 @@ def test_closure_problems():
         PlanStep(index=3, description="d", status="in_progress"),
     ])
     problems = plan.closure_problems()
-    assert len(problems) == 3
-    assert "步骤 2 判据 2 没有证据" in problems[0]    # 对外编号从 1 起
-    assert "步骤 3 标了跳过但没写理由" in problems[1]
-    assert "步骤 4 未完成" in problems[2]
+    assert len(problems) == 2
+    assert "步骤 3 标了跳过但没写理由" in problems[0]    # 轻量化后不再因缺 evidence 拦已标 completed 的步骤
+    assert "步骤 4 未完成" in problems[1]
 
 
 # ── 活跃计划注入的清理（todo 28.2 第 1 项，2026-12-03）──
@@ -295,3 +294,48 @@ def test_duplicate_kept_by_updated_at_not_file_mtime(store):
     os.utime(store._path(b.id), (2e9, 2e9))      # 但 b 的文件 mtime 更新
     text = store.format_for_prompt()
     assert a.id in text and b.id not in text
+
+
+def test_draft_plan_never_leaks_into_active_or_prompt_nor_auto_completes(store):
+    """规划期落盘后强关窗口遗留的 draft 草稿，绝不注入新会话系统提示，也不会被自动改写为 completed。"""
+    from loongcli.plan.store import PLAN_STATUSES
+
+    assert "draft" in PLAN_STATUSES
+    draft = Plan(
+        title="未批准草稿",
+        status="draft",
+        steps=[PlanStep(index=0, description="步骤1", status="completed")],
+    )
+    store.save(draft)
+
+    assert store.get_active_plans() == []
+    assert store.format_for_prompt() == ""
+    assert store.load(draft.id).status == "draft"
+
+
+def test_stale_orphan_draft_auto_abandoned_after_24h(store):
+    """超过 24 小时的孤儿 draft 在读时自动标为 abandoned 落盘；未超 24 小时的 draft 保持不变。"""
+    stale_draft = Plan(title="昨日崩溃遗留草稿", status="draft", steps=[PlanStep(index=0, description="A")])
+    fresh_draft = Plan(title="刚建的草稿", status="draft", steps=[PlanStep(index=0, description="B")])
+    _save_with_age(store, stale_draft, days_ago=1.1)  # ~26.4 小时
+    _save_with_age(store, fresh_draft, days_ago=0.2)  # ~4.8 小时
+
+    assert store.get_active_plans() == []
+    assert store.load(stale_draft.id).status == "abandoned"
+    assert store.load(fresh_draft.id).status == "draft"
+
+
+def test_atomic_save_and_corrupt_load_returns_none(store):
+    """save 原子替换不留 .tmp；半截/非对象/坏结构 JSON 在 load 与 list_plans 中安全容错。"""
+    plan = Plan(title="原子写测试", steps=[PlanStep(index=0, description="step")])
+    store.save(plan)
+    assert not [p for p in store.base_dir.iterdir() if p.name.endswith(".tmp")]
+
+    (store.base_dir / "truncated.json").write_text('{"id": "truncated", "title": ', encoding="utf-8")
+    (store.base_dir / "not_dict.json").write_text("[1, 2, 3]", encoding="utf-8")
+    (store.base_dir / "bad_steps.json").write_text('{"id": "bad_steps", "steps": "oops"}', encoding="utf-8")
+
+    assert store.load("truncated") is None
+    assert store.load("not_dict") is None
+    assert store.load("bad_steps") is None
+    assert [p.id for p in store.list_plans()] == [plan.id]

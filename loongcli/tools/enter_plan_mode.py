@@ -46,13 +46,15 @@ class EnterPlanModeTool(Tool):
             return "错误：SubAgent 不能进入规划模式（需要用户交互）"
 
         self._agent.enter_plan_mode()
-        self._agent._rebuild_system_prompt()
-        self._agent.refresh_turn_tools()
 
         return (
-            "已进入规划模式。写操作已禁用，只能使用只读工具调研。\n\n"
-            "工作流程：\n"
-            "1. 用 read_file / 只读 shell 命令 / recall / search_history 调研\n"
-            "2. 用 plan 工具创建结构化计划\n"
+            "<system-reminder>已进入规划模式（只读）。写操作已禁用，只能使用只读调研工具"
+            "（`read_file`、只读 `shell`、`recall`、`search_history`、`skill`、"
+            "只读 `delegate`/`batch_delegate` 及已配置的只读/调研工具）。"
+            "若用户的请求本身仅为只读调研、分析或问答，无需后续修改文件或执行变更操作，"
+            "调研完成后直接输出文字结论即可，不要创建 plan，也不要调用 `exit_plan_mode`。</system-reminder>\n\n"
+            "工作流程（需后续变更时）：\n"
+            "1. 使用只读工具充分调研\n"
+            "2. 用 plan 工具创建或更新计划\n"
             "3. 调用 exit_plan_mode 提交计划等待用户审批"
         )

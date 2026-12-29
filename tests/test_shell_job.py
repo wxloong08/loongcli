@@ -27,13 +27,22 @@ CREATE_NO_WINDOW = 0x08000000
 
 def _alive(pid: int) -> bool:
     import ctypes
+    from ctypes import wintypes
+
     STILL_ACTIVE = 259
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    k32 = ctypes.windll.kernel32
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
     h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not h:
         return False
-    code = ctypes.c_ulong()
+    code = wintypes.DWORD()
     ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
     k32.CloseHandle(h)
     return bool(ok) and code.value == STILL_ACTIVE
@@ -102,3 +111,58 @@ class TestJobSemantics:
             assert _alive(pid), "WMI 启动的进程应在命令结束后存活（daemon 常驻语义）"
         finally:
             _kill(pid)
+
+
+class TestWindowsJob64BitSignatures:
+    def test_kernel32_handle_signatures_explicitly_bound(self):
+        import ctypes
+        from ctypes import wintypes
+        from loongcli.core import subproc
+
+        k32 = subproc._k32
+        assert k32 is not None
+        assert k32 is not ctypes.windll.kernel32
+
+        assert k32.CreateJobObjectW.argtypes == [ctypes.c_void_p, wintypes.LPCWSTR]
+        assert k32.CreateJobObjectW.restype == wintypes.HANDLE
+        assert k32.SetInformationJobObject.argtypes == [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        assert k32.SetInformationJobObject.restype == wintypes.BOOL
+        assert k32.OpenProcess.argtypes == [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        assert k32.OpenProcess.restype == wintypes.HANDLE
+        assert k32.AssignProcessToJobObject.argtypes == [wintypes.HANDLE, wintypes.HANDLE]
+        assert k32.AssignProcessToJobObject.restype == wintypes.BOOL
+        assert k32.TerminateJobObject.argtypes == [wintypes.HANDLE, wintypes.UINT]
+        assert k32.TerminateJobObject.restype == wintypes.BOOL
+        assert k32.CloseHandle.argtypes == [wintypes.HANDLE]
+        assert k32.CloseHandle.restype == wintypes.BOOL
+
+    def test_handles_above_32bit_signed_max_roundtrip_without_truncation(self, monkeypatch):
+        from types import SimpleNamespace
+        from loongcli.core import subproc
+
+        high_job_handle = 0x00000001_80001234
+        high_proc_handle = 0x00000002_F0005678
+        seen: list[tuple] = []
+
+        fake_k32 = SimpleNamespace(
+            CreateJobObjectW=lambda a, b: high_job_handle,
+            SetInformationJobObject=lambda h, cls, info, sz: (seen.append(("set", h)), 1)[1],
+            OpenProcess=lambda access, inherit, pid: (seen.append(("open", pid)), high_proc_handle)[1],
+            AssignProcessToJobObject=lambda hj, hp: (seen.append(("assign", hj, hp)), 1)[1],
+            TerminateJobObject=lambda hj, code: (seen.append(("term", hj, code)), 1)[1],
+            CloseHandle=lambda h: (seen.append(("close", h)), 1)[1],
+        )
+        monkeypatch.setattr(subproc, "_k32", fake_k32)
+
+        job = subproc.WindowsJob.create_and_assign(12345)
+        assert job is not None
+        assert job._handle == high_job_handle
+        job.terminate()
+        job.close()
+        assert ("set", high_job_handle) in seen
+        assert ("assign", high_job_handle, high_proc_handle) in seen
+        assert ("term", high_job_handle, 1) in seen
+        assert ("close", high_proc_handle) in seen
+        assert ("close", high_job_handle) in seen

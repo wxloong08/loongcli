@@ -65,7 +65,7 @@ class TestImageValidation:
 
 @pytest.mark.asyncio
 async def test_chat_stream_passes_list_content_through():
-    llm = LLMClient(api_key="test")
+    llm = LLMClient(api_key="test", vision=True)
     chunk = MagicMock()
     chunk.choices = [MagicMock()]
     chunk.choices[0].delta.content = "ok"
@@ -96,7 +96,7 @@ async def test_chat_stream_inlines_image_refs(tmp_path):
     p.write_bytes(b"\x89PNG\r\n\x1a\ndata")
     ref = store_image(str(p))
 
-    llm = LLMClient(api_key="test")
+    llm = LLMClient(api_key="test", vision=True)
     chunk = MagicMock()
     chunk.choices = [MagicMock()]
     chunk.choices[0].delta.content = "ok"
@@ -120,9 +120,31 @@ async def test_chat_stream_inlines_image_refs(tmp_path):
 
 @pytest.mark.asyncio
 async def test_chat_stream_rejects_too_many_images():
-    llm = LLMClient(api_key="test")
+    llm = LLMClient(api_key="test", vision=True)
     llm.client.chat.completions.create = AsyncMock()
     blocks = [_img_block() for _ in range(MAX_IMAGES_PER_REQUEST + 1)]
     with pytest.raises(ValueError, match="图片过多"):
         [c async for c in llm.chat_stream(messages=[{"role": "user", "content": blocks}])]
     llm.client.chat.completions.create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_degrades_history_images_when_vision_false():
+    from loongcli.core.messages import NO_VISION_HISTORY_IMAGE_PLACEHOLDER
+
+    llm = LLMClient(api_key="test", vision=False)
+    chunk = MagicMock()
+    chunk.choices = [MagicMock()]
+    chunk.choices[0].delta.content = "ok"
+    chunk.choices[0].delta.tool_calls = None
+    chunk.usage = None
+
+    async def _stream(**kwargs):
+        yield chunk
+
+    llm.client.chat.completions.create = AsyncMock(return_value=_stream())
+    img_msg = {"role": "user", "content": [{"type": "text", "text": "看旧图"}, _img_block()]}
+    [c async for c in llm.chat_stream(messages=[img_msg])]
+    sent = llm.client.chat.completions.create.call_args[1]["messages"]
+    assert sent[0]["content"][1] == {"type": "text", "text": NO_VISION_HISTORY_IMAGE_PLACEHOLDER}
+    assert img_msg["content"][1]["type"] == "image_url"

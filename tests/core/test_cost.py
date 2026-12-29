@@ -261,3 +261,90 @@ class TestUpperBound:
         ct.record("main", "some-unknown-model", {"prompt_tokens": 100, "completion_tokens": 1})
         ct.record("sub", "gemini-4-neon", {"prompt_tokens": 0, "completion_tokens": 0})
         assert not ct.is_upper_bound
+
+
+# ── 2026-12-28 跨层审计批次 4 第 15 项：子代理、协调者、压缩器与非流式侧路全链路 CostTracker 记账 ──
+
+
+@pytest.mark.asyncio
+async def test_end_to_end_cost_tracker_covers_subagent_coordinator_compactor_and_utility_chat():
+    """验证共享 CostTracker 同时覆盖：子代理 (AgentTool/BatchDelegateTool)、协调者、Compactor 及 utility LLMClient.chat。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+    from loongcli.core.compact import Compactor
+    from loongcli.core.provider import ModelRouter, ProviderConfig, RoleBinding
+    from loongcli.core.task import TaskManager
+    from loongcli.security.auto_review import AutoReviewer
+    from loongcli.security.permissions import PermissionChecker, PermissionMode
+    from loongcli.tools.agent_tool import AgentTool
+    from loongcli.tools.base import ToolRegistry
+    from loongcli.tools.batch_delegate import BatchDelegateTool
+    from tests.core.test_token_tracking import _make_text_chunks
+
+    ct = CostTracker()
+    router = ModelRouter(
+        providers={"ds": ProviderConfig(name="ds", api_key="k", base_url="https://api.deepseek.com")},
+        roles={
+            "main": RoleBinding(provider="ds", model="deepseek-flash", thinking=True),
+            "sub": RoleBinding(provider="ds", model="deepseek-flash", thinking=False),
+            "utility": RoleBinding(provider="ds", model="deepseek-flash", thinking=False),
+        },
+    )
+    router.bind_cost_tracker(ct)
+
+    # 1. 非流式 utility 侧路调用（AutoReviewer -> LLMClient.chat）
+    util_llm = router.client("utility")
+    fake_chat_resp = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(
+            content='{"verdict": "allow", "category": "普通开发", "reason": "ok"}',
+        ))],
+        usage=SimpleNamespace(
+            prompt_tokens=400, completion_tokens=30, total_tokens=430,
+            prompt_cache_hit_tokens=300, prompt_cache_miss_tokens=100,
+            completion_tokens_details=None,
+        ),
+    )
+    util_llm.client = AsyncMock()
+    util_llm.client.chat.completions.create = AsyncMock(return_value=fake_chat_resp)
+    rev_res = await AutoReviewer(util_llm).review("shell", {"command": "pytest"})
+    assert rev_res.allowed is True
+    assert ct.roles["utility"].calls == 1 and ct.roles["utility"].prompt_tokens == 400
+
+    # 2. Compactor 压缩摘要流记账
+    sub_llm = router.client("sub")
+
+    async def fake_sub_stream(**kwargs):
+        text = "<summary>" + ("压缩摘要测试文本足够超过五十个字符的最低安全长度门限以确保压缩正常完成。" * 2) + "</summary>"
+        for c in _make_text_chunks([text], prompt_tokens=1200, completion_tokens=150):
+            yield c
+
+    sub_llm.chat_stream = fake_sub_stream
+    compactor = Compactor(llm=sub_llm, threshold=100, cost_tracker=ct)
+    msgs = [{"role": "system", "content": "sys"}] + [
+        m for i in range(15) for m in ({"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"a{i}"})
+    ]
+    await compactor.compact(msgs)
+    assert ct.roles["compact"].calls == 1 and ct.roles["compact"].prompt_tokens == 1200
+
+    # 3. AgentTool（含 coordinator 与 subagent）+ BatchDelegateTool 共享计费
+    tm = TaskManager()
+    reg = ToolRegistry()
+    checker = PermissionChecker(PermissionMode.SKIP)
+    agent_tool = AgentTool(
+        task_manager=tm, llm=sub_llm, parent_registry=reg,
+        security=checker, sub_llm=sub_llm, cost_tracker=ct,
+    )
+    reg.register(agent_tool)
+    batch_tool = BatchDelegateTool(
+        task_manager=tm, llm=sub_llm, parent_registry=reg,
+        security=checker, sub_llm=sub_llm, cost_tracker=ct,
+    )
+    reg.register(batch_tool)
+
+    await agent_tool.execute(prompt="单路子任务", mode="sync")
+    await agent_tool.execute(prompt="协调任务", mode="sync", coordinator=True)
+    await batch_tool.execute(tasks=[{"prompt": "批子任务 1"}, {"prompt": "批子任务 2"}])
+
+    assert ct.roles["subagent"].calls == 3
+    assert ct.roles["coordinator"].calls == 1
+    assert ct.total_cost > 0

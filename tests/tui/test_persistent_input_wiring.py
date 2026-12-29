@@ -60,32 +60,12 @@ async def test_busy_submission_becomes_interjection():
 
 
 @pytest.mark.asyncio
-async def test_goal_loop_between_turns_still_interjection():
-    """goal 执行循环两次迭代之间 _busy 为 False，但提交仍应排队成插话，而不是另起一轮。"""
-    tui, agent = _tui(), _Agent()
-    tui._goal_mode = True
-    await _route(tui, agent, "补充一句")
-    assert agent.queued == ["补充一句"]
-
-
-@pytest.mark.asyncio
 async def test_slash_command_while_busy_rejected():
     tui, agent = _tui(), _Agent()
     tui._busy = True
     await _route(tui, agent, "/compact")
     assert agent.queued == [] and tui._idle_inputs.empty()
     assert "运行中不支持斜杠命令" in tui.console.file.getvalue()
-
-
-@pytest.mark.asyncio
-async def test_goal_stop_allowed_while_goal_running():
-    tui, agent = _tui(), _Agent()
-    tui._busy = tui._goal_mode = True
-    hits = []
-    tui._turn_interrupt = lambda: hits.append(1)
-    await _route(tui, agent, "/goal stop")
-    assert tui._goal_stop_requested and hits == [1]
-    assert agent.queued == []
 
 
 @pytest.mark.asyncio
@@ -225,3 +205,244 @@ def test_thinking_status_shows_elapsed_not_content(monkeypatch):
     assert "思考中… 12s" in render()
     now[0] += 60
     assert "思考中… 1m12s" in render()
+
+
+def test_tool_exec_status_shows_elapsed_and_latest_shell_output(monkeypatch):
+    """耗时工具执行行显示实时跳秒，收到流式输出时在次行展示最新进度而不覆盖转圈与计时。"""
+    from loongcli.tui import app as app_mod
+
+    now = [200.0]
+    monkeypatch.setattr(app_mod.time, "monotonic", lambda: now[0])
+    status = app_mod._ToolExecStatus("shell", {"command": "pytest -q"}, (0, 2))
+
+    def render():
+        buf = io.StringIO()
+        Console(file=buf, width=80, force_terminal=False).print(status)
+        return buf.getvalue()
+
+    assert "shell(pytest -q) · 0s" in render()
+    now[0] += 12
+    out = render()
+    assert "shell(pytest -q) · 12s" in out
+    status.set_output("collecting 42 items", "stdout")
+    now[0] += 5
+    out2 = render()
+    assert "shell(pytest -q) · 17s" in out2
+    assert "collecting 42 items" in out2
+
+
+@pytest.mark.asyncio
+async def test_streamview_heartbeat_refreshes_during_silent_tool():
+    """无输出耗时命令期间，StreamView 独立异步心跳持续触发刷新，停状态后立即停跳防泄漏。"""
+    ticks = 0
+
+    def on_tick():
+        nonlocal ticks
+        ticks += 1
+
+    buf = io.StringIO()
+    view = StreamView(
+        Console(file=buf, force_terminal=True, width=80),
+        live_target=lambda r, status=False: None,
+        heartbeat_cb=on_tick,
+        heartbeat_interval=0.02,
+    )
+    view.status(Text("shell(sleep 10) · 0s"))
+    await asyncio.sleep(0.09)
+    assert ticks >= 2
+    view.stop_status()
+    after_stop = ticks
+    await asyncio.sleep(0.06)
+    assert ticks == after_stop
+    assert view._heartbeat_task is None
+
+
+@pytest.mark.asyncio
+async def test_agent_ensure_ready_awaits_warmup_and_degrades_on_error():
+    """后台预热在首条消息构造请求前完成并暴露新工具；预热异常时安全降级不崩溃。"""
+    from unittest.mock import MagicMock
+    from loongcli.core.agent import AgentLoop, AgentServices
+    from loongcli.core.events import AgentDone
+    from loongcli.core.llm import LLMClient
+    from loongcli.security.permissions import PermissionChecker
+    from loongcli.tools.base import Tool, ToolRegistry
+
+    class _LateTool(Tool):
+        name = "late_mcp"
+        description = "registered by warmup"
+        parameters = {"type": "object", "properties": {}}
+
+        async def execute(self) -> str:
+            return "ok"
+
+    seen_tools = []
+
+    def _one_chunk(text):
+        c = MagicMock()
+        c.choices = [MagicMock()]
+        c.choices[0].delta.content = text
+        c.choices[0].delta.tool_calls = None
+        c.choices[0].finish_reason = "stop"
+        c.usage = None
+        return c
+
+    llm = LLMClient(api_key="test")
+
+    async def fake_stream(messages, tools=None, **kw):
+        seen_tools.append([t["function"]["name"] for t in (tools or [])])
+        yield _one_chunk("done")
+
+    llm.chat_stream = fake_stream
+    registry = ToolRegistry()
+
+    async def warmup():
+        await asyncio.sleep(0.01)
+        registry.register(_LateTool())
+
+    agent = AgentLoop(
+        llm=llm,
+        tool_registry=registry,
+        permission_checker=PermissionChecker(),
+        services=AgentServices(ensure_ready=warmup),
+    )
+    events = [e async for e in agent.run_stream("hello")]
+    assert any(isinstance(e, AgentDone) and e.content == "done" for e in events)
+    assert seen_tools and "late_mcp" in seen_tools[0]
+
+    # 预热异常安全降级，不崩溃
+    async def broken_warmup():
+        raise RuntimeError("mcp boom")
+
+    agent_bad = AgentLoop(
+        llm=llm,
+        tool_registry=ToolRegistry(),
+        permission_checker=PermissionChecker(),
+        services=AgentServices(ensure_ready=broken_warmup),
+    )
+    events_bad = [e async for e in agent_bad.run_stream("hi")]
+    assert any(isinstance(e, AgentDone) and e.content == "done" for e in events_bad)
+
+
+@pytest.mark.asyncio
+async def test_first_turn_cancel_during_slow_warmup_does_not_lock_second_turn():
+    """回归：慢速 MCP 预热期用户按 Esc 中断首轮，shield 保护后台预热继续完成，第二轮仍可正常运行；
+    若预热任务本身已被外部取消，后续轮次也安全清理降级而不锁死会话。"""
+    from unittest.mock import MagicMock
+    from loongcli.core.agent import AgentLoop, AgentServices
+    from loongcli.core.events import AgentDone
+    from loongcli.core.git_context import GitContext
+    from loongcli.core.llm import LLMClient
+    from loongcli.main import _WarmupController
+    from loongcli.security.permissions import PermissionChecker
+    from loongcli.tools.base import Tool, ToolRegistry
+
+    class _SlowMcpTool(Tool):
+        name = "slow_mcp_search"
+        description = "registered after slow warmup"
+        parameters = {"type": "object", "properties": {}}
+
+        async def execute(self) -> str:
+            return "ok"
+
+    mcp_entered = asyncio.Event()
+    release_mcp = asyncio.Event()
+
+    class _SlowMCP:
+        async def connect_all(self):
+            mcp_entered.set()
+            await release_mcp.wait()
+            return [_SlowMcpTool()]
+
+        def register_tools(self, reg: ToolRegistry):
+            reg.register(_SlowMcpTool())
+
+    def _one_chunk(text):
+        c = MagicMock()
+        c.choices = [MagicMock()]
+        c.choices[0].delta.content = text
+        c.choices[0].delta.tool_calls = None
+        c.choices[0].finish_reason = "stop"
+        c.usage = None
+        return c
+
+    seen_tools: list[list[str]] = []
+    llm = LLMClient(api_key="test")
+
+    async def fake_stream(messages, tools=None, **kw):
+        seen_tools.append([t["function"]["name"] for t in (tools or [])])
+        yield _one_chunk("second-turn-ok")
+
+    llm.chat_stream = fake_stream
+    registry = ToolRegistry()
+    warmup_state = {"git_ctx": GitContext(is_repo=False, branch="")}
+    warmup = _WarmupController(
+        mcp=_SlowMCP(),  # type: ignore[arg-type]
+        registry=registry,
+        warmup_state=warmup_state,
+        collect_git=lambda: GitContext(is_repo=True, branch="dev"),
+    )
+    agent = AgentLoop(
+        llm=llm,
+        tool_registry=registry,
+        permission_checker=PermissionChecker(),
+        services=AgentServices(ensure_ready=warmup.ensure_ready),
+    )
+    tui = _tui()
+
+    # 首轮启动并卡在慢速 MCP 预热中，模拟用户按 Esc 中断当前回合
+    warmup.start()
+    await mcp_entered.wait()
+    turn1 = asyncio.create_task(tui._handle_agent_response(agent, "第一轮提问"))
+    await asyncio.sleep(0.02)
+    tui._on_interrupt_key()
+    interrupted = await turn1
+    assert interrupted is True
+    assert "回合已中断" in tui.console.file.getvalue()
+    # shield 保护：后台预热任务未被首轮取消连坐杀死
+    assert warmup.task is not None and not warmup.task.cancelled()
+
+    # 放行慢速 MCP 预热，第二轮正常跑通且能拿到预热注册的 MCP 工具
+    release_mcp.set()
+    interrupted2 = await tui._handle_agent_response(agent, "第二轮提问")
+    assert interrupted2 is False
+    assert warmup.done is True
+    assert warmup_state["git_ctx"].branch == "dev"
+    assert seen_tools == [["slow_mcp_search"]]
+    assert agent.messages[-1]["content"] == "second-turn-ok"
+
+    # 兜底分支：若 warmup.task 本身被外部取消，ensure_ready 清理降级而非向后续轮抛 CancelledError
+    never_finish = asyncio.Event()
+
+    class _HangingMCP:
+        async def connect_all(self):
+            await never_finish.wait()
+            return []
+
+        def register_tools(self, reg):
+            pass
+
+    warmup2 = _WarmupController(
+        mcp=_HangingMCP(),  # type: ignore[arg-type]
+        registry=ToolRegistry(),
+        warmup_state={"git_ctx": GitContext(is_repo=False, branch="")},
+        collect_git=lambda: GitContext(is_repo=False, branch=""),
+    )
+    warmup2.start()
+    await asyncio.sleep(0)
+    assert warmup2.task is not None
+    warmup2.task.cancel()
+    try:
+        await warmup2.task
+    except asyncio.CancelledError:
+        pass
+    assert warmup2.task.cancelled()
+
+    agent2 = AgentLoop(
+        llm=llm,
+        tool_registry=ToolRegistry(),
+        permission_checker=PermissionChecker(),
+        services=AgentServices(ensure_ready=warmup2.ensure_ready),
+    )
+    events2 = [e async for e in agent2.run_stream("降级后仍可提问")]
+    assert any(isinstance(e, AgentDone) and e.content == "second-turn-ok" for e in events2)
+    assert warmup2.done is True and warmup2.task is None

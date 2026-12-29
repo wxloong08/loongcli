@@ -2,15 +2,15 @@
 # 推送 master 的确定性流程——替代人眼核对清单（闸门必须是代码，不赌细心）。
 #
 # 背景：master 与 dev 历史不相关（filter-repo 重写过），推送靠 read-tree 树对齐；
-# dev 自 2026-07-19 起追踪内部文档（docs/tasks/CLAUDE.md/LOONG.md），read-tree
+# dev 自 2026-07-19 起追踪内部文档（docs/tasks/CLAUDE.md/LOONG.md/AGENTS.md），read-tree
 # 会把它们整棵带进 master 暂存区——内部文档不发布。
 # 本脚本：剔除（第一闸）+ 断言（第二闸），任一异常中止并回到 dev。
 #
 # 用法：bash scripts/push-master.sh "commit message"
 set -euo pipefail
 
-PRIVATE_PATHS=(docs tasks demo CLAUDE.md LOONG.md)
-PRIVATE_RE='^(docs/|tasks/|demo/|CLAUDE\.md$|LOONG\.md$)'
+PRIVATE_PATHS=(docs tasks demo CLAUDE.md LOONG.md AGENTS.md)
+PRIVATE_RE='^(docs/|tasks/|demo/|CLAUDE\.md$|LOONG\.md$|AGENTS\.md$)'
 
 msg="${1:?用法: bash scripts/push-master.sh \"commit message\"}"
 

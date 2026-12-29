@@ -137,7 +137,7 @@ def convert_session(jsonl_path: Path) -> list[dict]:
     """CC JSONL → OpenAI messages。丢弃 meta/summary/sidechain/thinking；
     tool_use → assistant.tool_calls；tool_result → role=tool。"""
     raw: list[dict] = []
-    for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+    for line in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line:
             continue
@@ -183,14 +183,16 @@ def convert_session(jsonl_path: Path) -> list[dict]:
                 if b.get("type") == "text":
                     texts.append(b.get("text", ""))
                 elif b.get("type") == "tool_use":
-                    tool_calls.append({
-                        "id": b.get("id", ""),
-                        "type": "function",
-                        "function": {
-                            "name": b.get("name", ""),
-                            "arguments": json.dumps(b.get("input") or {}, ensure_ascii=False),
-                        },
-                    })
+                    tc_id = b.get("id")
+                    if isinstance(tc_id, str) and tc_id.strip():
+                        tool_calls.append({
+                            "id": tc_id,
+                            "type": "function",
+                            "function": {
+                                "name": b.get("name", ""),
+                                "arguments": json.dumps(b.get("input") or {}, ensure_ascii=False),
+                            },
+                        })
                 # thinking 块丢弃：内部推理不属于可回放对话
             out: dict = {"role": "assistant", "content": "\n".join(texts).strip()}
             if tool_calls:
@@ -225,7 +227,10 @@ def _repair_pairing(messages: list[dict]) -> list[dict]:
         _flush_open()
         out.append(m)
         if m["role"] == "assistant":
-            open_ids.extend(tc["id"] for tc in m.get("tool_calls") or [])
+            open_ids.extend(
+                tc["id"] for tc in (m.get("tool_calls") or [])
+                if isinstance(tc, dict) and isinstance(tc.get("id"), str) and tc["id"].strip()
+            )
     _flush_open()
     return out
 

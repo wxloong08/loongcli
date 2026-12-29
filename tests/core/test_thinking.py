@@ -54,6 +54,8 @@ async def test_stream_collector_captures_thinking():
 
 @pytest.mark.asyncio
 async def test_to_message_excludes_reasoning_from_context():
+    from loongcli.core.messages import strip_internal_keys
+
     resp = CollectedResponse(
         content="",
         reasoning_content="thinking here",
@@ -61,11 +63,16 @@ async def test_to_message_excludes_reasoning_from_context():
     )
     msg = resp.to_message()
     assert "reasoning_content" not in msg
+    assert msg["_reasoning"] == "thinking here"
     assert "tool_calls" in msg
+    wired = strip_internal_keys([msg])[0]
+    assert "_reasoning" not in wired and "reasoning_content" not in wired
 
 
 @pytest.mark.asyncio
 async def test_to_message_omits_reasoning_without_tool_calls():
+    from loongcli.core.messages import strip_internal_keys
+
     resp = CollectedResponse(
         content="answer",
         reasoning_content="thinking here",
@@ -73,6 +80,11 @@ async def test_to_message_omits_reasoning_without_tool_calls():
     )
     msg = resp.to_message()
     assert "reasoning_content" not in msg
+    assert msg["_reasoning"] == "thinking here"
+    assert "_reasoning" not in strip_internal_keys([msg])[0]
+
+    empty_resp = CollectedResponse(content="plain", reasoning_content="", tool_calls=[])
+    assert "_reasoning" not in empty_resp.to_message()
 
 
 @pytest.mark.asyncio
@@ -106,6 +118,80 @@ async def test_agent_thinking_events():
     assert thinking_events[0].text == "Hmm..."
     assert len(text_events) == 1
     assert len(done_events) == 1
+    # 最终纯文本回复也持久化 _reasoning 供本地/Web UI 审计
+    asst_msgs = [m for m in agent.messages if m.get("role") == "assistant"]
+    assert asst_msgs[-1]["_reasoning"] == "Hmm..."
+
+
+@pytest.mark.asyncio
+async def test_agent_persists_reasoning_to_session_and_strips_on_wire(tmp_path):
+    """工具调用轮与纯文本轮的思考内容均以 _reasoning 落盘，且发往 LLM API 前自动剥离。"""
+    from unittest.mock import AsyncMock
+    from loongcli.core.agent import AgentServices
+    from loongcli.memory.conversation import ConversationStore
+    from loongcli.tools.base import Tool
+
+    class _PingTool(Tool):
+        name = "ping"
+        description = "ping"
+        parameters = {"type": "object", "properties": {}}
+
+        async def execute(self) -> str:
+            return "pong"
+
+    llm = LLMClient(api_key="test", thinking=True)
+    sent_payloads: list[list[dict]] = []
+
+    tc_delta = MagicMock()
+    tc_delta.index = 0
+    tc_delta.id = "c1"
+    tc_delta.extra_content = None
+    tc_delta.function = MagicMock()
+    tc_delta.function.name = "ping"
+    tc_delta.function.arguments = "{}"
+
+    call_no = 0
+
+    async def fake_create(**kwargs):
+        nonlocal call_no
+        call_no += 1
+        sent_payloads.append(kwargs["messages"])
+
+        async def _gen():
+            if call_no == 1:
+                yield _make_chunk(reasoning_content="先 ping 确认连通性", tool_calls=[tc_delta])
+                yield _make_chunk(finish_reason="tool_calls")
+            else:
+                yield _make_chunk(reasoning_content="收到 pong，可以回复用户", content="连通正常")
+                yield _make_chunk(finish_reason="stop")
+
+        return _gen()
+
+    llm.client = AsyncMock()
+    llm.client.chat.completions.create = AsyncMock(side_effect=fake_create)
+
+    store = ConversationStore(base_dir=tmp_path / "sessions")
+    reg = ToolRegistry()
+    reg.register(_PingTool())
+    agent = AgentLoop(
+        llm=llm,
+        tool_registry=reg,
+        permission_checker=PermissionChecker(),
+        system_prompt="sys",
+        services=AgentServices(conversation_store=store),
+    )
+
+    _ = [e async for e in agent.run_stream("测连通")]
+
+    # 第 2 跳发给 API 的历史消息不得带 _reasoning 或 reasoning_content
+    assert len(sent_payloads) == 2
+    for m in sent_payloads[1]:
+        assert "_reasoning" not in m and "reasoning_content" not in m
+
+    # 磁盘会话 .json 完整保留工具调用轮与纯文本轮的 _reasoning
+    saved = store.load(store.session_id)
+    assts = [m for m in saved["messages"] if m.get("role") == "assistant"]
+    assert [m.get("_reasoning") for m in assts] == ["先 ping 确认连通性", "收到 pong，可以回复用户"]
 
 
 def test_llm_thinking_params():

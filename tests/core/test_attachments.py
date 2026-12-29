@@ -116,4 +116,34 @@ class TestBuildAttachments:
         msgs = build_attachments([], plan_store=None, task_manager=tm)
         content = msgs[0]["content"]
         assert "子任务" in content
-        assert "abc123" in content
+        assert "[运行中] abc123" in content
+
+    def test_exit_mode_and_resume_downgrade_stale_running_tasks(self):
+        from loongcli.core.attachments import (
+            downgrade_stale_running_tasks,
+            format_interrupted_tasks,
+        )
+        from loongcli.core.task import TaskManager, Task, TaskStatus
+
+        tm = TaskManager()
+        t_live = Task(id="live111", prompt="still running", status=TaskStatus.RUNNING)
+        t_dead = Task(id="dead222", prompt="crashed job", status=TaskStatus.RUNNING)
+        tm.register(t_live)
+        tm.register(t_dead)
+
+        # 1. 退出压缩（allow_running_tasks=False）直接落为已中断
+        exit_msgs = build_attachments([], task_manager=tm, allow_running_tasks=False)
+        assert "[运行中]" not in exit_msgs[0]["content"]
+        assert "[已中断（上次会话已结束）] dead222" in exit_msgs[0]["content"]
+
+        # 2. 强杀前 auto-compact 落盘的 [运行中]，跨会话恢复时自动降级，且不误伤普通用户消息正文
+        auto_msgs = build_attachments([], task_manager=tm, allow_running_tasks=True)
+        user_chat = {"role": "user", "content": "日志原文：\n- [运行中] dead222: 这是用户贴的普通文本"}
+        healed = downgrade_stale_running_tasks([user_chat, *auto_msgs], active_task_ids={"live111"})
+        assert healed[0]["content"] == user_chat["content"]  # 普通用户消息一字不改
+        assert "- [运行中] live111:" in healed[1]["content"]
+        assert "- [已中断（上次会话已结束）] dead222:" in healed[1]["content"]
+
+        # 3. structured_state.active_tasks 恢复渲染为已中断
+        rendered = format_interrupted_tasks([{"id": "dead222", "prompt": "crashed job"}])
+        assert "- [已中断（上次会话已结束）] dead222: crashed job" in rendered

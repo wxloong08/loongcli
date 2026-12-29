@@ -76,8 +76,14 @@ class WebAPI:
         data = load_session(slug, session_id, projects_root=self.projects_root)
         if data is None:
             return _err(404, "会话不存在")
-        # 用户消息末尾的记忆提醒行只给模型看（todo 30 方案 D），查看会话时去掉（含多模态贴图消息与归档段，todo 47.5）
+        # 用户消息末尾的记忆提醒行只给模型看（todo 30 方案 D），查看会话时去掉（含多模态贴图消息与归档段，todo 47.5）；
+        # 历史会话非当前活跃内存进程，恢复附件中遗留的「[运行中]」子任务自动降级为已中断。
+        from loongcli.core.attachments import downgrade_stale_running_tasks
         from loongcli.core.messages import strip_reminder_from_content
+        if isinstance(data.get("messages"), list):
+            data["messages"] = downgrade_stale_running_tasks(data["messages"])
+        if isinstance(data.get("compact_messages"), list):
+            data["compact_messages"] = downgrade_stale_running_tasks(data["compact_messages"])
         for group in (
             data.get("messages") or [],
             data.get("compact_messages") or [],

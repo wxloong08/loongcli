@@ -282,3 +282,82 @@ class TestDepthLimit:
         assert d2._depth == 2
         result = await d2.execute(prompt="test")
         assert "最大嵌套深度" in result
+
+
+# ── 2026-12-28 跨层审计批次 3：delegate 在 Esc 取消与 sync 超时时终止子代理防僵尸泄漏 ──
+
+
+class TestDelegateZombiePrevention:
+
+    @pytest.mark.asyncio
+    async def test_external_cancel_stops_shielded_subagent(self):
+        tool, tm = _make_tool()
+        sub_started = asyncio.Event()
+        sub_cancelled = asyncio.Event()
+
+        async def slow_run(prompt, agent_loop, depth, parent_id=None):
+            task = Task(prompt=prompt)
+            tm.register(task)
+
+            async def worker():
+                sub_started.set()
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    sub_cancelled.set()
+                    raise
+
+            task._async_task = asyncio.create_task(worker())
+            task._agent_loop = agent_loop
+            return task
+
+        tm.create_and_run = slow_run
+
+        parent_call = asyncio.create_task(tool.execute(prompt="long work", mode="auto", timeout=30))
+        await sub_started.wait()
+        parent_call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await parent_call
+
+        assert sub_cancelled.is_set(), "父调用 Esc 取消后子代理不应因 shield 继续在后台僵尸运行"
+        only_task = next(iter(tm._tasks.values()))
+        assert only_task.status == TaskStatus.FAILED
+        assert only_task._async_task.done()
+        assert tm.drain_notifications() == []
+
+    @pytest.mark.asyncio
+    async def test_sync_timeout_stops_subagent_and_salvages_partial(self):
+        tool, tm = _make_tool()
+        sub_cancelled = asyncio.Event()
+
+        async def slow_run(prompt, agent_loop, depth, parent_id=None):
+            task = Task(prompt=prompt)
+            agent_loop.messages = [
+                {"role": "assistant", "content": "阶段发现 A", "tool_calls": [
+                    {"id": "t1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"x.py"}'}},
+                ]},
+            ]
+            tm.register(task)
+
+            async def worker():
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    sub_cancelled.set()
+                    raise
+
+            task._async_task = asyncio.create_task(worker())
+            task._agent_loop = agent_loop
+            return task
+
+        tm.create_and_run = slow_run
+
+        raw = await tool.execute(prompt="sync work", mode="sync", timeout=0.05)
+        parsed = json.loads(raw)
+        assert parsed["status"] == "timeout"
+        assert sub_cancelled.is_set(), "sync 模式超时返回后必须停止后台子代理"
+        only_task = next(iter(tm._tasks.values()))
+        assert only_task._async_task.done()
+        assert only_task.status == TaskStatus.TIMEOUT
+        assert "read_file" in parsed["result"] and "阶段发现 A" in parsed["result"]
+        assert tm.drain_notifications() == []

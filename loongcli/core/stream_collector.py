@@ -1,9 +1,17 @@
 from __future__ import annotations
 import json
+import logging
+import re
 from dataclasses import dataclass, field
 from typing import AsyncIterator
 
 from loongcli.core.events import TextDelta, ThinkingDelta, ToolCallProgress
+from loongcli.core.llm import StreamRetryReset
+from loongcli.core.messages import REASONING_KEY
+
+logger = logging.getLogger(__name__)
+
+_BARE_DSML_RE = re.compile(r"<(?:｜+|\|+)DSML(?:｜+|\|+)")
 
 
 @dataclass
@@ -23,6 +31,8 @@ class CollectedResponse:
 
     def to_message(self) -> dict:
         msg: dict = {"role": "assistant", "content": self.content or None}
+        if self.reasoning_content:
+            msg[REASONING_KEY] = self.reasoning_content
         if self.tool_calls:
             msg["tool_calls"] = [_history_safe(tc) for tc in self.tool_calls]
         return msg
@@ -68,6 +78,14 @@ class StreamCollector:
         finish_reason = ""
 
         async for chunk in stream:
+            if isinstance(chunk, StreamRetryReset):
+                content_parts.clear()
+                reasoning_parts.clear()
+                tool_calls_by_index.clear()
+                usage = None
+                finish_reason = ""
+                continue
+
             if hasattr(chunk, "usage") and chunk.usage:
                 usage = chunk.usage
 
@@ -136,21 +154,35 @@ class StreamCollector:
             for i in sorted(tool_calls_by_index.keys())
         ]
 
+        raw_content = "".join(content_parts)
+        if not sorted_tool_calls:
+            dsml_match = _BARE_DSML_RE.search(raw_content)
+            if dsml_match:
+                logger.warning(
+                    "检测到未解析的 DeepSeek 裸 DSML 协议块（位置 %d），已从起始处安全剥离",
+                    dsml_match.start(),
+                )
+                raw_content = raw_content[:dsml_match.start()].rstrip()
+
         self.response = CollectedResponse(
-            content="".join(content_parts),
+            content=raw_content,
             reasoning_content="".join(reasoning_parts),
             finish_reason=finish_reason,
             tool_calls=sorted_tool_calls,
         )
         if usage:
-            self.response.prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
-            self.response.completion_tokens = getattr(usage, "completion_tokens", 0) or 0
-            self.response.total_tokens = getattr(usage, "total_tokens", 0) or 0
-            self.response.prompt_cache_hit_tokens = getattr(usage, "prompt_cache_hit_tokens", 0) or 0
-            self.response.prompt_cache_miss_tokens = getattr(usage, "prompt_cache_miss_tokens", 0) or 0
+            def _uint(obj, attr: str) -> int:
+                val = getattr(obj, attr, 0)
+                return val if isinstance(val, int) and not isinstance(val, bool) else 0
+
+            self.response.prompt_tokens = _uint(usage, "prompt_tokens")
+            self.response.completion_tokens = _uint(usage, "completion_tokens")
+            self.response.total_tokens = _uint(usage, "total_tokens")
+            self.response.prompt_cache_hit_tokens = _uint(usage, "prompt_cache_hit_tokens")
+            self.response.prompt_cache_miss_tokens = _uint(usage, "prompt_cache_miss_tokens")
             details = getattr(usage, "completion_tokens_details", None)
             if details:
-                self.response.reasoning_tokens = getattr(details, "reasoning_tokens", 0) or 0
+                self.response.reasoning_tokens = _uint(details, "reasoning_tokens")
             # Gemini 兼容端点的思考 token 不计入 completion_tokens、也没有 details，只体现在 total 里
             # （实测 prompt 10481 + completion 4，total 26716）。按 OpenAI/DeepSeek 口径并进 completion：
             # 思考按输出价计费，不并进去费用会严重低估（2026-12-01）。total == prompt + completion 的供应商不受影响

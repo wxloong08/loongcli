@@ -209,3 +209,26 @@ def test_verify_loop_defaults_false_and_can_opt_in(tmp_path):
     assert cfg_on.verify_loop is True
 
 
+def test_auto_extract_defaults_false_and_can_opt_in(tmp_path):
+    """auto_extract 参照 auto_recall 默认关闭，可在 config.json 显式设为 true 开启。"""
+    assert Config().auto_extract is False
+    cfg_default = _load(tmp_path, {"providers": {"ds": DS}, "roles": {"main": MAIN}})
+    assert cfg_default.auto_extract is False
+
+    cfg_on = _load(tmp_path, {"providers": {"ds": DS}, "roles": {"main": MAIN}, "auto_extract": True})
+    assert cfg_on.auto_extract is True
+
+
+def test_atomic_write_config_leaves_no_tmp(tmp_path):
+    """config.json 采用同目录临时文件 + os.replace 原子替换，不留 .tmp 且可正常加载。"""
+    from loongcli.core.config import atomic_write_config
+    import json
+
+    cfg_path = tmp_path / "config.json"
+    payload = json.dumps({"providers": {"ds": DS}, "roles": {"main": MAIN}}, ensure_ascii=False)
+    atomic_write_config(cfg_path, payload)
+    assert cfg_path.exists()
+    assert [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+    assert Config.load(cfg_path).providers["ds"].base_url == DS["base_url"]
+
+

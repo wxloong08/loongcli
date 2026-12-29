@@ -242,3 +242,27 @@ def test_store_save_without_source_no_field(store):
     store.save(name="plain", description="d", type="user", content="c")
     raw = (store.base_dir / "plain.md").read_text(encoding="utf-8")
     assert "source_session" not in raw
+
+
+def test_build_prompt_filters_system_and_injected_and_strips_reminders(store, mock_llm):
+    """自动记忆提取前必须过滤 system 与注入消息，并剥离用户消息末尾的 MEMORY_REMINDER / PLAN_MODE_REMINDER。"""
+    from loongcli.core.messages import MEMORY_REMINDER, PLAN_EXIT_REMINDER, PLAN_MODE_REMINDER, injected
+
+    ext = AutoExtractor(memory=store, llm=mock_llm)
+    messages = [
+        {"role": "system", "content": "SECRET_SYSTEM_PROMPT_CONTENT"},
+        injected("system", "# 相关记忆\n旧召回内容", "recall"),
+        {"role": "user", "content": "我习惯用 pytest 跑测试" + MEMORY_REMINDER + PLAN_MODE_REMINDER},
+        {"role": "assistant", "content": "记住了。"},
+        injected("user", "[compact-boundary] mode=auto\n[对话历史摘要]\n摘要噪音", "compact"),
+        injected("assistant", "好的，我已了解之前的对话内容。请继续。", "compact"),
+        {"role": "user", "content": "开始修改" + PLAN_EXIT_REMINDER},
+    ]
+    prompt = ext._build_prompt(messages)
+    assert "SECRET_SYSTEM_PROMPT_CONTENT" not in prompt
+    assert "旧召回内容" not in prompt
+    assert "对话历史摘要" not in prompt
+    assert "<system-reminder>" not in prompt
+    assert "对照系统提示里的记忆索引" not in prompt
+    assert "【user】我习惯用 pytest 跑测试" in prompt
+    assert "【user】开始修改" in prompt

@@ -5,13 +5,20 @@ import locale
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 from pathlib import Path
 from typing import NamedTuple
 from loongcli.tools.base import Tool
 from loongcli.core.events import ShellOutput
-from loongcli.core.subproc import isolated_console_kwargs
+from loongcli.core.subproc import (
+    WindowsJob as _WindowsJob,
+    isolated_console_kwargs,
+    signal_process_group,
+    terminate_process_tree,
+    wait_process_exit,
+)
 
 _GRACEFUL_WAIT = 3  # seconds to wait between terminate and kill
 # 单条流的内存上限：超限后仍持续读取（让子进程别因管道满而阻塞），但不再累积进
@@ -30,23 +37,32 @@ _BACKGROUND_NOTE = (
     "[命令已结束；它启动的后台进程仍占用输出管道，之后的输出不再收集（后台进程照常运行）。"
     "需要它的日志请重定向，如 `cmd > /tmp/cmd.log 2>&1 &`]"
 )
+_WINDOWS_BACKGROUND_NOTE = (
+    "[命令已结束；它启动的后台进程仍占用输出管道，之后的输出不再收集。"
+    "注意：Windows 下单次 shell 绑定了生命周期 Job Object（KILL_ON_JOB_CLOSE），"
+    "命令返回时其直接启动的后台进程（含 `&` 或重定向输出）会随 Job 自动回收、不会跨调用常驻；"
+    "长耗时任务请调大 timeout（上限 600 秒）在前台等待完成]"
+)
+
+
+def _background_note() -> str:
+    return _WINDOWS_BACKGROUND_NOTE if platform.system() == "Windows" else _BACKGROUND_NOTE
 # 后台进程占着管道时，继续把输出读走丢弃（防管道写满让它阻塞）；持有引用防任务被回收
 _detached_drains: set[asyncio.Task] = set()
 
 
 async def _wait_exit(process, timeout: float) -> bool:
-    """等 shell 进程本身退出（不等管道）。
+    """等 shell 进程本身退出（不等管道）。"""
+    return await wait_process_exit(process, timeout)
 
-    不能用 process.wait()：实测 Python 3.12 的 asyncio 要等全部管道关闭才返回，
-    后台孙进程占着管道时会一直挂住。returncode 在进程退出时就有值。
-    """
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while process.returncode is None:
-        if loop.time() >= deadline:
-            return False
-        await asyncio.sleep(_POLL_INTERVAL)
-    return True
+
+def _format_spawn_error(shell_cmd: str, err: OSError) -> str:
+    """区分宿主无法启动 shell 进程与 shell 内部命令报错，阻断模型变参或派发 SubAgent 盲试。"""
+    return (
+        f"错误：无法启动本地 shell 进程（{shell_cmd}）：{err}，"
+        "命令尚未进入 shell 执行（Windows 下 WinError 5 通常为本机杀毒软件/安全策略临时拦截进程创建）；"
+        "修改命令参数或派发 SubAgent 重试均无效，请立即停手向用户如实报告。"
+    )
 
 
 async def _drain_detached(readers: asyncio.Future, process) -> None:
@@ -83,22 +99,102 @@ def _fallback_encodings() -> tuple[str, ...]:
 
 
 _FALLBACK_ENCODINGS = _fallback_encodings()
+_BINARY_CTRL_TRANS = str.maketrans("", "", "\x00\x7f")
+_SEARCH_DEVNULL_RE = re.compile(
+    r"\s*(?:\d|&)?>\s*(?:/dev/null|nul)(?=$|[\s;|&)])|\s*\d>&\d",
+    re.IGNORECASE,
+)
+_PURE_SEARCH_PROGS = frozenset({"grep", "egrep", "fgrep", "rg"})
+
+
+def _is_pure_search_command(command: str) -> bool:
+    """判断命令是否为单条或纯管道结尾的 grep/rg/git grep 搜索（不含 ;/&&/||/&/换行/重定向/命令替换）。
+
+    此类命令在 POSIX / ripgrep 规范下 exit code 1 且无 stdout/stderr 的唯一含义是「0 条匹配」，并非执行错误。
+    """
+    if not command or not command.strip():
+        return False
+    cleaned = _SEARCH_DEVNULL_RE.sub("", command).strip()
+    if not cleaned:
+        return False
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i, n = 0, len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(cleaned[i + 1])
+            i += 2
+            continue
+        if quote == '"':
+            if ch == "`" or cleaned.startswith("$(", i):
+                return False
+            buf.append(ch)
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in "'\"":
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ";\r\n&<>`" or cleaned.startswith(("$(", "<("), i):
+            return False
+        if ch == "|":
+            if i + 1 < n and cleaned[i + 1] == "|":
+                return False
+            seg = "".join(buf).strip()
+            if not seg:
+                return False
+            segments.append(seg)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if quote is not None:
+        return False
+    tail = "".join(buf).strip()
+    if not tail:
+        return False
+    segments.append(tail)
+    try:
+        tokens = shlex.split(segments[-1], posix=True)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    prog = re.split(r"[/\\]", tokens[0])[-1].lower()
+    if prog.endswith(".exe"):
+        prog = prog[:-4]
+    if prog in _PURE_SEARCH_PROGS:
+        return True
+    return prog == "git" and len(tokens) >= 2 and tokens[1].lower() == "grep"
 
 
 def _decode_line_bytes(raw: bytes) -> str:
-    """优先按 UTF-8 严格解码；失败时回退本地编码（如 Windows GBK），最后用 UTF-8 replace 兜底。"""
+    """优先按 UTF-8 严格解码；失败时回退本地编码（如 Windows GBK），最后用 UTF-8 replace 兜底；剥除 NUL/DEL 二进制字节。"""
     if not raw:
         return ""
     try:
-        return raw.decode("utf-8")
+        return raw.decode("utf-8").translate(_BINARY_CTRL_TRANS)
     except UnicodeDecodeError:
         pass
     for enc in _FALLBACK_ENCODINGS:
         try:
-            return raw.decode(enc)
+            return raw.decode(enc).translate(_BINARY_CTRL_TRANS)
         except (UnicodeDecodeError, LookupError):
             continue
-    return raw.decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace").translate(_BINARY_CTRL_TRANS)
 
 
 def _trim_incomplete_utf8_tail(data: bytes) -> tuple[bytes, bytes]:
@@ -123,99 +219,6 @@ def _trim_incomplete_utf8_tail(data: bytes) -> tuple[bytes, bytes]:
             return data[:idx], data[idx:]
         return data, b""
     return data, b""
-
-
-class _WindowsJob:
-    """Windows Job Object：把 shell 子进程及其全部后代圈进一个终止单元。
-
-    MSYS2 bash 的 fork/exec 仿真会打断 Windows 父子链（真机实证：bash -c
-    "sleep 120" 里 sleep 的父进程是一个已消亡的中间 stub，不在 bash 链上），
-    taskkill /T、psutil 这类按父子链枚举的树杀全部结构性漏杀。Job 成员资格
-    由内核在进程创建时继承，与父子链无关，是 Windows 上唯一可靠的整树终止。
-    KILL_ON_JOB_CLOSE 兜底：句柄关闭（含 loongcli 崩溃）时内核自动收尸——
-    命令正常结束后关句柄也会带走它遗留的后台进程，harness 不留隐形残留。
-
-    ⚠ 不能加 JOB_OBJECT_LIMIT_BREAKAWAY_OK（看似是常驻 daemon 的 opt-in 出口）：
-    MSYS2/Cygwin runtime 一旦发现所在 job 允许 breakaway，会给它创建的**所有**
-    子进程加 CREATE_BREAKAWAY_FROM_JOB——git bash 的全部后代逃逸，整树终止
-    彻底失效（2026-07-16 A/B 实测：0x2800 下孙进程 not-in-job 且关句柄后存活）。
-    命令需要启动常驻 daemon 时，正解是经 job 外的中介创建进程（如 WMI
-    Win32_Process.Create，新进程挂在 WmiPrvSE 下、不继承调用者的 job）——
-    见 D:/skills/chrome-cli 的 _start_daemon。
-    """
-
-    def __init__(self, handle):
-        self._handle = handle
-
-    @classmethod
-    def create_and_assign(cls, pid: int) -> "_WindowsJob | None":
-        """创建 job 并圈入 pid；任一步失败返回 None（调用方退化为直接终止）。"""
-        import ctypes
-        from ctypes import wintypes
-
-        class _BasicLimits(ctypes.Structure):
-            _fields_ = [
-                ("PerProcessUserTimeLimit", ctypes.c_int64),
-                ("PerJobUserTimeLimit", ctypes.c_int64),
-                ("LimitFlags", wintypes.DWORD),
-                ("MinimumWorkingSetSize", ctypes.c_size_t),
-                ("MaximumWorkingSetSize", ctypes.c_size_t),
-                ("ActiveProcessLimit", wintypes.DWORD),
-                ("Affinity", ctypes.c_size_t),
-                ("PriorityClass", wintypes.DWORD),
-                ("SchedulingClass", wintypes.DWORD),
-            ]
-
-        class _IoCounters(ctypes.Structure):
-            _fields_ = [(n, ctypes.c_uint64) for n in (
-                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
-            )]
-
-        class _ExtendedLimits(ctypes.Structure):
-            _fields_ = [
-                ("BasicLimitInformation", _BasicLimits),
-                ("IoInfo", _IoCounters),
-                ("ProcessMemoryLimit", ctypes.c_size_t),
-                ("JobMemoryLimit", ctypes.c_size_t),
-                ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                ("PeakJobMemoryUsed", ctypes.c_size_t),
-            ]
-
-        k32 = ctypes.windll.kernel32
-        handle = k32.CreateJobObjectW(None, None)
-        if not handle:
-            return None
-        info = _ExtendedLimits()
-        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-
-        ok = k32.SetInformationJobObject(
-            handle, 9,  # JobObjectExtendedLimitInformation
-            ctypes.byref(info), ctypes.sizeof(info),
-        )
-        if not ok:
-            k32.CloseHandle(handle)
-            return None
-        PROCESS_SET_QUOTA, PROCESS_TERMINATE = 0x0100, 0x0001
-        proc = k32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, pid)
-        if not proc:
-            k32.CloseHandle(handle)
-            return None
-        assigned = k32.AssignProcessToJobObject(handle, proc)
-        k32.CloseHandle(proc)
-        if not assigned:
-            k32.CloseHandle(handle)
-            return None
-        return cls(handle)
-
-    def terminate(self):
-        import ctypes
-        ctypes.windll.kernel32.TerminateJobObject(self._handle, 1)
-
-    def close(self):
-        import ctypes
-        ctypes.windll.kernel32.CloseHandle(self._handle)
-        self._handle = None
 
 
 class ShellSpec(NamedTuple):
@@ -330,9 +333,9 @@ class ShellTool(Tool):
                 "minimum": 1,
                 "maximum": _MAX_TIMEOUT,
                 "description": (
-                    f"Timeout in seconds. Default: 120, maximum: {_MAX_TIMEOUT}. For longer jobs (servers, "
-                    "big builds), run them in the background with output redirected "
-                    "(`cmd > /tmp/cmd.log 2>&1 &`) and check the log in later calls."
+                    f"Timeout in seconds. Default: 120, maximum: {_MAX_TIMEOUT}. On Linux/Mac, longer jobs "
+                    "can run in the background with output redirected (`cmd > /tmp/cmd.log 2>&1 &`); "
+                    "on Windows, direct background children (`&`) are automatically reaped when the shell call returns."
                 ),
             },
         },
@@ -428,6 +431,7 @@ class ShellTool(Tool):
         process = None
         job = None
         readers = None
+        handed_off_to_drain = False
         try:
             env = _child_env()
             if platform.system() == "Windows":
@@ -436,27 +440,33 @@ class ShellTool(Tool):
                 # （共享控制台 = 共享输入缓冲与模式，见 core/subproc.py 的事故记录）。
                 # 副带效果：要键盘输入的命令（编辑器、密码提示）读到 EOF 立即失败，
                 # 而不是抢走 TUI 的按键挂到超时。
-                process = await asyncio.create_subprocess_exec(
-                    *full_cmd,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=env,
-                    **isolated_console_kwargs(),
-                )
+                try:
+                    process = await asyncio.create_subprocess_exec(
+                        *full_cmd,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        env=env,
+                        **isolated_console_kwargs(),
+                    )
+                except OSError as e:
+                    return _format_spawn_error(self._shell_cmd, e)
                 # 立刻圈进 Job（后代自动继承成员资格）；失败退化为直接终止
                 job = _WindowsJob.create_and_assign(process.pid)
             else:
-                process = await asyncio.create_subprocess_shell(
-                    command,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    executable=self._shell_cmd,
-                    env=env,
-                    # 自成进程组：超时/取消时 killpg 整组。只杀 bash 收不掉 `a & b` 里的后台进程
-                    start_new_session=True,
-                )
+                try:
+                    process = await asyncio.create_subprocess_shell(
+                        command,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        executable=self._shell_cmd,
+                        env=env,
+                        # 自成进程组：超时/取消时 killpg 整组。只杀 bash 收不掉 `a & b` 里的后台进程
+                        start_new_session=True,
+                    )
+                except OSError as e:
+                    return _format_spawn_error(self._shell_cmd, e)
 
             stdout_lines: list[str] = []
             stderr_lines: list[str] = []
@@ -493,13 +503,14 @@ class ShellTool(Tool):
                 )
                 return f"{res}\n{clamp_note}" if clamp_note else res
 
-            output = _build_result(stdout_lines, stderr_lines, process.returncode)
+            output = _build_result(stdout_lines, stderr_lines, process.returncode, command=command)
             if state["detached"]:
                 task = asyncio.ensure_future(_drain_detached(readers, process))
                 _detached_drains.add(task)
                 task.add_done_callback(_detached_drains.discard)
-                output = f"{output}\n{_BACKGROUND_NOTE}"
-            # 钳制提示置尾（同 _BACKGROUND_NOTE）：首行必须保留 [exit code: N] 或 ⚠，
+                handed_off_to_drain = True
+                output = f"{output}\n{_background_note()}"
+            # 钳制提示置尾（同后台附注）：首行必须保留 [exit code: N] 或 ⚠，
             # 否则 _is_tool_error_result、Web UI toolBadge 与 TUI 错误渲染全部失配。
             return f"{output}\n{clamp_note}" if clamp_note else output
 
@@ -520,40 +531,18 @@ class ShellTool(Tool):
             # 超时/取消路径此时树已终止，关句柄只是释放内核对象
             if job is not None:
                 job.close()
+            if not handed_off_to_drain and process is not None:
+                transport = getattr(process, "_transport", None)
+                if transport is not None:
+                    transport.close()
 
     async def _shutdown_process(self, process, job: "_WindowsJob | None" = None) -> None:
-        """按整树收尾（超时与取消两条路共用）。
-
-        Windows 走 Job Object 内核级全灭（MSYS2 会打断父子链，见 _WindowsJob）；
-        POSIX 上 shell 自成进程组（start_new_session），killpg 整组——只 terminate bash
-        收不掉 `a & b` 这类复合命令里的后台进程。等退出用 _wait_exit，不用 process.wait()
-        （后者要等管道关闭，有逃出进程组的孙进程占着管道就会永远挂住）。
-        """
-        if process.returncode is not None:
-            return
-        if job is not None:
-            job.terminate()
-        else:
-            self._signal_group(process, signal.SIGTERM)
-        if not await _wait_exit(process, _GRACEFUL_WAIT):
-            self._signal_group(process, getattr(signal, "SIGKILL", signal.SIGTERM))
-            await _wait_exit(process, _GRACEFUL_WAIT)
+        """按整树收尾（超时与取消两条路共用）。"""
+        await terminate_process_tree(process, job, graceful_wait=_GRACEFUL_WAIT)
 
     @staticmethod
     def _signal_group(process, sig) -> None:
-        if platform.system() == "Windows":  # 无 Job 时的退化路径
-            if sig == signal.SIGTERM:
-                process.terminate()
-            else:
-                process.kill()
-            return
-        try:
-            os.killpg(process.pid, sig)  # start_new_session：pgid == shell 的 pid
-        except (ProcessLookupError, PermissionError):
-            try:
-                process.send_signal(sig)
-            except ProcessLookupError:
-                pass
+        signal_process_group(process, sig)
 
     async def _handle_timeout(
         self, process, job, timeout: int,
@@ -568,8 +557,16 @@ class ShellTool(Tool):
         return f"⚠ 命令超时（{timeout}秒）\n[... 进程已终止]"
 
 
-def _build_result(stdout_lines: list[str], stderr_lines: list[str], returncode: int) -> str:
+def _build_result(
+    stdout_lines: list[str],
+    stderr_lines: list[str],
+    returncode: int,
+    command: str = "",
+) -> str:
     """Build result string with exit code hint."""
+    if returncode == 1 and not stdout_lines and not stderr_lines and _is_pure_search_command(command):
+        return "(no matches)"
+
     parts = []
     if stdout_lines:
         parts.append("\n".join(stdout_lines))

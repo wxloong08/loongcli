@@ -6,18 +6,18 @@ A general-purpose AI Agent CLI built from scratch, inspired by Claude Code's arc
 
 ## Session replays
 
-Three real, unedited sessions on a small demo project, exported with `loongcli export-replay` and readable in the browser ([all replays](https://wxloong08.github.io/loongcli-demo/) · [demo repo](https://github.com/wxloong08/loongcli-demo)):
+Three real, unedited sessions on a small demo project, exported with `loongcli export-replay` and readable in the browser — including collapsible thinking traces (`_reasoning`) per step ([all replays](https://wxloong08.github.io/loongcli-demo/) · [demo repo](https://github.com/wxloong08/loongcli-demo)):
 
-1. **[Plan Mode](https://wxloong08.github.io/loongcli-demo/replays/plan/)** — read-only research, a plan with acceptance criteria per step, approval in the terminal, then step-by-step execution; the planning guard blocks two attempts to run pytest.
-2. **[Context compaction](https://wxloong08.github.io/loongcli-demo/replays/refactor/)** — one compaction in the middle of a two-part task, and the agent finishes the work from the summary (threshold lowered to 32K tokens for the demo).
-3. **[Fixing a failing test](https://wxloong08.github.io/loongcli-demo/replays/fix/)** — reproduce, read, fix, run all tests; the page notes one check the agent reported without verifying it against the output.
+1. **[Plan Mode](https://wxloong08.github.io/loongcli-demo/replays/plan/)** — read-only research, a structured plan with acceptance criteria per step, approval in the terminal, then step-by-step execution.
+2. **[Context compaction](https://wxloong08.github.io/loongcli-demo/replays/refactor/)** — automatic compaction mid-task with hysteresis, archiving earlier tool outputs and finishing seamlessly from the structured summary and restored file context (threshold lowered to 16K tokens for the demo).
+3. **[Fixing a failing test](https://wxloong08.github.io/loongcli-demo/replays/fix/)** — reproduce failure, batch-read parser and renderer, apply minimal fix, verify full test suite and parse-render round-trip.
 
 ## Architecture
 
 ```
 ┌──────────────────────────────────────────────────────┐
 │                      TUI Layer                       │
-│  Rich streaming · Session resume · 18 slash commands │
+│  Persistent input · Merged tool trace · Ctrl+O view  │
 ├──────────────────────────────────────────────────────┤
 │                     Agent Loop                       │
 │  ReAct cycle · Plan Mode state machine · Verify loop │
@@ -33,7 +33,7 @@ Three real, unedited sessions on a small demo project, exported with `loongcli e
 │                  Context Management                  │
 │  Entry truncation · Compactor (archive + summarize)  │
 ├──────────────────────────────────────────────────────┤
-│  Plan/Goal  │  Memory System   │  Skills  │  Hooks   │
+│   Plan      │  Memory System   │  Skills  │  Hooks   │
 │  CRUD+Steps │  Markdown store  │  Registry│  4 events│
 │  Approval   │  Recall + Auto   │  AutoLoad│  Intercept│
 └─────────────┴──────────────────┴──────────┴──────────┘
@@ -113,7 +113,7 @@ Three permission modes, picked at launch:
 | Mode | Flag | What happens to a call that would need confirmation | Use for |
 |---|---|---|---|
 | Default | — | You approve or reject it in the TUI | Interactive work |
-| Auto review | `--auto-permissions` | A utility model reviews the full call (including the source of project scripts it runs) against the goal and current plan step; ordinary dev work runs, risky actions are blocked and the agent is told to stop and ask you. Review timeouts, errors and unparseable output count as blocks | Unattended `/goal` runs |
+| Auto review | `--auto-permissions` | A utility model reviews the full call (including the source of project scripts it runs) against the current request and plan step; ordinary dev work runs, risky actions are blocked and the agent is told to stop and ask you. Review timeouts, errors and unparseable output count as blocks | Unattended runs |
 | Skip | `--dangerously-skip-permissions` | Runs it | Throwaway sandboxes only |
 
 Auto review blocks: synthetic keyboard/mouse input, global input hooks, microphone/camera/screen capture, clipboard access, registry/startup/scheduled-task/service changes, global package installs, deletes or writes outside the project, pushes and outbound sends, download-and-execute, and killing processes the agent didn't start. The deterministic layers are unchanged in every mode — hard-blocked calls stay blocked and read-only calls never reach the reviewer. The reviewer is probabilistic: it lowers risk, it doesn't guarantee safety (`bench/auto_review_eval.py` measures it on a labeled set).
@@ -192,6 +192,18 @@ Local browser interface for archives — zero new dependencies (stdlib `http.ser
 
 Requires Python 3.12+.
 
+### One-command install
+
+```bash
+uv tool install git+https://github.com/wxloong08/loongcli
+# Or with pipx:
+pipx install git+https://github.com/wxloong08/loongcli
+```
+
+Then run `loongcli` in any directory. On first launch, a 3-step wizard (provider preset for DeepSeek / Gemini / Qwen / custom OpenAI-compatible endpoint → masked API key paste → default model confirmation) writes `~/.loongcli/config.json` and drops straight into the prompt (re-run any time with `loongcli --setup`).
+
+### From source (with automatic PyPI mirror probing)
+
 ```bash
 git clone https://github.com/wxloong08/loongcli.git
 cd loongcli
@@ -204,14 +216,12 @@ probe, so a broken `pip.conf` mirror won't break the install. It then verifies
 the install by importing `loongcli.main`, so a half-working environment fails
 here instead of when you first run the CLI.
 
-Manual install, if you prefer:
+Manual editable install, if you prefer:
 
 ```bash
 pip install -e .
 loongcli
 ```
-
-On first run an interactive wizard writes `~/.loongcli/config.json` for you (re-run it any time with `loongcli --setup`).
 
 ### Configuration
 
@@ -252,16 +262,23 @@ Both paths resolve through the same function and fail loudly — an unknown prof
 
 Only this schema is accepted: the old top-level `api_key` / `model` / `base_url` fields (and implicit `DEEPSEEK_API_KEY` / `DSCLI_*` environment variables) are rejected at startup with a message naming the fields. `loongcli --setup` rewrites an old config into the new shape.
 
-### Slash Commands
+### Slash Commands & Keybindings
+
+Main scrollback stays minimal (consecutive read-only explorations fold into one line, successful commands show a one-line summary, errors and `edit_file` diffs stay inline) so native terminal scroll and mouse selection work naturally:
+
+- **`Ctrl+O`** — Open/close fullscreen read-only detail overlay (terminal alternate screen) to inspect full thinking traces and untruncated tool outputs (`↑↓/jk` scroll, `PgUp/PgDn` page, `[/]` jump steps, `/` filter, `a` toggle current turn / all turns, `Esc`/`Ctrl+O` return)
+- **`Shift+Tab`** — Toggle Plan Mode (read-only research → structured plan → interactive approval)
+- **`Alt+V`** — Paste screenshot directly from clipboard (`pip install "loongcli[clipboard]"`)
+- **Type while running** — Queue an interjection injected before the agent's next step (`Esc` interrupts the active turn)
 
 ```
 /help      — Show all commands          /plan [desc]   — Enter plan mode
-/model     — Switch model/profile       /goal <desc>   — Autonomous execution
-/compact   — Manual compaction          /think [level] — Toggle thinking mode
+/model     — Switch model/profile       /think [level] — Toggle thinking mode
+/compact   — Manual compaction
 /usage     — Token usage & cost
 /remember  — Save memory                /forget        — Delete memory
 /memories  — List memories              /init          — Create LOONG.md template
-/clear     — Clear conversation         /verbose       — Toggle tool output detail
+/clear     — Clear conversation         /verbose       — Toggle raw tool output mode
 /config    — View/open config           /web           — Open Web UI (sessions + memory)
 /rollback  — Restore file snapshots (auto-checkpoint before write/edit)
 ```
@@ -273,24 +290,24 @@ pip install pytest pytest-asyncio
 python -m pytest tests/ -q
 ```
 
-1560+ unit tests covering agent loop, tool execution, LSP integration, plan mode, sub-agents, permissions, compaction, memory (two-layer routing), hooks, telemetry, web API, onboarding, and TUI.
+2570+ unit tests covering agent loop, tool execution, LSP integration, plan mode, sub-agents, permissions, compaction, memory (two-layer routing), hooks, telemetry, web API, onboarding, and TUI.
 
 ## Project Structure
 
 ```
 loongcli/
 ├── core/           # Agent loop, LLM client, compaction, config, events, provider
-├── tools/          # Tool registry, 24 built-in tools, role routing
+├── tools/          # Tool registry, built-in tools, role routing
 ├── lsp/            # LSP client, server manager, 5 navigation tools
-├── tui/            # Terminal UI, session management, 18 commands
-├── security/       # Permission checker, safety floor, session learning
+├── tui/            # Terminal UI, persistent input bar, Ctrl+O detail viewer, 18 commands
+├── security/       # Permission checker, safety floor, auto-reviewer, session learning
 ├── mcp/            # MCP client (stdio + HTTP)
 ├── memory/         # Markdown store, recall engine, auto-extraction
 ├── plan/           # Plan store, step tracking
 ├── skills/         # Skill registry, auto-activation
 ├── hooks/          # Lifecycle hook system (4 events)
-└── web/            # Local Web UI: session browser (read-only) + memory CRUD
-tests/              # 1560+ unit tests
+└── web/            # Local Web UI: session browser (read-only), offline replay + memory CRUD
+tests/              # 2570+ unit tests
 ```
 
 ## License

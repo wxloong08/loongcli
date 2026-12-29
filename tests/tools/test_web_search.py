@@ -168,3 +168,10 @@ async def test_fetch_degenerate_url_and_empty_content_error_prefix():
     out_ws = await ws_empty.execute(query="不存在的冷门词")
     assert not out_ws.startswith("错误：")
     assert _is_tool_error_result("web_search", out_ws, False) is False
+
+
+def test_web_search_description_does_not_usurp_other_search_tools():
+    """web_search 描述不应自封“默认首选”，避免架空 searxng-mcp 分工。"""
+    assert "默认首选" not in WebSearchTool.description
+    assert "中英文都可用" not in WebSearchTool.description
+    assert "web_fetch" in WebSearchTool.description

@@ -142,3 +142,34 @@ async def test_collected_response_to_message():
     assert msg2["role"] == "assistant"
     assert msg2["content"] is None
     assert len(msg2["tool_calls"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", ["<｜DSML｜function_calls>", "<｜｜DSML｜｜function_calls>"])
+async def test_collect_strips_bare_dsml_when_no_parsed_tool_calls(marker, caplog):
+    """disable_tools=True（如压缩摘要）或服务端解析失手吐出裸 DSML 时，从标记处安全剥离并记 warning。"""
+    import logging
+
+    chunks = []
+    for text in ["正常摘要段落。\n\n", f'{marker}\n<｜DSML｜invoke name="read_file">{{}}</｜DSML｜invoke>']:
+        chunk = MagicMock()
+        chunk.choices = [MagicMock()]
+        chunk.choices[0].delta.content = text
+        chunk.choices[0].delta.tool_calls = None
+        chunk.choices[0].finish_reason = None
+        chunk.usage = None
+        chunks.append(chunk)
+    chunks[-1].choices[0].finish_reason = "stop"
+
+    async def fake_stream():
+        for c in chunks:
+            yield c
+
+    collector = StreamCollector()
+    with caplog.at_level(logging.WARNING, logger="loongcli.core.stream_collector"):
+        async for _ in collector.collect(fake_stream()):
+            pass
+
+    assert collector.response.content == "正常摘要段落。"
+    assert "DSML" not in collector.response.content
+    assert "裸 DSML" in caplog.text

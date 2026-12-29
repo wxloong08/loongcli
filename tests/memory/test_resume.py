@@ -183,6 +183,7 @@ def test_stale_capsule_falls_back_to_raw(store):
     time.sleep(0.002)  # 保证 updated_at 严格晚于 capsule_saved_at
     day2 = [
         {"role": "user", "content": "day1 摘要"},
+        {"role": "assistant", "content": "已继续"},
         {"role": "user", "content": "day2 新工作"},
     ]
     store.save(day2)  # 模拟 continue 后每轮落盘，随后崩溃（没有新胶囊）

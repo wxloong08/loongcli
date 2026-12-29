@@ -14,7 +14,7 @@ class PermissionMode(Enum):
     DEFAULT = "default"
     SKIP = "skip-permissions"
     # 自动审核：确定性判定与 DEFAULT 完全相同；本该弹确认（CONFIRM）的调用交给 utility 模型审核
-    # （loongcli/security/auto_review.py），供 /goal 无人值守长跑——两档之间的空档（todo 第 21 项）
+    # （loongcli/security/auto_review.py），供长任务减少打断——两档之间的空档（todo 第 21 项）
     AUTO = "auto-permissions"
 
 
@@ -50,12 +50,18 @@ CATASTROPHIC_PATTERNS = [
 SAFE_COMMANDS_WITH_ARGS = (
     "git status", "git log", "git diff", "git show", "git rev-parse",
     "git ls-files", "git grep", "git blame",
-    "ls", "dir", "cd", "cat", "head", "tail", "wc", "grep", "echo",
+    "ls", "dir", "cd", "cat", "head", "tail", "wc", "grep", "rg", "find", "echo",
     "type", "where", "which",
-    # 2026-11-23 补（规划期模型常用来核实文件、被拦后白跑一次调用）：这几个没有写文件的参数。
-    # xxd、file 只在个别参数下写文件，另有逐命令检查（_PER_COMMAND_SAFE）。
-    # 不加：sort（-o 写文件）、uniq（第二个参数是输出文件）、sed（-i）、awk（system()）、tree（-o 写文件）
-    "od", "stat", "du", "diff", "cmp", "xxd", "file",
+    # 常用只读检索与安全管道组合（带写/执行风险的参数由下方 _PER_COMMAND_SAFE 逐命令硬拦）：
+    # sort(-o/--compress-program)、uniq(第二位置参数)、find(-delete/-exec)、rg(--pre)、
+    # sed(仅限 -n 且无 -i/-f/w/W/e)、PowerShell Select-Object/Sort-Object/Measure-Object(禁止 {} 脚本块)。
+    # 仍不加：awk（system()）、tree（-o）、Where-Object（通常带 {} 脚本块）
+    "od", "stat", "du", "diff", "cmp", "xxd", "file", "sed", "strings",
+    "sort", "uniq", "cut", "tr", "basename", "dirname", "realpath", "readlink",
+    "ps", "tasklist", "netstat",
+    "select-string", "get-childitem", "gci", "get-content", "gc",
+    "select-object", "select", "sort-object", "measure-object",
+    "get-process", "get-nettcpconnection",
     "pip list", "pip show", "pip freeze", "npm list",
     "python -m pip list", "python -m pip show", "python -m pip freeze",
     "python3 -m pip list", "python3 -m pip show", "python3 -m pip freeze",
@@ -83,7 +89,12 @@ _UNSAFE_ARG_RE = re.compile(r"^(--output|--open-files-in-pager|-O)")
 _PATH_NORMALIZED_PROGRAMS = frozenset({"python", "python3", "pip", "pip3", "py", "node", "npm"})
 # 不写任何文件的重定向：丢弃输出（2>/dev/null、>nul）与合并输出（2>&1）。判断前先去掉，
 # 免得只读命令被当成写文件拦下、或因多出一个 2>&1 对不上「只能原样执行」的条目。
-_DEVNULL_REDIRECT_RE = re.compile(r"\s*(?:\d|&)?>\s*(?:/dev/null|nul)\b|\s*\d>&\d", re.IGNORECASE)
+# 目标后必须紧跟行尾、空白或 shell 分隔/括号元字符，严禁用 \b——否则 `> nul-evil.py` 或
+# `> /dev/null-x.sh` 中 `-`/`.`/`/` 作为非单词字符会让 `> nul` 被误剥离，剩余部分免确认写盘。
+_DEVNULL_REDIRECT_RE = re.compile(
+    r"\s*(?:\d|&)?>\s*(?:/dev/null|nul)(?=$|[\s;|&)])|\s*\d>&\d",
+    re.IGNORECASE,
+)
 
 
 def _strip_devnull_redirects(command: str) -> str:
@@ -103,8 +114,220 @@ def _file_safe(args: list[str]) -> bool:
     return not any(a == "--compile" or re.match(r"^-[A-Za-z]*C", a) for a in args)
 
 
-# 只在个别参数下会写文件的命令：命中只读表后再过一道逐命令检查
-_PER_COMMAND_SAFE = {"xxd": _xxd_safe, "file": _file_safe}
+def _rg_safe(args: list[str]) -> bool:
+    """rg 只读：禁止 --pre / --pre-glob（会执行外部预处理器命令）。"""
+    for a in args:
+        low = a.lower()
+        if low in ("--pre", "--pre-glob") or low.startswith(("--pre=", "--pre-glob=")):
+            return False
+    return True
+
+
+_FIND_UNSAFE_FLAGS = frozenset({
+    "delete", "exec", "execdir", "ok", "okdir",
+    "fprint", "fprint0", "fprintf", "fls",
+})
+
+
+def _find_safe(args: list[str]) -> bool:
+    """find 只读：禁止 -delete/-exec/-execdir/-ok/-okdir/-fprint*/-fls 等删改或执行命令参数。"""
+    for a in args:
+        if a.startswith("-") and a.lstrip("-").lower() in _FIND_UNSAFE_FLAGS:
+            return False
+    return True
+
+
+def _sort_safe(args: list[str]) -> bool:
+    """sort 只读：禁止 -o / --output（写文件）与 --compress-program（执行外部程序）。"""
+    for a in args:
+        low = a.lower()
+        if low in ("-o", "--output", "--compress-program"):
+            return False
+        if low.startswith(("--output=", "--compress-program=")):
+            return False
+        if re.match(r"^-[A-Za-z]*o", a):
+            return False
+    return True
+
+
+_UNIQ_VALUE_OPTS = frozenset({"-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"})
+
+
+def _uniq_safe(args: list[str]) -> bool:
+    """uniq 只读：至多一个位置参数——第二个位置参数是输出文件。"""
+    positional = 0
+    skip_next = False
+    for a in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if a in _UNIQ_VALUE_OPTS:
+            skip_next = True
+            continue
+        if a.startswith("-"):
+            continue
+        positional += 1
+        if positional > 1:
+            return False
+    return True
+
+
+_SED_ALLOWED_LONG_FLAGS = frozenset({
+    "--quiet", "--silent", "--regexp-extended", "--unbuffered",
+    "--posix", "--separate", "--null-data",
+})
+_SED_ADDR = r"(?:\d+|\$|\+\d+|\d+~\d+|/(?:\\.|[^/\\])*/I?)"
+_SED_CLAUSE_RE = re.compile(
+    rf"\s*(?:{_SED_ADDR}(?:\s*,\s*{_SED_ADDR})?\s*)?!?\s*"
+    r"(?:[pPl=qQdDnN]|s/(?:\\.|[^/\\])*/(?:\\.|[^/\\])*/[gpIi0-9]*)\s*"
+)
+
+
+def _unquote_token(tok: str) -> str:
+    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+        return tok[1:-1]
+    return tok
+
+
+def _sed_script_safe(script: str) -> bool:
+    """受控只读 sed 脚本白名单：仅放行行号/范围/正则匹配的打印或无副作用替换，严禁 w/W/e/r 等写盘或执行命令。"""
+    s = script.strip()
+    if not s:
+        return False
+    pos, n = 0, len(s)
+    matched_any = False
+    while pos < n:
+        while pos < n and s[pos] in " \t;\r\n":
+            pos += 1
+        if pos >= n:
+            break
+        m = _SED_CLAUSE_RE.match(s, pos)
+        if not m:
+            return False
+        pos = m.end()
+        matched_any = True
+        if pos < n and s[pos] not in ";\r\n":
+            return False
+    return matched_any
+
+
+def _sed_safe(args: list[str]) -> bool:
+    """sed 只读：必须含 -n/--quiet/--silent，严禁 -i/--in-place/-f/--file，且全部脚本表达式仅含安全只读打印子句。"""
+    has_quiet = False
+    explicit_scripts: list[str] = []
+    positional: list[str] = []
+    after_double_dash = False
+    i = 0
+    while i < len(args):
+        tok = _unquote_token(args[i])
+        if not after_double_dash and tok == "--":
+            after_double_dash = True
+            i += 1
+            continue
+        if not after_double_dash and tok.startswith("--"):
+            if tok in ("--in-place", "--file") or tok.startswith(("--in-place=", "--file=")):
+                return False
+            if tok in ("--quiet", "--silent"):
+                has_quiet = True
+                i += 1
+                continue
+            if tok == "--expression":
+                if i + 1 >= len(args):
+                    return False
+                explicit_scripts.append(_unquote_token(args[i + 1]))
+                i += 2
+                continue
+            if tok.startswith("--expression="):
+                explicit_scripts.append(_unquote_token(tok.split("=", 1)[1]))
+                i += 1
+                continue
+            if tok not in _SED_ALLOWED_LONG_FLAGS:
+                return False
+            i += 1
+            continue
+        if not after_double_dash and tok.startswith("-") and len(tok) > 1:
+            j = 1
+            while j < len(tok):
+                ch = tok[j]
+                if ch in ("i", "f"):
+                    return False
+                if ch == "n":
+                    has_quiet = True
+                elif ch == "e":
+                    rest = tok[j + 1:]
+                    if rest:
+                        explicit_scripts.append(_unquote_token(rest))
+                    else:
+                        if i + 1 >= len(args):
+                            return False
+                        explicit_scripts.append(_unquote_token(args[i + 1]))
+                        i += 1
+                    break
+                elif ch not in ("E", "r", "u", "z", "s"):
+                    return False
+                j += 1
+            i += 1
+            continue
+        positional.append(tok)
+        i += 1
+
+    if not has_quiet:
+        return False
+    scripts = explicit_scripts if explicit_scripts else (positional[:1] if positional else [])
+    if not scripts:
+        return False
+    return all(_sed_script_safe(sc) for sc in scripts)
+
+
+def _ps_pipeline_safe(args: list[str]) -> bool:
+    """PowerShell 只读管道命令（Select-Object / Sort-Object / Measure-Object）：禁止 {} 脚本块。"""
+    return not any("{" in a or "}" in a for a in args)
+
+
+def _tasklist_safe(args: list[str]) -> bool:
+    """tasklist 只读：仅限本机进程查询，禁止 /S /U /P 远程主机连接与凭据参数。"""
+    for a in args:
+        tok = _unquote_token(a).strip().lower()
+        if tok in ("/s", "/u", "/p", "-s", "-u", "-p") or tok.startswith(("/s:", "/u:", "/p:", "-s:", "-u:", "-p:")):
+            return False
+    return True
+
+
+def _netstat_safe(args: list[str]) -> bool:
+    """netstat 只读：禁止纯数字轮询间隔（如 netstat -ano 5）与 -c/--continuous 持续刷新防挂死。"""
+    for a in args:
+        tok = _unquote_token(a).strip().lower()
+        if not tok:
+            continue
+        if tok.isdigit() or tok in ("-c", "--continuous") or re.match(r"^-[a-z]*c", tok):
+            return False
+    return True
+
+
+def _strings_safe(args: list[str]) -> bool:
+    """strings 只读：禁止 @file 响应文件参数。"""
+    return not any(_unquote_token(a).strip().startswith("@") for a in args)
+
+
+# 只在个别参数下会写文件或执行命令的条目：命中只读表后再过一道逐命令检查
+_PER_COMMAND_SAFE = {
+    "xxd": _xxd_safe,
+    "file": _file_safe,
+    "rg": _rg_safe,
+    "find": _find_safe,
+    "sort": _sort_safe,
+    "uniq": _uniq_safe,
+    "sed": _sed_safe,
+    "strings": _strings_safe,
+    "tasklist": _tasklist_safe,
+    "netstat": _netstat_safe,
+    "select-object": _ps_pipeline_safe,
+    "select": _ps_pipeline_safe,
+    "sort-object": _ps_pipeline_safe,
+    "measure-object": _ps_pipeline_safe,
+    "get-process": _ps_pipeline_safe,
+    "get-nettcpconnection": _ps_pipeline_safe,
+}
 
 
 def _builtin_safe(tokens: list[str]) -> bool:
@@ -148,14 +371,95 @@ SENSITIVE_PATHS = [
     re.compile(r"(^|[/\\])\.aws[/\\]"),
     re.compile(r"(^|[/\\])\.kube[/\\]"),
     # 2026-11-19 审查真实命令语料时补齐的凭据文件——此前 `cat ~/.loongcli/config.json`（就是 loongcli 自己的
-    # API key）、`cat ~/.git-credentials` 等全部免确认，read_file 同样直接放行：
-    re.compile(r"(^|[/\\])\.loongcli[/\\]config\.json", re.IGNORECASE),     # loongcli 自己的 api_key
+    # API key）、`cat ~/.git-credentials` 等全部免确认，read_file 同样直接放行；
+    # 收紧至整个 .loongcli 目录级：封堵 `rg api_key ~/.loongcli` 等传父目录绕过单文件规则的旁路。
+    re.compile(r"(^|[/\\])\.loongcli($|[/\\])", re.IGNORECASE),              # loongcli 配置/会话/日志目录
     re.compile(r"(^|[/\\])\.git-credentials$", re.IGNORECASE),
     re.compile(r"(^|[/\\])\.config[/\\]gh[/\\]", re.IGNORECASE),             # GitHub CLI token
     re.compile(r"(^|[/\\])(\.npmrc|\.pypirc|\.netrc|_netrc)$", re.IGNORECASE),
     re.compile(r"(^|[/\\])pip[/\\](pip\.ini|pip\.conf)$", re.IGNORECASE),    # 私有源账号密码
     re.compile(r"(^|[/\\])\.docker[/\\]config\.json$", re.IGNORECASE),
 ]
+
+
+def _strip_win_trailing_dots_spaces(path_str: str) -> str:
+    """逐段剥除非 `.`/`..`/盘符组件的尾部 `.` 与空格（对齐 Win32 路径解析：`.env.` / `.env ` 实指 `.env`）。"""
+    parts = re.split(r"([/\\]+)", path_str)
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1 or not part or part in (".", "..") or re.fullmatch(r"[A-Za-z]:", part):
+            out.append(part)
+            continue
+        stripped = part.rstrip(". ")
+        out.append(stripped if stripped else part)
+    return "".join(out)
+
+
+def _sensitive_candidates(
+    raw: str,
+    project_root: Path | None = None,
+    *,
+    resolve_fs: bool = False,
+    allow_flag_split: bool = False,
+) -> list[str]:
+    """生成路径的归一化候选集合，封堵 `/./`、`..`、`~`、外层引号、`--flag=path` 及 Win32 尾点/尾空格绕过。"""
+    u = _unquote_token(raw.strip())
+    if not u:
+        return []
+    seeds = [u]
+    if allow_flag_split and "=" in u and not u.startswith("="):
+        rhs = _unquote_token(u.split("=", 1)[1].strip())
+        if rhs:
+            seeds.append(rhs)
+
+    candidates: list[str] = []
+    for seed in seeds:
+        expanded = os.path.expanduser(seed)
+        cleaned = _strip_win_trailing_dots_spaces(expanded)
+        candidates.append(cleaned)
+        # 跨平台统一将反斜杠与正斜杠消解 `/./`、`a/../b`，并二次剥离 normpath 后可能浮现的段尾点/空格；
+        # 若原输入显式带尾分隔符（如 `.git/./hooks/`），在 normpath 结果上补回 `/` 版以保留目录尾斜杠特征。
+        trailing_sep = cleaned.endswith(("/", "\\"))
+        normed = _strip_win_trailing_dots_spaces(os.path.normpath(cleaned.replace("\\", "/")))
+        candidates.append(normed)
+        if trailing_sep and not normed.endswith(("/", "\\")):
+            candidates.append(normed + "/")
+
+        if resolve_fs:
+            try:
+                resolved = Path(cleaned).resolve()
+            except (OSError, ValueError):
+                resolved = None
+            if resolved is not None:
+                if project_root is not None and resolved.is_relative_to(project_root):
+                    rel = str(resolved.relative_to(project_root))
+                    if rel and rel != ".":
+                        candidates.append(_strip_win_trailing_dots_spaces(rel))
+                    # 若 project_root 自身就位于 .loongcli/.ssh/.aws/.kube 等点目录内，同样需识别
+                    if any(seg.startswith(".") for seg in resolved.parts):
+                        for seg_idx, seg in enumerate(resolved.parts):
+                            if seg.startswith("."):
+                                candidates.append(str(Path(*resolved.parts[seg_idx:])))
+                                break
+                else:
+                    candidates.append(_strip_win_trailing_dots_spaces(str(resolved)))
+    return list(dict.fromkeys(c for c in candidates if c))
+
+
+def _matches_sensitive_path(
+    raw: str,
+    project_root: Path | None = None,
+    *,
+    resolve_fs: bool = False,
+    allow_flag_split: bool = False,
+) -> bool:
+    for cand in _sensitive_candidates(
+        raw, project_root, resolve_fs=resolve_fs, allow_flag_split=allow_flag_split,
+    ):
+        for pattern in SENSITIVE_PATHS:
+            if pattern.search(cand):
+                return True
+    return False
 
 # 名字像密钥的环境变量（$DEEPSEEK_API_KEY、${GH_TOKEN}、%OPENAI_API_KEY%）：`echo $XXX_KEY` 与 `env` 一样会把密钥
 # 打进上下文、发给模型服务商，免确认通道必须拦（`env` 已于同日移出免确认）。
@@ -516,9 +820,8 @@ class PermissionChecker:
         except ValueError:
             arg_tokens = cmd_stripped.split()
         for tok in arg_tokens:
-            for pattern in SENSITIVE_PATHS:
-                if pattern.search(tok):
-                    return False
+            if _matches_sensitive_path(tok, self.project_root, allow_flag_split=True):
+                return False
         if _SECRET_VAR_RE.search(cmd_stripped):
             return False
         # 「必须确认」名单最先判：曾经排在白名单之后，`git branch -D` 被 "git branch" 前缀先放行了
@@ -536,9 +839,8 @@ class PermissionChecker:
         if not isinstance(path, str) or not path:
             return Decision.CONFIRM, "路径为空"
 
-        for pattern in SENSITIVE_PATHS:
-            if pattern.search(path):
-                return Decision.CONFIRM, "敏感文件"
+        if _matches_sensitive_path(path, self.project_root, resolve_fs=True):
+            return Decision.CONFIRM, "敏感文件"
 
         if self.project_root:
             try:
@@ -569,9 +871,8 @@ class PermissionChecker:
         """
         if not isinstance(path, str) or not path or self.mode == PermissionMode.SKIP:
             return Decision.ALLOW, ""
-        for pattern in SENSITIVE_PATHS:
-            if pattern.search(path):
-                return Decision.CONFIRM, "敏感文件读取"
+        if _matches_sensitive_path(path, self.project_root, resolve_fs=True):
+            return Decision.CONFIRM, "敏感文件读取"
         return Decision.ALLOW, ""
 
     def _make_key(self, tool_name: str, args: dict, is_mcp: bool = False) -> str | None:
@@ -581,9 +882,8 @@ class PermissionChecker:
             return key if not always else None
         if tool_name in ("write_file", "edit_file"):
             path = _str_arg(args, "path")
-            for pattern in SENSITIVE_PATHS:
-                if pattern.search(path):
-                    return None
+            if _matches_sensitive_path(path, self.project_root, resolve_fs=True):
+                return None
             return _write_pattern(path)
         if tool_name == "web_fetch":
             return _fetch_key(_str_arg(args, "url"))

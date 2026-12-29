@@ -118,9 +118,9 @@ class _DeepSeekToolBase(Tool):
 class WebSearchTool(_DeepSeekToolBase):
     name = "web_search"
     description = (
-        "联网搜索的默认首选（DeepSeek 自研搜索引擎，中英文都可用、结果稳定），返回标题、链接、日期和摘要。"
+        "DeepSeek 联网搜索工具，返回标题、链接、日期和摘要。"
         "支持 site:、-site:、\"精确短语\"、lang:zh,en、after:2025-01-01、before: 语法。"
-        "要看全文用 web_fetch。本工具的结果不够时，再换其他搜索工具（若有）补充。"
+        "要看全文用 web_fetch。如已配置其他搜索工具（如 MCP 搜索），按各工具说明分工选用或互补。"
     )
     parameters = {
         "type": "object",

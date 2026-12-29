@@ -13,8 +13,9 @@ if TYPE_CHECKING:
 class ExitPlanModeTool(Tool):
     name = "exit_plan_mode"
     description = (
-        "提交计划等待用户审批。必须先用 plan 工具创建计划，再调用此工具。"
-        "用户可以批准、修改或取消计划。"
+        "仅在当前处于规划模式（收到 `<system-reminder>当前处于规划模式`）时调用："
+        "提交计划等待用户审批（必须先用 plan 工具创建计划，用户可以批准、修改或取消计划）。"
+        "普通模式下不要调用此工具；若用户在普通模式下要求先给方案等批准，直接输出文字方案等待用户回复即可。"
     )
     parameters = {
         "type": "object",
@@ -51,8 +52,8 @@ class ExitPlanModeTool(Tool):
         if not plan:
             return f"错误：未找到计划 {plan_id}"
 
-        if plan.status != "active":
-            return f"错误：计划 {plan_id} 状态为 {plan.status}，只有 active 状态的计划可以提交审批。"
+        if plan.status not in ("draft", "active"):
+            return f"错误：计划 {plan_id} 状态为 {plan.status}，只有 draft 或 active 状态的计划可以提交审批。"
 
         if not plan.steps:
             return "错误：计划没有步骤。请先用 plan 工具添加步骤。"

@@ -18,8 +18,9 @@ class LSPError(Exception):
 class JsonRpcClient:
     """Async JSON-RPC 2.0 client over subprocess stdio (Content-Length framing)."""
 
-    def __init__(self, process: asyncio.subprocess.Process):
+    def __init__(self, process: asyncio.subprocess.Process, job=None):
         self._process = process
+        self._job = job
         self._request_id = 0
         self._pending: dict[int, asyncio.Future] = {}
         self._reader_task: asyncio.Task | None = None
@@ -110,21 +111,26 @@ class JsonRpcClient:
                         logger.debug("Notification handler error", exc_info=True)
 
     async def shutdown(self):
-        if not self.alive:
-            return
         try:
-            await self.request("shutdown", {}, timeout=5)
-            await self.notify("exit", {})
-        except Exception:
-            pass
-        self._alive = False
-        if self._reader_task:
-            self._reader_task.cancel()
+            if not self.alive:
+                return
             try:
-                await self._reader_task
-            except (asyncio.CancelledError, Exception):
+                await self.request("shutdown", {}, timeout=5)
+                await self.notify("exit", {})
+            except Exception:
                 pass
-        try:
-            self._process.kill()
-        except ProcessLookupError:
-            pass
+            self._alive = False
+            if self._reader_task:
+                self._reader_task.cancel()
+                try:
+                    await self._reader_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            try:
+                self._process.kill()
+            except ProcessLookupError:
+                pass
+        finally:
+            if self._job is not None:
+                self._job.close()
+                self._job = None

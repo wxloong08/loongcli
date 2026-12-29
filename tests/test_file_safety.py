@@ -227,3 +227,71 @@ class TestCheckpointRetention:
         remaining = [s["id"] for s in ckpt_mgr.list_checkpoints()]
         assert ids[0] not in remaining
         assert set(ids[1:]) == set(remaining)
+
+
+# ---------- 2026-12-28 跨层审计批次 3：Windows 原子写 os.replace 瞬时锁短退避重试 ----------
+
+
+def test_atomic_writes_retry_transient_permission_error_across_all_four_stores(tmp_path, monkeypatch):
+    """模拟并发读或 Defender 扫描导致前 2 次 os.replace 抛 PermissionError，四处原子写均退避成功且零 .tmp 残留；
+    持续失败超重试次数时清理 .tmp 并原样抛出 PermissionError。"""
+    import os as _os
+    import loongcli.core.fs as fs_mod
+    from loongcli.core.config import atomic_write_config
+    from loongcli.memory.conversation import ConversationStore
+    from loongcli.memory.markdown_store import MarkdownMemoryStore
+    from loongcli.plan.store import Plan, PlanStep, PlanStore
+
+    monkeypatch.setattr(fs_mod.time, "sleep", lambda _: None)
+    real_replace = _os.replace
+
+    def _run_with_flaky_failures(fail_times: int, fn):
+        calls = {"n": 0}
+
+        def flaky_replace(src, dst):
+            calls["n"] += 1
+            if calls["n"] <= fail_times:
+                raise PermissionError(13, "另一个程序正在使用此文件")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(fs_mod.os, "replace", flaky_replace)
+        fn()
+        return calls["n"]
+
+    # 1. ConversationStore
+    conv = ConversationStore(base_dir=tmp_path / "sessions")
+    assert _run_with_flaky_failures(2, lambda: conv.save([{"role": "user", "content": "hi"}])) == 3
+    assert conv.load(conv.session_id)["messages"][0]["content"] == "hi"
+
+    # 2. PlanStore
+    ps = PlanStore(base_dir=tmp_path / "plans")
+    plan = Plan(title="p", steps=[PlanStep(index=0, description="s")])
+    assert _run_with_flaky_failures(2, lambda: ps.save(plan)) == 3
+    assert ps.load(plan.id).title == "p"
+
+    # 3. MarkdownMemoryStore（含记忆文件 + MEMORY.md 索引两次原子写）
+    ms = MarkdownMemoryStore(base_dir=tmp_path / "mem")
+    assert _run_with_flaky_failures(2, lambda: ms.save("k1", "desc", "project", "body")) >= 3
+    assert ms.load("k1")["content"] == "body"
+
+    # 4. atomic_write_config
+    cfg_path = tmp_path / "cfg" / "config.json"
+    assert _run_with_flaky_failures(3, lambda: atomic_write_config(cfg_path, '{"ok": true}\n')) == 4
+    assert cfg_path.read_text(encoding="utf-8") == '{"ok": true}\n'
+
+    # 持续失败（超 3 次重试）：抛出异常且不残留 .tmp
+    monkeypatch.setattr(fs_mod.os, "replace", lambda s, d: (_ for _ in ()).throw(PermissionError("locked")))
+    with pytest.raises(PermissionError):
+        atomic_write_config(cfg_path, '{"ok": false}\n')
+    assert list(cfg_path.parent.glob("*.tmp")) == []
+
+
+def test_atomic_write_text_enforces_lf_newlines_on_all_platforms(tmp_path):
+    """Windows 下 atomic_write_text 必须以 LF (\\n) 落盘，防止 MEMORY.md 等文件被转写为 CRLF (\\r\\n)。"""
+    from loongcli.core.fs import atomic_write_text
+
+    target = tmp_path / "index.md"
+    atomic_write_text(target, "line1\nline2\n")
+    raw = target.read_bytes()
+    assert b"\r\n" not in raw
+    assert raw == b"line1\nline2\n"

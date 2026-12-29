@@ -255,3 +255,70 @@ class TestShutdownAll:
     async def test_shutdown_empty_is_safe(self, tmp_path):
         mgr = LSPServerManager(tmp_path)
         await mgr.shutdown_all()  # Should not raise
+
+
+class TestWindowsJobBinding:
+
+    @pytest.mark.asyncio
+    async def test_start_server_binds_windows_job_and_closes_on_shutdown(self, tmp_path, monkeypatch):
+        """Windows 下启动 LSP 子进程后立即绑定 KILL_ON_JOB_CLOSE Job Object，正常 shutdown 时关闭句柄。"""
+        import loongcli.lsp.server_manager as sm_mod
+
+        fake_proc = MagicMock()
+        fake_proc.pid = 43210
+        fake_proc.returncode = None
+        fake_proc.kill = MagicMock()
+
+        fake_job = MagicMock()
+        assigned_pids: list[int] = []
+
+        def fake_assign(pid: int):
+            assigned_pids.append(pid)
+            return fake_job
+
+        monkeypatch.setattr(sm_mod.sys, "platform", "win32")
+        monkeypatch.setattr(sm_mod.shutil, "which", lambda cmd: f"C:/bin/{cmd}.exe")
+        monkeypatch.setattr(sm_mod.WindowsJob, "create_and_assign", fake_assign)
+        monkeypatch.setattr(sm_mod.asyncio, "create_subprocess_exec", AsyncMock(return_value=fake_proc))
+
+        mgr = LSPServerManager(tmp_path)
+        monkeypatch.setattr(mgr, "_initialize", AsyncMock(return_value={"capabilities": {}}))
+
+        with patch.object(sm_mod.JsonRpcClient, "start", new_callable=AsyncMock), \
+             patch.object(sm_mod.JsonRpcClient, "request", new_callable=AsyncMock), \
+             patch.object(sm_mod.JsonRpcClient, "notify", new_callable=AsyncMock):
+            client = await mgr._start_server("python")
+            assert client is not None
+            assert assigned_pids == [43210]
+            assert client._job is fake_job
+            fake_job.close.assert_not_called()
+
+            await mgr.shutdown_all()
+            fake_job.close.assert_called_once()
+            assert client._job is None
+
+    @pytest.mark.asyncio
+    async def test_start_server_closes_job_if_initialize_fails(self, tmp_path, monkeypatch):
+        """LSP 握手超时或报错时，已绑定的 Job 句柄必须当场关闭并回收子进程，不泄漏句柄。"""
+        import loongcli.lsp.server_manager as sm_mod
+
+        fake_proc = MagicMock()
+        fake_proc.pid = 54321
+        fake_proc.returncode = None
+        fake_proc.kill = MagicMock()
+        fake_job = MagicMock()
+
+        monkeypatch.setattr(sm_mod.sys, "platform", "win32")
+        monkeypatch.setattr(sm_mod.shutil, "which", lambda cmd: "C:/bin/pylsp.exe" if cmd == "pylsp" else None)
+        monkeypatch.setattr(sm_mod.WindowsJob, "create_and_assign", lambda pid: fake_job)
+        monkeypatch.setattr(sm_mod.asyncio, "create_subprocess_exec", AsyncMock(return_value=fake_proc))
+
+        mgr = LSPServerManager(tmp_path)
+        monkeypatch.setattr(mgr, "_initialize", AsyncMock(side_effect= RuntimeError("handshake failed")))
+
+        with patch.object(sm_mod.JsonRpcClient, "start", new_callable=AsyncMock), \
+             patch.object(sm_mod.JsonRpcClient, "request", new_callable=AsyncMock), \
+             patch.object(sm_mod.JsonRpcClient, "notify", new_callable=AsyncMock):
+            client = await mgr._start_server("python")
+            assert client is None
+            fake_job.close.assert_called_once()

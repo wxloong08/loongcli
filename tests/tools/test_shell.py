@@ -585,3 +585,141 @@ def test_timeout_does_not_emit_unretrieved_gathering_future_stderr(tool):
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20, **isolated_console_kwargs())
     assert r.returncode == 0, r.stderr
     assert "_GatheringFuture exception was never retrieved" not in r.stderr, r.stderr
+
+
+@pytest.mark.asyncio
+async def test_spawn_oserror_returns_clear_host_attribution(tool, monkeypatch):
+    """bb5ba35988f0 回归（第 2 项）：子进程创建抛 OSError（如 WinError 5）明确归因宿主拦截，不混入普通命令错误。"""
+    from loongcli.core.agent import _is_tool_error_result
+    from loongcli.tui.tool_display import result_lines
+
+    async def fail_spawn(*args, **kwargs):
+        err = PermissionError(13, "拒绝访问。")
+        err.winerror = 5
+        raise err
+
+    monkeypatch.setattr(shell_mod.asyncio, "create_subprocess_exec", fail_spawn)
+    monkeypatch.setattr(shell_mod.asyncio, "create_subprocess_shell", fail_spawn)
+
+    res = await tool.execute(command="echo retry1")
+    assert res.startswith("错误：无法启动本地 shell 进程（")
+    assert tool._shell_cmd in res
+    assert "命令尚未进入 shell 执行" in res
+    assert "WinError 5" in res
+    assert "派发 SubAgent 重试均无效" in res
+    assert "立即停手向用户如实报告" in res
+    assert _is_tool_error_result("shell", res, False) is True
+    ok, _ = result_lines("shell", {"command": "echo retry1"}, res)
+    assert ok is False
+
+
+# ── 2026-12-28 跨层审计批次 3：非分离路径关闭 process._transport & Windows 后台生命周期契约对齐 ──
+
+
+@pytest.mark.asyncio
+async def test_non_detached_paths_close_process_transport(tool, monkeypatch):
+    """常规结束、超时与取消的非 detached 路径必须在 finally 中确保 process._transport 已关闭防 Proactor 句柄泄漏。"""
+    closed_pids: set[int] = set()
+    spawned_procs: list = []
+    orig_exec = asyncio.create_subprocess_exec
+    orig_shell = asyncio.create_subprocess_shell
+
+    def _wrap_proc(proc):
+        spawned_procs.append(proc)
+        real_transport = getattr(proc, "_transport", None)
+        if real_transport is not None:
+            orig_close = real_transport.close
+
+            def tracked_close():
+                closed_pids.add(proc.pid)
+                return orig_close()
+
+            real_transport.close = tracked_close
+        return proc
+
+    async def wrapped_exec(*a, **kw):
+        return _wrap_proc(await orig_exec(*a, **kw))
+
+    async def wrapped_shell(*a, **kw):
+        return _wrap_proc(await orig_shell(*a, **kw))
+
+    monkeypatch.setattr(shell_mod.asyncio, "create_subprocess_exec", wrapped_exec)
+    monkeypatch.setattr(shell_mod.asyncio, "create_subprocess_shell", wrapped_shell)
+
+    out = await tool.execute(command="echo transport_ok")
+    assert "transport_ok" in out
+    assert spawned_procs[-1].pid in closed_pids
+    assert spawned_procs[-1]._transport.is_closing()
+
+    # 后台孙进程占着管道 + 主命令超时（Proactor 不会因 EOF 自动 close，全靠 finally 显式关闭）
+    sleep_cmd = "sleep 30 & sleep 10" if tool.is_posix else "Start-Sleep -Seconds 10"
+    out_to = await tool.execute(command=sleep_cmd, timeout=1)
+    assert "超时" in out_to
+    assert spawned_procs[-1].pid in closed_pids
+    assert spawned_procs[-1]._transport.is_closing()
+
+
+def test_windows_background_note_and_schema_reflect_job_reaping_truth(monkeypatch):
+    from loongcli.tools.shell import ShellTool, _background_note
+
+    monkeypatch.setattr(shell_mod.platform, "system", lambda: "Windows")
+    win_note = _background_note()
+    assert "自动回收" in win_note and "不会跨调用常驻" in win_note
+    assert "后台进程照常运行" not in win_note
+
+    monkeypatch.setattr(shell_mod.platform, "system", lambda: "Linux")
+    posix_note = _background_note()
+    assert "后台进程照常运行" in posix_note
+
+    timeout_desc = ShellTool.parameters["properties"]["timeout"]["description"]
+    assert "Windows" in timeout_desc and "reaped" in timeout_desc
+
+
+def test_pure_search_exit_code_1_treated_as_no_matches_not_error():
+    """e2b5663e12db 回归：grep/rg/git grep（含纯管道结尾）无匹配返回 exit code 1 且无输出时视为正常无匹配，
+    不带 [exit code: 1] 错误头；语法/文件错误（exit 2）或含 &&/; 的复合命令仍保留非零退出码错误头。"""
+    from loongcli.core.agent import _is_tool_error_result
+    from loongcli.tools.shell import _build_result, _is_pure_search_command
+    from loongcli.tui.tool_display import result_lines
+
+    for cmd in (
+        "grep -rn 'nonexistent' src/",
+        "grep -ril tsubasa /d/skills 2>/dev/null",
+        "find '/c/Start Menu' -iname '*.lnk' 2>/dev/null | grep -i -E 'tsubasa|yamabiko'",
+        "rg 'missing_symbol' loongcli/",
+        "git grep -n 'no_such_key'",
+    ):
+        assert _is_pure_search_command(cmd) is True, cmd
+        out = _build_result([], [], 1, command=cmd)
+        assert out == "(no matches)"
+        assert _is_tool_error_result("shell", out, False) is False
+        ok, _ = result_lines("shell", {"command": cmd}, out)
+        assert ok is True
+
+    # 复合链式命令或非搜索命令绝不误判为无匹配
+    for non_pure in (
+        "exit 1",
+        "false && grep foo README.md",
+        "echo a; grep foo README.md",
+        "grep foo README.md > out.txt",
+        "find /d -iname '*tsubasa*' 2>/dev/null",
+    ):
+        assert _is_pure_search_command(non_pure) is False, non_pure
+        err_out = _build_result([], [], 1, command=non_pure)
+        assert err_out.startswith("[exit code: 1")
+        assert _is_tool_error_result("shell", err_out, False) is True
+
+    # grep 真报错（exit 2 或带 stderr）仍按错误返回
+    real_err = _build_result([], ["grep: /no/such/file: No such file or directory"], 2, command="grep a /no/such/file")
+    assert real_err.startswith("[exit code: 2")
+    assert _is_tool_error_result("shell", real_err, False) is True
+
+
+def test_decode_line_bytes_strips_nul_and_del_control_bytes():
+    """e2b5663e12db 回归：读注册表虚拟文件或二进制残片混入的 NUL(\\x00) 与 DEL(\\x7f) 在解码层剥除，保留 \\t 与中文。"""
+    from loongcli.tools.shell import _decode_line_bytes
+
+    raw = "127.0.0.1:10888\x00\t代理\x7f正常".encode("utf-8")
+    decoded = _decode_line_bytes(raw)
+    assert "\x00" not in decoded and "\x7f" not in decoded
+    assert decoded == "127.0.0.1:10888\t代理正常"

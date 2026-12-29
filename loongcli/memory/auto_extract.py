@@ -5,7 +5,7 @@ import logging
 import re
 from typing import TYPE_CHECKING
 
-from loongcli.core.messages import message_text
+from loongcli.core.messages import is_injected, message_text, strip_memory_reminder
 
 if TYPE_CHECKING:
     from loongcli.core.llm import LLMClient
@@ -88,8 +88,10 @@ class AutoExtractor:
         lines = []
         for msg in messages:
             role = msg.get("role", "unknown")
-            # content 可能是多模态 list（含图片），经 message_text 取纯文本再截断
-            content = message_text(msg)[:2000]
+            if role == "system" or is_injected(msg):
+                continue
+            # content 可能是多模态 list（含图片），经 message_text 取纯文本并剥离瞬态提醒后再截断
+            content = strip_memory_reminder(message_text(msg))[:2000]
             if content.strip():
                 lines.append(f"【{role}】{content}")
         return _EXTRACT_PROMPT.format(

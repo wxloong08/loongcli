@@ -102,6 +102,62 @@ class TestCollectGitContext:
         assert len(ctx.recent_commits) >= 2
         assert "second commit" in ctx.recent_commits[0]
 
+    def test_uses_shell_false_and_skips_remote_url(self, tmp_path):
+        """shell=False 避免额外拉起 cmd.exe，保留 isolated_console_kwargs，且不再跑死代码 remote get-url。"""
+        from loongcli.core import git_context
+
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+
+            class _R:
+                returncode = 0
+                stdout = "true" if "--is-inside-work-tree" in cmd else "main"
+
+            return _R()
+
+        with patch.object(git_context.subprocess, "run", side_effect=fake_run):
+            git_context.collect_git_context(tmp_path)
+
+        assert calls
+        for cmd, kwargs in calls:
+            assert isinstance(cmd, list)
+            assert kwargs.get("shell") is False
+            assert "remote" not in cmd
+
+
+class TestReadGitBranchFast:
+    def test_reads_branch_and_nested_subdir_without_subprocess(self, tmp_path):
+        from loongcli.core.git_context import read_git_branch_fast
+
+        git_dir = tmp_path / ".git"
+        git_dir.mkdir()
+        (git_dir / "HEAD").write_text("ref: refs/heads/feat/fast-start\n", encoding="utf-8")
+        sub = tmp_path / "a" / "b"
+        sub.mkdir(parents=True)
+
+        with patch("subprocess.run", side_effect=AssertionError("不得拉起子进程")):
+            assert read_git_branch_fast(tmp_path) == "feat/fast-start"
+            assert read_git_branch_fast(sub) == "feat/fast-start"
+
+    def test_reads_worktree_gitdir_file_and_detached_head(self, tmp_path):
+        from loongcli.core.git_context import read_git_branch_fast
+
+        real_git = tmp_path / "real_git"
+        real_git.mkdir()
+        (real_git / "HEAD").write_text("abcdef1234567890abcdef1234567890abcdef12\n", encoding="utf-8")
+        wt = tmp_path / "wt"
+        wt.mkdir()
+        (wt / ".git").write_text(f"gitdir: {real_git}\n", encoding="utf-8")
+
+        assert read_git_branch_fast(wt) == "abcdef1"
+
+    def test_non_repo_returns_empty(self, tmp_path):
+        from loongcli.core.git_context import read_git_branch_fast
+
+        assert read_git_branch_fast(tmp_path) == ""
+
 
 class TestPromptIntegration:
     def test_git_context_in_system_prompt(self, monkeypatch):

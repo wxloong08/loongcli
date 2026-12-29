@@ -49,11 +49,11 @@ class TestSanitizeCells:
     """宽度不可预测字符必须先剥离——cell_len 与终端渲染不一致时单行承诺失效。"""
 
     def test_vs16_stripped_so_emoji_stays_narrow(self):
-        # ⚠️ = U+26A0 + VS16：Rich 记 1 格、Windows Terminal 按 emoji 画 2 格。
-        # 剥掉 VS16 后回落文本呈现（1 格），宽度记账恢复一致。
+        # ⚠️ = U+26A0 + VS16：Rich 记 1 格、Windows Terminal 实际画接近 2 格。
+        # 剥掉 VS16 并补齐防盖字安全间距，宽度记账一致且右半边不盖紧邻字符。
         out = _fit_cells("⚠️ 危险", 40)
         assert "️" not in out
-        assert out == "⚠ 危险"
+        assert out == "⚠  危险"
 
     def test_tab_replaced_with_space(self):
         # \t 由终端展开到制表位（最多 8 格），Rich 只记 1 格
@@ -168,3 +168,44 @@ class TestMarkdownStreamDedup:
         joined = "\n".join(emitted)
         for name in ("技术成长", "稳定性", "工作强度", "团队氛围", "成长空间"):
             assert name in joined, f"缺失行 {name}"
+
+
+class TestGlobalWarningGlyphDisplay:
+    """全局 ⚠（U+26A0）终端展示防盖字：覆盖欢迎页、静态/流式 Markdown、工具报错，不篡改原始文本与错误识别。"""
+
+    def test_safe_warning_display_pads_and_is_idempotent(self):
+        fn = mdstream.safe_warning_display
+        assert fn("⚠门槛") == "⚠  门槛"
+        assert fn("⚠3.10") == "⚠  3.10"
+        assert fn("⚠命令超时") == "⚠  命令超时"
+        assert fn("⚠ permissions: skip") == "⚠  permissions: skip"
+        assert fn("⚠️ 警告") == "⚠  警告"
+        assert fn("末尾⚠") == "末尾⚠"
+        assert fn("⚠\n下一行") == "⚠\n下一行"
+        # 幂等
+        for s in ("⚠门槛", "⚠ permissions", "⚠  已对齐", "⚠   三格", "无告警"):
+            assert fn(fn(s)) == fn(s)
+
+    def test_markdown_paragraph_bold_and_table_align_cleanly(self):
+        raw = "# ⚠标题\n\n注意 ⚠门槛 和 **⚠3.10**。\n\n| 项 | 值 |\n|---|---|\n| ⚠门槛 | ok |\n"
+        buf = StringIO()
+        Console(file=buf, width=60, color_system=None).print(mdstream.LeftMarkdown(raw))
+        rendered = buf.getvalue()
+        assert "⚠  标题" in rendered
+        assert "⚠  门槛" in rendered
+        assert "⚠  3.10" in rendered
+        assert "**" not in rendered
+        # 原始输入字符串完全未被篡改
+        assert "⚠  " not in raw
+
+    def test_tool_error_detection_unaffected_and_display_padded(self):
+        from loongcli.core.agent import _is_tool_error_result
+        from loongcli.tui.tool_display import result_lines
+
+        raw_err = "⚠命令超时（120秒）\n[... 进程已终止]"
+        assert _is_tool_error_result("shell", raw_err, False) is True
+        ok, lines = result_lines("shell", {"command": "sleep 999"}, raw_err)
+        assert ok is False
+        assert lines[0].plain.startswith("⚠  命令超时")
+        # 原始字符串未受任何修改
+        assert raw_err.startswith("⚠命令超时")

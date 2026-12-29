@@ -407,3 +407,64 @@ async def test_wait_deduplicates_ids_and_handles_none_timeout():
 
     data = await tm.wait([t1.id, t2.id, t1.id, "nf", "nf"], timeout=None)
     assert [r["task_id"] for r in data["results"]] == [t1.id, t2.id, "nf"]
+
+
+# ── 2026-12-28 跨层审计批次 3：_run_agent 识别 AgentDone(failed=True) 与 run_hit_limit 部分成果打捞 ──
+
+
+@pytest.mark.asyncio
+async def test_run_agent_marks_failed_when_agent_done_failed_true(tmp_path):
+    tm = TaskManager(trace_dir=tmp_path / "tasks")
+
+    class FailedDoneAgent:
+        run_hit_limit = False
+        messages = []
+
+        async def run_stream(self, prompt):
+            yield AgentDone(content="⚠ LLM 调用失败: 502 Bad Gateway", failed=True)
+
+    task = await tm.create_and_run(prompt="分析模块", agent_loop=FailedDoneAgent())
+    await task._async_task
+    assert task.status == TaskStatus.FAILED
+    assert "502 Bad Gateway" in task.result
+    notifs = tm.drain_notifications()
+    assert len(notifs) == 1 and notifs[0]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_run_agent_marks_timeout_and_salvages_partial_when_run_hit_limit(tmp_path):
+    tm = TaskManager(trace_dir=tmp_path / "tasks")
+
+    class HitLimitAgent:
+        max_iterations = 30
+        run_hit_limit = True
+        _iteration_limit_hit = True
+
+        def __init__(self):
+            self.conversation_store = None
+            self.messages = [
+                {"role": "user", "content": "调研全仓"},
+                {
+                    "role": "assistant",
+                    "content": "已发现关键入口在 core/agent.py",
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"core/agent.py"}'}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "content"},
+                {
+                    "role": "assistant",
+                    "content": "⚠ 已达到迭代上限（30轮），自动停止。任务可能尚未完成——输入「继续」可接着做。",
+                },
+            ]
+
+        async def run_stream(self, prompt):
+            yield AgentDone(content=self.messages[-1]["content"], failed=False)
+
+    task = await tm.create_and_run(prompt="调研全仓", agent_loop=HitLimitAgent())
+    await task._async_task
+    assert task.status == TaskStatus.TIMEOUT
+    assert "read_file" in task.result
+    assert "已发现关键入口在 core/agent.py" in task.result
+    assert "输入「继续」可接着做" not in task.result
+    assert str(tmp_path / "tasks") in task.result

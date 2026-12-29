@@ -71,7 +71,7 @@ def test_tool_arg_summary_clips_by_display_width():
 
 
 def test_user_echo_wraps_with_hanging_indent_and_keeps_brackets():
-    lines = _render(_user_echo("/goal 不要调用任何工具。用 Markdown 写一份约 100 行的 Python asyncio 速查表 [x]"), 50)
-    assert lines[0].startswith("❯ /goal") and not lines[0].endswith("…")
+    lines = _render(_user_echo("/plan 不要调用任何工具。用 Markdown 写一份约 100 行的 Python asyncio 速查表 [x]"), 50)
+    assert lines[0].startswith("❯ /plan") and not lines[0].endswith("…")
     assert all(l.startswith("  ") for l in lines[1:]) and len(lines) > 1
     assert "[x]" in lines[-1]

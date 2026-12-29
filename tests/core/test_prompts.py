@@ -20,30 +20,41 @@ def test_prompt_contains_all_sections():
     assert "# 谨慎操作" in prompt
     assert "# 使用工具" in prompt
     assert "# 计划（Plan）使用" in prompt
-    assert "浓缩指令集" in prompt  # skill 段不混为普通规则
+    assert "# 技能（Skill）使用" in prompt
     assert "# 外部工具（MCP）" in prompt
     assert "# 交流风格" in prompt
     assert "# 环境" in prompt
 
 
-def test_actions_section_covers_live_desktop_side_effects():
-    # understand-1 事故：「核实环境」时脚本合成全局 Ctrl 按键、被中断后 Ctrl 卡住。
-    # 高风险清单原只有仓库/共享环境类，缺「作用于用户正在用的电脑和外设」这一类
-    prompt = get_system_prompt(model="deepseek-v4-flash", git_ctx=_CLEAN_GIT)
-    section = prompt.split("# 谨慎操作", 1)[1].split("\n# ", 1)[0]
-    for word in ("模拟按键", "全局键盘", "麦克风", "注册表", "写在脚本里一样算", "只读查询"):
-        assert word in section, word
+def test_prompt_trimmed_conflicts_and_single_incident_patches():
+    """第一刀提示词瘦身：去掉失效承诺、矛盾教条与单点事故补丁。"""
+    # 只检查核心系统提示段（截断动态加载的项目指引，避免本机全局 LOONG.md 干扰断言）
+    prompt = get_system_prompt(model="deepseek-v4-flash", git_ctx=_CLEAN_GIT).split("# 项目指引\n", 1)[0]
+    for removed in (
+        "默认不写注释",
+        "A 商家/机器",
+        "全局键盘",
+        "v0/o1",
+        "系统检测到项目测试命令时会告诉你",
+        "工具列表：",
+        "delegate 后用 task_status 轮询",
+        "排除 delegate/task_status/recall",
+        "你的第一件事就是判断当前任务与哪些",
+        "jobhunter",
+        "少用加粗、标题、列表",
+        "调用工具前，用一句话说明你要做什么",
+    ):
+        assert removed not in prompt, f"不应再保留过时/冲突文案: {removed}"
 
 
 def test_prompt_contains_tool_descriptions():
-    prompt = get_system_prompt(model="deepseek-v4-flash")
-    for tool in ["read_file", "write_file", "edit_file", "shell",
-                  "recall", "memorize", "delegate", "batch_delegate", "task_status"]:
-        assert tool in prompt
+    prompt = get_system_prompt(model="deepseek-v4-flash", git_ctx=_CLEAN_GIT)
+    for token in ["read_file", "edit_file", "shell", "git grep",
+                  "delegate", "batch_delegate", "wait_tasks", "可使用 recall"]:
+        assert token in prompt
     # grep/glob/send_message/enter_plan_mode/lsp_* 不再注册（2026-11-19）：提示里不能再指引模型去调它们，搜索改走 shell
     assert "- glob:" not in prompt and "- grep:" not in prompt and "send_message" not in prompt
     assert "调用 grep" not in prompt and "enter_plan_mode" not in prompt and "lsp_" not in prompt
-    assert "git grep" in prompt
     from loongcli.core.compact import COMPACT_INSTRUCTION
     assert "grep" not in COMPACT_INSTRUCTION and "glob" not in COMPACT_INSTRUCTION
 
@@ -115,10 +126,11 @@ def test_prompt_environment_has_cwd():
 
 
 def test_prompt_skill_discipline():
-    prompt = get_system_prompt(model="deepseek-v4-flash")
-    assert "浓缩指令集" in prompt  # 不再用 CC 标签而是自然段
-    assert "第一件事" in prompt  # 读取 skill 是硬顺序——调其他工具之前
+    prompt = get_system_prompt(model="deepseek-v4-flash", git_ctx=_CLEAN_GIT)
+    assert "# 技能（Skill）使用" in prompt
+    assert "明显匹配" in prompt
     assert "SKILL.md" in prompt
+    assert "第一件事" not in prompt  # 取消开口先加载一堆 skill 的强制绑架
 
 
 def test_prompt_mcp_usage():
@@ -167,33 +179,36 @@ def test_prompt_content_accuracy_clause():
 
 
 def test_prompt_synthesis_discipline_clause():
-    """主代理合成纪律：负面信号禁丢、矛盾须裁决——百得思维事故（合成层丢弃不利证据）。"""
-    prompt = get_system_prompt(model="deepseek-v4-flash")
+    """主代理合成纪律：负面信号与矛盾证据如实呈现，不静默丢弃。"""
+    prompt = get_system_prompt(model="deepseek-v4-flash", git_ctx=_CLEAN_GIT)
     assert "负面信号" in prompt
-    assert "禁止静默丢弃" in prompt
-    assert "正面与负面同权保留" in prompt
-    assert "免责声明" in prompt
+    assert "如实呈现" in prompt
+    assert "静默丢弃" in prompt
 
 
 def test_prompt_plan_usage():
-    prompt = get_system_prompt(model="deepseek-v4-flash")
+    prompt = get_system_prompt(model="deepseek-v4-flash", git_ctx=_CLEAN_GIT)
     assert "计划（Plan）使用" in prompt
     assert "步骤粒度" in prompt
     assert "plan(complete)" in prompt
+    assert "/goal" not in prompt
+    assert "目标模式" not in prompt
 
 
-def test_plan_field_rules_live_in_tool_schema_not_prompt():
-    """判据、证据、跳过理由的逐字段写法只写在 plan 工具的参数说明里，系统提示只指过去（todo 28.2 去重）。"""
+def test_plan_field_rules_lightweight_and_no_forced_heavy_checkin():
+    """轻量化计划流：不再强迫普通 3 步以上对话写四段式 approach 或每步 evidence JSON 打卡。"""
     from loongcli.tools.plan_tool import PlanTool
     props = PlanTool.parameters["properties"]
-    crit = props["steps"]["items"]["properties"]["criteria"]["description"]
-    assert "用户回复验收通过" in crit                       # 用户验收的写法
-    assert "不能拿相邻的事实充数" in props["evidence"]["items"]["properties"]["text"]["description"]
+    assert "update" in props["operation"]["enum"]
+    assert "可选" in props["approach"]["description"]
+    assert "可选" in props["evidence"]["description"]
     assert "跳过理由" in props["step_output"]["description"]
-    section = get_system_prompt(model="deepseek-v4-flash").split("# 计划（Plan）使用", 1)[1].split("\n# ", 1)[0]
-    for dup in ("用户回复验收通过", "不能拿相邻的事实充数", "step_output"):
-        assert dup not in section, f"「{dup}」又在系统提示里重复了一遍"
-    assert "criteria 字段" in section and "evidence 字段" in section  # 指向字段说明
+    section = get_system_prompt(model="deepseek-v4-flash", git_ctx=_CLEAN_GIT).split("# 计划（Plan）使用", 1)[1].split("\n# ", 1)[0]
+    assert "3 步以上的多步任务主动创建 plan" not in section
+    assert 'operation="create"' in section
+    assert "operation='create'" in PlanTool.description
+    assert "plan(update)" in section
+    assert "不强制打卡" in section
 
 
 # ── 会话级快照族：前缀缓存的承重不变量 ────────────
@@ -294,3 +309,60 @@ def test_prompt_includes_mcp_server_instructions_after_loong_md():
     assert prompt.index("# MCP 服务说明") < prompt.index("\n# 环境\n- 工作目录")
     bare = get_system_prompt(model="deepseek-v4-flash", mcp=MagicMock(), git_ctx=_CLEAN_GIT)
     assert "# MCP 服务说明" not in bare
+
+
+def test_prompt_project_context_uses_generic_heading(monkeypatch):
+    """项目指引段使用通用标题 `# 项目指引`，不再把 AGENTS.md 错标成 `(LOONG.md)`。"""
+    monkeypatch.setattr(
+        "loongcli.core.prompts.load_project_context",
+        lambda: "<!-- AGENTS.md -->\n遵守测试规范",
+    )
+    prompt = get_system_prompt(model="deepseek-v4-flash", git_ctx=_CLEAN_GIT)
+    assert "# 项目指引\n以下是项目维护者提供的指引，你必须遵守：\n\n<!-- AGENTS.md -->\n遵守测试规范" in prompt
+    assert "# 项目指引 (LOONG.md)" not in prompt
+
+
+def test_tools_section_warns_against_piping_into_tail_or_head():
+    prompt = get_system_prompt(model="deepseek-v4-flash", git_ctx=_CLEAN_GIT)
+    assert "| tail" in prompt and "| head" in prompt
+    assert "吞掉真实退出码" in prompt
+
+
+def test_prompt_bounds_full_disk_find_and_aligns_with_reference_files():
+    """e2b5663e12db 回归：禁止无 -maxdepth 扫整盘根目录，且有参照文件时对齐其简洁度。"""
+    prompt = get_system_prompt(model="deepseek-v4-flash", git_ctx=_CLEAN_GIT).split("# 项目指引\n", 1)[0]
+    assert "-maxdepth" in prompt
+    assert "全盘遍历" in prompt
+    assert "参照文件或脚本" in prompt
+
+
+def test_prompt_forbids_bypassing_user_channel_restrictions():
+    """bb5ba35988f0 回归：用户指定的路径/跳板/范围限制不通时必须如实报错，严禁绕路外部探测。"""
+    prompt = get_system_prompt(model="deepseek-v4-flash", git_ctx=_CLEAN_GIT).split("# 项目指引\n", 1)[0]
+    assert "指定通道不通" in prompt
+    assert "严禁擅自绕过用户限制" in prompt
+    assert "外部第三方探测" in prompt
+
+
+def test_prompt_memory_restraint_rules():
+    """记忆提示词默认克制：绝大多数会话记 0 条，不再催模型每次纠正都立即保存。"""
+    memory = MagicMock(spec=["get_index"])
+    memory.get_index.return_value = ""
+    prompt = get_system_prompt(model="deepseek-v4-flash", memory=memory, git_ctx=_CLEAN_GIT)
+    assert "绝大多数会话应该记 0 条" in prompt
+    assert "立即保存" not in prompt
+    assert "污染全局库" in prompt
+
+
+def test_prompt_and_exit_plan_mode_disambiguate_normal_vs_plan_mode():
+    """fb654911eb8a 回归：明确仅在收到规划模式 <system-reminder> 时才调用 exit_plan_mode，普通模式下直接输出文字方案等批准。"""
+    from loongcli.tools.exit_plan_mode import ExitPlanModeTool
+
+    prompt = get_system_prompt(model="deepseek-v4-flash", git_ctx=_CLEAN_GIT).split("# 项目指引\n", 1)[0]
+    assert "<system-reminder>当前处于规划模式" in prompt
+    assert "不要调用 `exit_plan_mode`" in prompt
+    assert "enter_plan_mode" not in prompt
+
+    desc = ExitPlanModeTool.description
+    assert "<system-reminder>当前处于规划模式" in desc
+    assert "普通模式下不要调用" in desc

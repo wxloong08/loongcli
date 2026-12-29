@@ -52,9 +52,28 @@ class ToolResultManager:
         # 落盘目录；None = 不落盘（测试默认），超限时只给头尾预览并如实说明。
         self._spill_dir = spill_dir
 
-    def process(self, tool_name: str, result: str) -> str:
-        """结果不超过 HARD_CAP 原样返回；超过则全文落盘，返回头尾预览 + 文件路径。"""
-        if len(result) <= HARD_CAP:
+    def process(self, tool_name: str, result: str | list) -> str | list:
+        """结果不超过 HARD_CAP 原样返回；超过则全文落盘，返回头尾预览 + 文件路径。
+
+        兼容多模态 list content（如 read_file / MCP 返回的 [text, image_url]）：
+        仅对超长的 text 块做 60K 截断落盘，保留 list 结构与 image_url 块不变。
+        """
+        if isinstance(result, list):
+            changed = False
+            out: list = []
+            for block in result:
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "text"
+                    and isinstance(block.get("text"), str)
+                    and len(block["text"]) > HARD_CAP
+                ):
+                    out.append({**block, "text": self.process(tool_name, block["text"])})
+                    changed = True
+                else:
+                    out.append(block)
+            return out if changed else result
+        if not isinstance(result, str) or len(result) <= HARD_CAP:
             return result
         total_lines, head_end_line, next_offset, tail_start_line, max_line_len = _line_coords(result)
         path = self._spill(tool_name, result)

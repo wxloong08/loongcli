@@ -856,12 +856,21 @@ input[readonly]:focus {
   transition: border-color 150ms var(--ease);
 }
 
-.msg-assistant > .md + .tool-block {
+.msg-assistant > .md + .tool-block,
+.msg-assistant > .tool-block + .md {
   margin-top: 12px;
 }
 
 .msg-assistant > .tool-block + .tool-block {
   margin-top: var(--tool-gap, 8px);
+}
+
+.tool-block.reasoning-block {
+  border-style: dashed;
+}
+
+.tool-block.reasoning-block .tool-name {
+  color: var(--text-secondary);
 }
 
 .tool-block:hover {

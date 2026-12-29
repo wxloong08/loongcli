@@ -3,15 +3,33 @@ import asyncio
 import json
 import logging
 import re
+import sys
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from loongcli.core.subproc import isolated_console_kwargs
+from loongcli.core.subproc import (
+    WindowsJob,
+    isolated_console_kwargs,
+    terminate_process_tree,
+    wait_process_exit,
+)
 
 logger = logging.getLogger(__name__)
 
 EXIT_CODE_BLOCK = 2
+_HOOK_READ_CHUNK = 16_384
+_HOOK_POLL_INTERVAL = 0.05
+_HOOK_DRAIN_AFTER_EXIT = 0.5
+_HOOK_GRACEFUL_WAIT = 2.0
+
+
+async def _cancel_task(fut: asyncio.Future | None) -> None:
+    if fut is None:
+        return
+    if not fut.done():
+        fut.cancel()
+    await asyncio.gather(fut, return_exceptions=True)
 
 
 class HookEvent(Enum):
@@ -109,23 +127,96 @@ class HookManager:
         return combined
 
     async def _exec(self, hook: HookConfig, stdin_data: str) -> HookResult:
+        proc = None
+        job = None
+        readers = None
+        stdin_writer = None
+        detached_pipes = False
         try:
             # 独立隐藏控制台：hook 是用户写的任意 shell 命令，同样不得附着在 TUI 的
-            # 控制台上（见 core/subproc.py）。stdin 本来就是 PIPE，不继承。
+            # 控制台上（见 core/subproc.py）。POSIX 自建进程组以支持整组回收。
+            spawn_kwargs = dict(isolated_console_kwargs())
+            if sys.platform != "win32":
+                spawn_kwargs["start_new_session"] = True
             proc = await asyncio.create_subprocess_shell(
                 hook.command,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                **isolated_console_kwargs(),
+                **spawn_kwargs,
             )
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(stdin_data.encode("utf-8")),
-                timeout=hook.timeout,
-            )
-            output = stdout.decode("utf-8", errors="replace").strip()
-            if not output and stderr:
-                output = stderr.decode("utf-8", errors="replace").strip()
+            if sys.platform == "win32":
+                job = WindowsJob.create_and_assign(proc.pid)
+
+            async def _feed_stdin() -> None:
+                if proc.stdin is None:
+                    return
+                try:
+                    if stdin_data:
+                        proc.stdin.write(stdin_data.encode("utf-8"))
+                        await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+
+            stdout_buf = bytearray()
+            stderr_buf = bytearray()
+
+            async def _pump(stream, buf: bytearray) -> None:
+                if stream is None:
+                    return
+                while True:
+                    chunk = await stream.read(_HOOK_READ_CHUNK)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+
+            stdin_writer = asyncio.ensure_future(_feed_stdin())
+            readers = asyncio.ensure_future(asyncio.gather(
+                _pump(proc.stdout, stdout_buf),
+                _pump(proc.stderr, stderr_buf),
+            ))
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + hook.timeout
+
+            try:
+                while not readers.done():
+                    if proc.returncode is not None:
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.shield(readers),
+                                timeout=_HOOK_DRAIN_AFTER_EXIT,
+                            )
+                        except asyncio.TimeoutError:
+                            detached_pipes = True
+                        break
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError
+                    await asyncio.wait({readers}, timeout=min(_HOOK_POLL_INTERVAL, remaining))
+
+                await _cancel_task(stdin_writer)
+                if detached_pipes:
+                    await _cancel_task(readers)
+                else:
+                    readers.result()
+                    if not await wait_process_exit(proc, max(0.0, deadline - loop.time())):
+                        raise asyncio.TimeoutError
+            except asyncio.TimeoutError:
+                await _cancel_task(stdin_writer)
+                await _cancel_task(readers)
+                await terminate_process_tree(proc, job, graceful_wait=_HOOK_GRACEFUL_WAIT)
+                detached_pipes = True
+                logger.warning("Hook '%s' timed out after %.0fs", hook.command, hook.timeout)
+                return HookResult(output=f"Hook timed out: {hook.command}", exit_code=1)
+
+            output = stdout_buf.decode("utf-8", errors="replace").strip()
+            if not output and stderr_buf:
+                output = stderr_buf.decode("utf-8", errors="replace").strip()
 
             return HookResult(
                 blocked=(proc.returncode == EXIT_CODE_BLOCK),
@@ -133,15 +224,25 @@ class HookManager:
                 output=output,
                 exit_code=proc.returncode or 0,
             )
-        except asyncio.TimeoutError:
-            # wait_for 只取消 communicate 协程，子进程会变孤儿继续跑——显式 kill 收尸
-            logger.warning("Hook '%s' timed out after %.0fs", hook.command, hook.timeout)
-            try:
-                proc.kill()
-                await proc.wait()
-            except (ProcessLookupError, Exception):
-                pass
-            return HookResult(output=f"Hook timed out: {hook.command}", exit_code=1)
+        except asyncio.CancelledError:
+            await _cancel_task(stdin_writer)
+            await _cancel_task(readers)
+            if proc is not None:
+                await terminate_process_tree(proc, job, graceful_wait=_HOOK_GRACEFUL_WAIT)
+                detached_pipes = True
+            raise
         except Exception as e:
+            await _cancel_task(stdin_writer)
+            await _cancel_task(readers)
+            if proc is not None:
+                await terminate_process_tree(proc, job, graceful_wait=_HOOK_GRACEFUL_WAIT)
+                detached_pipes = True
             logger.warning("Hook '%s' failed: %s", hook.command, e)
             return HookResult(output=f"Hook error: {e}", exit_code=1)
+        finally:
+            if job is not None:
+                job.close()
+            if detached_pipes and proc is not None:
+                transport = getattr(proc, "_transport", None)
+                if transport is not None:
+                    transport.close()

@@ -73,7 +73,7 @@ def start(t: Tui) -> None:
 # ════════════════ bug_：14e 发现的问题 ════════════════
 
 def bug_slash_completion(llm: FakeLLM, t: Tui):
-    """输入 / 应弹出命令补全菜单（banner 里没有 /goal、/compact，出现在屏幕上即菜单出来了）。
+    """输入 / 应弹出命令补全菜单（banner 里没有 /plan、/compact，出现在屏幕上即菜单出来了）。
 
     先输出一屏内容把输入框推到终端最底部——真机上就是这个状态；刚启动时输入框在顶部、下方空间充足，测不出来。"""
     llm.push(text("\n".join(f"- 第 {i} 行" for i in range(1, 61)) + "\n", delay=0))
@@ -85,7 +85,7 @@ def bug_slash_completion(llm: FakeLLM, t: Tui):
     t.type("/")
     time.sleep(1.5)
     screen = t.text()
-    assert "/goal" in screen or "/compact" in screen, "输入 / 后没有出现补全菜单"
+    assert "/plan" in screen or "/compact" in screen, "输入 / 后没有出现补全菜单"
 
 
 def bug_confirm_eats_draft(llm: FakeLLM, t: Tui):
@@ -137,92 +137,9 @@ def guard_confirm_reject_with_feedback(llm: FakeLLM, t: Tui):
     assert "✓ 已确认" not in tr and "✗ 已拒绝" not in tr, "确认结果又说了一遍（问答留痕已经有了）"
 
 
-def _goal_with_abandoned_plan(llm: FakeLLM, t: Tui):
-    """先跑一个目标、审批时取消 → 留下一个已放弃的「计划A」。"""
-    llm.push(tool("plan", plan_create("计划A")), text("计划已建好。"))
-    start(t)
-    t.type("/goal 目标一")
-    t.send(ENTER)
-    t.wait_for(lambda: "开始执行这个计划吗" in t.text(), 15, "目标一审批")
-    t.wait_for(lambda: "计划A：改 a.txt" in t.transcript(), 5, "goal 计划框")
-    _assert_reflow_safe(t, "goal 计划框")
-    tr = t.transcript()
-    # 输出精简（用户：比 Claude Code / Codex 话多）：目标原文只在回显里出现一次、plan 工具一行进度、不按轮打 tokens
-    assert tr.count("目标一") == 1, "目标原文被重复回显"
-    assert "● plan(" not in tr and "◆ 计划：已创建「计划A」（1 步）" in tr, "plan 工具没有收成一行进度"
-    assert "tokens:" not in tr, "默认模式仍按轮打 tokens 统计行"
-    t.send("2")                                      # 1 执行 · 2 取消 · 3 提修改意见（输入项）
-    t.wait_for("计划已取消", 5)
-
-
-def guard_goal_questions_then_plan(llm: FakeLLM, t: Tui):
-    """设计类目标先问再规划（todo 23.3）：第一规划回合只提问不建计划 → 弹三选一 → 在输入项打回答 →
-    回答进入第二规划回合 → 建计划 → 审批框里方案在步骤上方。"""
-    llm.push(text("插入用剪贴板还是逐字输入？我推荐剪贴板：中文输入法下逐字会被拦。"))
-    llm.push(tool("plan", plan_create("计划Q")), text("计划已建好。"))
-    start(t)
-    t.type("/goal 写架构稿")
-    t.send(ENTER)
-    t.wait_for(lambda: "回答上面的问题" in t.text(), 15, "问答三选一")
-    assert "重试" not in t.transcript(), "模型在提问，却被当成没建成计划去重试"
-    t.send(DOWN, settle=0.3)
-    t.send(DOWN, settle=0.3)
-    t.type("用剪贴板，但要恢复原内容")
-    t.wait_for(lambda: "用剪贴板，但要恢复原内容" in t.text(), 3, "回答打在输入项上")
-    t.send(ENTER)
-    t.wait_for(lambda: "开始执行这个计划吗" in t.text(), 15, "第二回合建了计划进入审批")
-    sent = json.dumps(llm.main_requests[-1], ensure_ascii=False)
-    assert "用剪贴板，但要恢复原内容" in sent, "用户的回答没进入下一个规划回合"
-    tr = t.transcript()
-    assert tr.index("计划Q：背景与范围") < tr.index("计划Q：改 a.txt"), "方案没显示在步骤上方"
-    t.send("2")
-    t.wait_for("计划已取消", 5)
-
-
-def bug_goal_esc_in_planning(llm: FakeLLM, t: Tui):
-    """goal 规划阶段按 Esc：应取消本次目标，不能拿上一个已放弃的计划去审批、更不能执行。"""
-    _goal_with_abandoned_plan(llm, t)
-    seen_a = t.transcript().count("计划A")
-    llm.push(slow("我先调研一下现有代码。" * 10, 5))
-    t.type("/goal 目标二")
-    t.send(ENTER)
-    t.wait_for(lambda: t.transcript().count("目标模式 · 规划中") >= 2 and "我先调研" in t.transcript(), 10, "目标二规划中")
-    t.send(ESC, settle=2.5)
-    tr = t.transcript()
-    assert tr.count("计划A") == seen_a, "Esc 之后又拿已放弃的「计划A」出来审批了"
-    assert "目标模式 · 执行中" not in tr, "Esc 之后进入了执行阶段"
-
-
-def bug_goal_esc_at_approval(llm: FakeLLM, t: Tui):
-    """goal 计划审批时按 Esc：应等同取消，不能当成「回车=执行」。"""
-    llm.push(tool("plan", plan_create("计划B")), text("计划已建好。"))
-    start(t)
-    t.type("/goal 目标")
-    t.send(ENTER)
-    t.wait_for(lambda: "开始执行这个计划吗" in t.text(), 15, "审批对话框")
-    t.send(ESC, settle=2.0)
-    tr = t.transcript()
-    assert "目标模式 · 执行中" not in tr, "审批时按 Esc 却开始执行了"
-    assert "计划已取消" in tr, "审批时按 Esc 没有取消计划"
-
-
-def bug_goal_stop_in_planning(llm: FakeLLM, t: Tui):
-    """goal 规划阶段发 /goal stop：应结束目标，不应提示「运行中不支持斜杠命令」。"""
-    llm.push(slow("我先调研一下现有代码。" * 10, 5), tool("plan", plan_create("计划C")), text("计划已建好。"))
-    start(t)
-    t.type("/goal 目标")
-    t.send(ENTER)
-    t.wait_for("我先调研", 10)
-    t.type("/goal stop")
-    t.send(ENTER, settle=3.0)
-    tr = t.transcript()
-    assert "运行中不支持斜杠命令" not in tr, "规划阶段的 /goal stop 被拒绝了"
-    assert "开始执行这个计划吗" not in t.text(), "/goal stop 之后仍弹出了计划审批"
-
-
 def bug_unknown_tool_param(llm: FakeLLM, t: Tui):
     """模型给工具传了不存在的参数：应得到「未知参数」的明确报错，而不是 Python 异常原文。"""
-    llm.push(tool("plan", {"operation": "list", "description": "多余的参数"}), text("知道了。"))
+    llm.push(tool("plan", {"operation": "list", "unknown_param": "多余的参数"}), text("知道了。"))
     start(t)
     t.type("列出计划")
     t.send(ENTER)

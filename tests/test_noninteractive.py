@@ -417,6 +417,7 @@ async def test_noninteractive_exit_plan_mode_auto_cancels_without_deadlock(tmp_p
     exit_tool = ExitPlanModeTool()
     registry.register(exit_tool)
     agent = AgentLoop(llm=llm, tool_registry=registry, permission_checker=PermissionChecker())
+    agent.plan_store = store
     exit_tool.bind_agent(agent)
     exit_tool.bind_plan_store(store)
     agent.enter_plan_mode()
@@ -427,7 +428,87 @@ async def test_noninteractive_exit_plan_mode_auto_cancels_without_deadlock(tmp_p
     )
     assert code == 0
     assert "计划已取消结束" in out
+    # 取消审批后自动退出规划模式，草稿标为 abandoned 防僵尸（对齐 ea5d54e 契约）
     assert agent.plan_mode is False
-    # 确认发回模型的工具结果明确告知取消并退出规划模式
+    assert store.load(plan.id).status == "abandoned"
+    assert store.get_active_plans() == []
     tool_msgs = [m["content"] for m in agent.messages if m.get("role") == "tool"]
-    assert any("用户取消了计划" in m and "已退出规划模式" in m for m in tool_msgs)
+    assert any("用户取消了计划" in m and "abandoned" in m and "已退出规划模式" in m for m in tool_msgs)
+
+
+@pytest.mark.asyncio
+async def test_async_main_noninteractive_crash_still_disconnects_mcp(tmp_path, monkeypatch):
+    """非交互模式执行中途抛异常退出时，_async_main 的 finally 仍必须调用 mcp.disconnect_all() 回收子进程。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from loongcli.main import _async_main
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    args = SimpleNamespace(
+        prompt="run once",
+        continue_session=False,
+        resume=False,
+        dangerously_skip_permissions=False,
+        auto_permissions=False,
+        output_format="text",
+        no_stream=False,
+        verbose=False,
+        profile=None,
+        image=None,
+    )
+    cfg = SimpleNamespace(
+        providers={"ds": SimpleNamespace(api_key="k", base_url="https://api.deepseek.com")},
+        role_bindings={},
+        model_profiles={},
+        skill_dirs=[],
+        mcp_servers={},
+        hooks={},
+        compact_threshold=0,
+        auto_recall=False,
+        auto_extract=False,
+        memory_reminder=False,
+        verify_loop=False,
+    )
+    router = MagicMock()
+    router.client.return_value = SimpleNamespace(model="deepseek-flash", thinking=False, reasoning_effort="high", vision=False)
+    router.context_window_for_model = lambda m: 128000
+
+    fake_mcp = MagicMock()
+    fake_mcp.connect_all = AsyncMock(return_value=[])
+    fake_mcp.disconnect_all = AsyncMock()
+    fake_mcp.get_instructions_section.return_value = ""
+
+    with (
+        patch("loongcli.main._parse_args", return_value=args),
+        patch("loongcli.main._build_prompt", return_value="run once"),
+        patch("loongcli.main.Config.load", return_value=cfg),
+        patch("loongcli.main.ModelRouter.from_config", return_value=router),
+        patch("loongcli.main.MCPManager", return_value=fake_mcp),
+        patch("loongcli.main._run_noninteractive", side_effect=RuntimeError("mid-turn boom")),
+    ):
+        with pytest.raises(RuntimeError, match="mid-turn boom"):
+            await _async_main()
+
+    fake_mcp.disconnect_all.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_noninteractive_verbose_distinguishes_success_check_and_error_cross():
+    """2026-12-28 批次 4 第 14 项：CLI --verbose 模式复用 _is_tool_error_result 区分 ✓ 与 ✗（且含方括号不崩 markup）。"""
+    agent = _agent_with_stream(_failing_stream)
+
+    async def fake_run_stream(prompt, images=None):
+        yield ToolCallStart(tool_name="read_file", arguments={"path": "a.py"})
+        yield ToolCallResult(tool_name="read_file", result="ok content")
+        yield ToolCallStart(tool_name="shell", arguments={"command": "exit 1"})
+        yield ToolCallResult(tool_name="shell", result="[exit code: 1 — 一般错误]\nboom")
+        yield AgentDone(content="结束")
+
+    agent.run_stream = fake_run_stream
+    code, _, err = await _run_capture(agent, _make_args(verbose=True))
+    assert code == 0
+    assert "✓ read_file:" in err
+    assert "✗ shell: [exit code: 1" in err

@@ -67,6 +67,8 @@ def test_create_default_registry():
     assert "remember" in names
     assert "forget" in names
     assert "memories" in names
+    assert "plan" in names
+    assert "goal" not in names
 
 
 @pytest.mark.asyncio
@@ -232,12 +234,19 @@ def test_plan_command_in_registry():
 
 
 @pytest.mark.asyncio
-async def test_plan_command_no_args():
+async def test_plan_command_no_args_toggles():
     ctx = _make_ctx()
+    ctx.agent.plan_mode = False
     cmd = PlanCommand()
     await cmd.run([], ctx)
-    out = _output(ctx)
-    assert "用法" in out
+    ctx.agent.enter_plan_mode.assert_called_once()
+    assert "已进入规划模式" in _output(ctx)
+
+    ctx2 = _make_ctx()
+    ctx2.agent.plan_mode = True
+    await cmd.run(["off"], ctx2)
+    ctx2.agent.exit_plan_mode.assert_called_once()
+    assert "已退出规划模式" in _output(ctx2)
 
 
 @pytest.mark.asyncio
@@ -453,3 +462,132 @@ async def test_model_output_not_auto_highlighted():
     ctx2 = _ctx_with_providers(deepseek="https://api.deepseek.com")
     await ModelCommand().run(["deepseek-[x]"], ctx2)
     assert "deepseek-[x]" in _output(ctx2)
+
+
+@pytest.mark.asyncio
+async def test_slash_commands_feedback_indented_by_two_spaces():
+    """/plan、/clear、/verbose、/help 等斜杠命令输出统一对齐 2 格左缩进（Section 不被双重缩进）。"""
+    import re
+    from loongcli.tui.commands import VerboseCommand
+
+    ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+    def _plain_lines(ctx: CommandContext) -> list[str]:
+        raw = ansi_re.sub("", _output(ctx))
+        return [l for l in raw.splitlines() if l.strip()]
+
+    # /plan 进入、/plan off 退出、未处于规划模式时 /plan off
+    ctx_plan = _make_ctx()
+    ctx_plan.console = Console(file=StringIO(), force_terminal=False, width=120)
+    await PlanCommand().run([], ctx_plan)
+    ctx_plan.agent.plan_mode = True
+    await PlanCommand().run(["off"], ctx_plan)
+    ctx_plan.agent.plan_mode = False
+    await PlanCommand().run(["off"], ctx_plan)
+    plan_lines = _plain_lines(ctx_plan)
+    assert len(plan_lines) == 3
+    for line in plan_lines:
+        assert line.startswith("  ") and not line.startswith("   "), repr(line)
+
+    # /clear 与 /verbose 同样 2 格左缩进
+    ctx_misc = _make_ctx()
+    ctx_misc.console = Console(file=StringIO(), force_terminal=False, width=120)
+    await ClearCommand().run([], ctx_misc)
+    await VerboseCommand().run([], ctx_misc)
+    for line in _plain_lines(ctx_misc):
+        assert line.startswith("  ") and not line.startswith("   "), repr(line)
+
+    # /help 使用 Section：标题保持恰好 2 格缩进，不被重复叠成 4 格
+    ctx_help = _make_ctx()
+    ctx_help.console = Console(file=StringIO(), force_terminal=False, width=120)
+    await HelpCommand().run([], ctx_help)
+    help_lines = _plain_lines(ctx_help)
+    assert help_lines[0].startswith("  命令列表"), repr(help_lines[0])
+
+
+# ── 2026-12-28 跨层审计批次 2：手动 /compact 与 /clear 状态机同步及持久化闭环 ──
+
+
+@pytest.mark.asyncio
+async def test_manual_compact_syncs_state_and_persists(tmp_path):
+    from loongcli.core.agent import AgentLoop, AgentServices
+    from loongcli.core.compact import Compactor
+    from loongcli.core.llm import LLMClient
+    from loongcli.memory.conversation import ConversationStore
+    from loongcli.security.permissions import PermissionChecker
+    from loongcli.tools.base import ToolRegistry
+
+    store = ConversationStore(base_dir=tmp_path / "sessions")
+    llm = LLMClient(api_key="k", model="deepseek-flash")
+    compactor = MagicMock(spec=Compactor)
+    compactor.compact = AsyncMock(return_value=[
+        {"role": "system", "content": "OLD_SYS"},
+        {"role": "user", "content": "[对话历史摘要]\n手动压缩摘要"},
+        {"role": "assistant", "content": "好的，我已了解之前的对话内容。请继续。"},
+    ])
+    agent = AgentLoop(
+        llm=llm,
+        tool_registry=ToolRegistry(),
+        permission_checker=PermissionChecker(),
+        system_prompt="OLD_SYS",
+        services=AgentServices(
+            conversation_store=store,
+            compactor=compactor,
+            system_prompt_builder=lambda: "REBUILT_SYS",
+        ),
+    )
+    agent.messages.append({"role": "user", "content": "[自动加载 skill: jobhunter]\n开始"})
+    for i in range(14):
+        agent.messages.append({"role": "assistant" if i % 2 == 0 else "user", "content": f"m{i}"})
+    agent._last_prompt_tokens = 180_000
+
+    ctx = CommandContext(console=Console(file=StringIO(), force_terminal=True), agent=agent)
+    await CompactCommand().run([], ctx)
+
+    compactor.compact.assert_awaited_once()
+    _, kwargs = compactor.compact.call_args
+    assert kwargs["active_skill"] == "jobhunter"
+    assert kwargs["mode"] == "manual"
+    assert kwargs["pre_tokens"] == 180_000
+    assert agent._last_prompt_tokens == 0
+    assert agent._calibrate_after_compact is True
+    assert agent.messages[0]["content"] == "REBUILT_SYS"
+    saved = store.load(store.session_id)
+    assert saved is not None and len(saved["messages"]) == 3
+    assert saved["messages"][0]["content"] == "REBUILT_SYS"
+
+
+@pytest.mark.asyncio
+async def test_clear_command_persists_and_clears_read_state_and_queue(tmp_path):
+    from loongcli.core.agent import AgentLoop, AgentServices
+    from loongcli.core.llm import LLMClient
+    from loongcli.memory.conversation import ConversationStore
+    from loongcli.security.permissions import PermissionChecker
+    from loongcli.tools.base import ToolRegistry
+
+    store = ConversationStore(base_dir=tmp_path / "sessions")
+    agent = AgentLoop(
+        llm=LLMClient(api_key="k"),
+        tool_registry=ToolRegistry(),
+        permission_checker=PermissionChecker(),
+        system_prompt="BASE_SYS",
+        services=AgentServices(conversation_store=store),
+    )
+    agent.messages.extend([
+        {"role": "system", "content": "# 相关记忆\ninjected"},
+        {"role": "user", "content": "旧对话"},
+        {"role": "assistant", "content": "旧回复"},
+    ])
+    agent._persist()
+    agent._file_read_state["a.py"] = (1, 10)
+    agent.queue_user_input("残留插话")
+
+    ctx = CommandContext(console=Console(file=StringIO(), force_terminal=True), agent=agent)
+    await ClearCommand().run([], ctx)
+
+    assert agent.messages == [{"role": "system", "content": "BASE_SYS"}]
+    assert agent._file_read_state == {}
+    assert agent.take_queued_inputs() == []
+    # 退出后 --continue 恢复不得复活已清空的旧对话
+    resumed = ConversationStore(base_dir=tmp_path / "sessions").resume(store.session_id)
+    assert resumed == [{"role": "system", "content": "BASE_SYS"}]

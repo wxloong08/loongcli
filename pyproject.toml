@@ -1,8 +1,21 @@
 [project]
 name = "loongcli"
-version = "0.1.0"
-description = "loongcli — 通用 AI Agent 运行时"
+version = "1.0.0"
+description = "loongcli — 通用 AI Agent 终端运行时（流式 ReAct、多智能体编排、LSP 语义导航与前缀缓存感知上下文管理）"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
+keywords = ["ai", "agent", "cli", "coding-agent", "llm", "deepseek", "gemini", "mcp"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+]
 dependencies = [
     "openai>=1.0.0",
     "rich>=13.0.0,<15",  # rich 15.0 改了 Markdown 块间距，TUI 渲染多出空行（2026-12-01）
@@ -12,6 +25,12 @@ dependencies = [
     "httpx>=0.27.1,<1.0.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/wxloong08/loongcli"
+Repository = "https://github.com/wxloong08/loongcli"
+Issues = "https://github.com/wxloong08/loongcli/issues"
+Demo = "https://wxloong08.github.io/loongcli-demo/"
+
 [project.optional-dependencies]
 # Alt+V 从剪贴板贴截图（loongcli/tui/clipboard_image.py）；不装也能用，按 Alt+V 时提示安装
 clipboard = ["pillow>=10.0"]
@@ -20,7 +39,7 @@ clipboard = ["pillow>=10.0"]
 loongcli = "loongcli.main:main"
 
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

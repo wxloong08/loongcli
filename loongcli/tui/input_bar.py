@@ -15,6 +15,7 @@ ttimeoutlen 调短（否则 Esc 要等 0.5 秒才生效）。另：提交后清�
 from __future__ import annotations
 
 import asyncio
+import atexit
 import io
 import re
 import sys
@@ -43,6 +44,21 @@ PRINT_COALESCE = 0.03  # 打印合批窗口（秒）：窗口内的多次打印�
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_ACTIVE_ALT_OUTPUTS: list[object] = []
+_ATEXIT_ALT_REGISTERED = False
+
+
+def _restore_alt_screens_at_exit() -> None:
+    """进程退出兜底：若异常崩溃时尚处于 ?1049h 备选屏，强制切回主屏并恢复光标。"""
+    for out in list(_ACTIVE_ALT_OUTPUTS):
+        try:
+            out.quit_alternate_screen()
+            if hasattr(out, "show_cursor"):
+                out.show_cursor()
+            out.flush()
+        except Exception:
+            pass
+    _ACTIVE_ALT_OUTPUTS.clear()
 _COMPACT_LIMIT_RE = re.compile(r"（压缩线\s*([^）]+)）")
 
 
@@ -197,7 +213,11 @@ class InputBar:
         self._ask: tuple[str, asyncio.Future] | None = None    # 文字提问：(问题, future)
         self._choice: dict | None = None          # 选项对话框：title / options / selected / future
         self._picker = None                       # /model 选择器：(ModelPicker, future)，见 pick_model
+        self._viewer = None                       # Ctrl+O 全屏只读详情页：DetailViewer，运行于终端备选屏幕缓冲
+        self._alt_output = None                   # 已实际进入 ?1049h 备选屏的 output（异常退出 app.is_running=False 时亦能退回）
         self._ask_draft: Document | None = None   # 提问前输入框里的草稿，回答完放回去
+        self._viewer_draft: Document | None = None
+        self._viewer_saved_min_rows: int = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._pending: list[str] = []             # 待打印到输入框上方的文字（write 合批）
         self._pending_lock = threading.Lock()
@@ -297,7 +317,117 @@ class InputBar:
         def _(event):
             self._resolve_picker(self._picker[0].result())
 
-        bindings = merge_key_bindings([kb, key_bindings]) if key_bindings else kb
+        # Ctrl+O 全屏只读详情层：后置合并以确保打开期间盖过外部 Shift+Tab / Alt+V / 对话框等一切按键
+        viewing = Condition(lambda: self._viewer is not None)
+        viewer_kb = KeyBindings()
+
+        @viewer_kb.add("c-o", filter=viewing, eager=True)
+        def _(event):
+            self.close_viewer()
+
+        @viewer_kb.add("escape", filter=viewing, eager=True)
+        def _(event):
+            if self._viewer and self._viewer.searching:
+                self._viewer.cancel_search()
+                self._invalidate()
+            else:
+                self.close_viewer()
+
+        @viewer_kb.add("c-c", filter=viewing, eager=True)
+        def _(event):
+            if self._viewer and self._viewer.searching:
+                self._viewer.cancel_search()
+                self._invalidate()
+            else:
+                self.close_viewer()
+
+        @viewer_kb.add("enter", filter=viewing, eager=True)
+        def _(event):
+            if self._viewer and self._viewer.searching:
+                self._viewer.commit_search()
+            elif self._viewer:
+                self._viewer.scroll(1)
+            self._invalidate()
+
+        @viewer_kb.add("backspace", filter=viewing, eager=True)
+        def _(event):
+            if self._viewer and self._viewer.searching:
+                self._viewer.backspace_search()
+                self._invalidate()
+
+        @viewer_kb.add("up", filter=viewing, eager=True)
+        def _(event):
+            if self._viewer:
+                self._viewer.scroll(-1)
+                self._invalidate()
+
+        @viewer_kb.add("down", filter=viewing, eager=True)
+        def _(event):
+            if self._viewer:
+                self._viewer.scroll(1)
+                self._invalidate()
+
+        @viewer_kb.add("pageup", filter=viewing, eager=True)
+        def _(event):
+            if self._viewer:
+                self._viewer.page(-1)
+                self._invalidate()
+
+        @viewer_kb.add("pagedown", filter=viewing, eager=True)
+        def _(event):
+            if self._viewer:
+                self._viewer.page(1)
+                self._invalidate()
+
+        @viewer_kb.add("home", filter=viewing, eager=True)
+        def _(event):
+            if self._viewer:
+                self._viewer.scroll_to_top()
+                self._invalidate()
+
+        @viewer_kb.add("end", filter=viewing, eager=True)
+        def _(event):
+            if self._viewer:
+                self._viewer.scroll_to_bottom()
+                self._invalidate()
+
+        @viewer_kb.add("<any>", filter=viewing)
+        def _(event):
+            if not self._viewer:
+                return
+            ch = event.data or ""
+            if self._viewer.searching:
+                if ch.isprintable():
+                    self._viewer.type_search(ch)
+                    self._invalidate()
+                return
+            if ch in ("q", "Q"):
+                self.close_viewer()
+                return
+            if ch == "/":
+                self._viewer.start_search()
+            elif ch == "j":
+                self._viewer.scroll(1)
+            elif ch == "k":
+                self._viewer.scroll(-1)
+            elif ch == " ":
+                self._viewer.page(1)
+            elif ch == "b":
+                self._viewer.page(-1)
+            elif ch == "g":
+                self._viewer.scroll_to_top()
+            elif ch == "G":
+                self._viewer.scroll_to_bottom()
+            elif ch in ("]", "n"):
+                self._viewer.jump_step(1)
+            elif ch in ("[", "p"):
+                self._viewer.jump_step(-1)
+            elif ch in ("a", "A"):
+                self._viewer.toggle_scope()
+            self._invalidate()
+
+        parts_kb = [kb] + ([key_bindings] if key_bindings else []) + [viewer_kb]
+        bindings = merge_key_bindings(parts_kb)
 
         self.session = PromptSession(
             self._message,
@@ -319,7 +449,7 @@ class InputBar:
         # 终端光标就挂在页脚末尾。选择器打开时把输入窗口的光标藏掉（选项框 / 提问框可能要打字，不藏）
         for window in self.session.layout.find_all_windows():
             if getattr(window.content, "buffer", None) is self.session.default_buffer:
-                window.always_hide_cursor = picking
+                window.always_hide_cursor = Condition(lambda: self._picker is not None or self._viewer is not None)
         self.session.app.ttimeoutlen = 0.05
         # 多键绑定的等待：Esc 后 0.05 秒内没跟 v（Alt+V）就当单按 Esc。默认 1 秒——Esc 中断会慢一拍
         self.session.app.timeoutlen = 0.05
@@ -345,6 +475,11 @@ class InputBar:
     def set_status(self, text: str) -> None:
         self._status = text
         self._invalidate()
+
+    def refresh_live(self) -> None:
+        """独立心跳回调：动态区挂着状态对象时触发一次重画，确保转圈与计时持续推进。"""
+        if self._renderable is not None:
+            self._invalidate()
 
     def set_live_renderable(self, renderable, status: bool = False) -> None:
         """StreamView 的动态区出口（替代运行期的 Rich Live）。传 None 清空。status=True 表示挂的是状态行（上下留空行）。
@@ -388,6 +523,12 @@ class InputBar:
         except Exception:
             return 80
 
+    def _rows(self) -> int:
+        try:
+            return self.session.app.output.get_size().rows
+        except Exception:
+            return 30
+
     def _rule(self) -> str:
         return "\x1b[2m" + "─" * self._width() + "\x1b[0m"
 
@@ -399,6 +540,11 @@ class InputBar:
                 left, right = self.status_provider()
             except Exception:
                 pass                    # 状态行是锦上添花，取值出错不能把输入框炸掉
+        if self._viewer is not None:
+            left = self._viewer.toolbar_left()
+            width = self._width()
+            line = _fit_toolbar(left, right, width, dialog=True)
+            return ANSI(self._rule() + "\n\x1b[2m" + line + "\x1b[0m")
         if self._picker:
             left = self._picker[0].HINT
         if self._choice:
@@ -447,6 +593,8 @@ class InputBar:
         return text
 
     def _message(self):
+        if self._viewer is not None:
+            return ANSI(self._viewer.render(self._width(), self._rows()))
         return ANSI(self._pin(self._message_text()))
 
     def _message_text(self) -> str:
@@ -521,6 +669,13 @@ class InputBar:
         return True
 
     def _emit(self) -> None:
+        if self._viewer is not None:
+            # 处于备选屏幕缓冲（Ctrl+O 详情页）期间：后台新产生的滚动区输出保留在 _pending 中，
+            # 绝不刷进备选屏（否则退出备选屏后这批输出会从主屏 scrollback 永久丢失），仅刷新详情视图。
+            with self._pending_lock:
+                self._emit_scheduled = False
+            self._invalidate()
+            return
         with self._pending_lock:
             text = "".join(self._pending)
             self._pending.clear()
@@ -638,11 +793,89 @@ class InputBar:
         if self._choice and not self._choice["future"].done():
             self._choice["future"].set_result(result)
 
+    def open_viewer(self, viewer) -> None:
+        """切入终端备选屏幕缓冲打开 Ctrl+O 全屏只读详情页（主屏 scrollback 零触碰）。"""
+        global _ATEXIT_ALT_REGISTERED
+        if self._viewer is not None:
+            return
+        self._flush_pending()
+        buf = self.session.default_buffer
+        self._viewer_draft = buf.document if buf.text else None
+        if buf.text:
+            buf.set_document(Document(""), bypass_readonly=True)
+        self._viewer_saved_min_rows = self._min_rows
+        self._min_rows = 0
+        app = self.session.app
+        if app.is_running and not app._running_in_terminal:
+            out = app.output
+            app.renderer.erase()
+            out.enter_alternate_screen()
+            out.flush()
+            app.renderer.reset()
+            self._alt_output = out
+            if out not in _ACTIVE_ALT_OUTPUTS:
+                _ACTIVE_ALT_OUTPUTS.append(out)
+            if not _ATEXIT_ALT_REGISTERED:
+                atexit.register(_restore_alt_screens_at_exit)
+                _ATEXIT_ALT_REGISTERED = True
+        self._viewer = viewer
+        self._invalidate()
+
+    def close_viewer(self) -> None:
+        """退出备选屏幕缓冲返回干净主界面，原样恢复输入草稿并冲刷期间暂存的主屏滚动区增量。"""
+        if self._viewer is None and self._alt_output is None:
+            return
+        app = self.session.app
+        out = self._alt_output
+        self._alt_output = None
+        if out is not None:
+            if out in _ACTIVE_ALT_OUTPUTS:
+                _ACTIVE_ALT_OUTPUTS.remove(out)
+            try:
+                if app.is_running and not app._running_in_terminal:
+                    app.renderer.erase()
+                out.quit_alternate_screen()
+                if not app.is_running and hasattr(out, "show_cursor"):
+                    out.show_cursor()
+                out.flush()
+                if app.is_running and not app._running_in_terminal:
+                    app.renderer.reset()
+            except Exception:
+                pass
+        self._viewer = None
+        self._min_rows = self._viewer_saved_min_rows
+        if self._viewer_draft is not None and app.is_running:
+            self.session.default_buffer.set_document(self._viewer_draft, bypass_readonly=True)
+            self._viewer_draft = None
+        self._emit()
+
+    def toggle_viewer(self, factory: Callable[[], object]) -> None:
+        if self._viewer is not None:
+            self.close_viewer()
+        else:
+            self.open_viewer(factory())
+
+    @property
+    def viewing(self) -> bool:
+        return self._viewer is not None
+
     @property
     def asking(self) -> bool:
-        return self._ask is not None or self._choice is not None or self._picker is not None
+        return (
+            self._ask is not None
+            or self._choice is not None
+            or self._picker is not None
+            or self._viewer is not None
+        )
 
     def _interrupt(self) -> None:
+        if self._viewer is not None:
+            if self._viewer.searching:
+                self._viewer.cancel_search()
+                self._invalidate()
+            else:
+                self.close_viewer()
+            return
         if self._picker:
             self._resolve_picker(None)
             return
@@ -659,15 +892,19 @@ class InputBar:
     async def run(self) -> None:
         """一直接收输入直到 stop() 或 EOF（Ctrl+D）。EOF 时往队列放 None，告诉调用方用户要退出。"""
         self._loop = asyncio.get_running_loop()
-        while not self._stopped:
-            try:
-                # 提交走 _accept、不结束应用，所以这里正常只在 stop() / Ctrl+D 时返回
-                await self.session.prompt_async()
-            except EOFError:
-                await self.submissions.put(None)
-                return
-            except KeyboardInterrupt:
-                continue                  # Ctrl+C 已由按键绑定处理（中断回合），这里不退出
+        try:
+            while not self._stopped:
+                try:
+                    # 提交走 _accept、不结束应用，所以这里正常只在 stop() / Ctrl+D 时返回
+                    await self.session.prompt_async()
+                except EOFError:
+                    await self.submissions.put(None)
+                    return
+                except KeyboardInterrupt:
+                    continue                  # Ctrl+C 已由按键绑定处理（中断回合），这里不退出
+        finally:
+            if self._viewer is not None or self._alt_output is not None:
+                self.close_viewer()
 
     def _accept(self, buff) -> bool:
         """回车提交：收下文字、清空缓冲区，应用不退出。
@@ -683,6 +920,8 @@ class InputBar:
         return False                           # False = 清空缓冲区
 
     def stop(self) -> None:
+        if self._viewer is not None:
+            self.close_viewer()
         self._stopped = True
         app = self.session.app
         if app.is_running:

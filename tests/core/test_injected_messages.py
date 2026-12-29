@@ -35,8 +35,8 @@ def _a(text, **kw):
 # ── 共享判断 ───────────────────────────────────────────────
 
 def test_tagged_message_is_injected_whatever_its_text():
-    assert is_injected(_u("随便什么话", _origin="goal"))
-    assert not is_real_user(_u("随便什么话", _origin="goal"))
+    assert is_injected(_u("随便什么话", _origin="plan"))
+    assert not is_real_user(_u("随便什么话", _origin="plan"))
     assert is_real_user(_u("帮我修个 bug"))
 
 
@@ -56,7 +56,7 @@ def test_injected_helper_builds_tagged_message():
     _u(TaskManager.format_notification(None, {"task_id": "t1", "result": "ok"})),
     _u(build_verify_prompt(["a.py"], "pytest")),
     _u([{"type": "text", "text": "[工具 read_file 返回的图片：a.png]"}, {"type": "image_url", "image_url": {"url": "x"}}]),
-    _a(SUMMARY_ACK), _a(ATTACHMENT_ACK), _a("好的，已了解。"), _a(RESUME_GAP_ACK), _a(DATE_ROLLOVER_ACK),
+    _a(SUMMARY_ACK), _a(ATTACHMENT_ACK), _a("好的，已了解。"), _a("好的，已停止。"), _a(RESUME_GAP_ACK), _a(DATE_ROLLOVER_ACK),
 ])
 def test_legacy_fallback_matches_real_constants(msg):
     assert is_injected(msg)
@@ -136,9 +136,9 @@ def test_turn_count_and_title_use_real_user_messages(tmp_path):
 async def test_harness_input_is_tagged_and_gets_no_memory_reminder():
     agent = _agent(_scripted_llm([_make_text_chunks(["好"])]))
     agent.memory_reminder = True
-    [e async for e in agent.run_stream("继续执行。", origin="goal")]
+    [e async for e in agent.run_stream("继续执行。", origin="plan")]
     msg = next(m for m in agent.messages if m["role"] == "user")
-    assert msg[ORIGIN_KEY] == "goal" and msg["content"] == "继续执行。"
+    assert msg[ORIGIN_KEY] == "plan" and msg["content"] == "继续执行。"
 
 
 @pytest.mark.asyncio
@@ -342,5 +342,6 @@ def test_abort_turn_tags_its_markers():
                       {"role": "assistant", "content": None,
                        "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "shell", "arguments": "{}"}}]}]
     agent.abort_turn()
-    assert agent.messages[-2]["role"] == "tool" and agent.messages[-2][ORIGIN_KEY] == "abort"
-    assert agent.messages[-1] == {"role": "user", "content": "[用户中断了本回合]", ORIGIN_KEY: "abort"}
+    assert agent.messages[-3]["role"] == "tool" and agent.messages[-3][ORIGIN_KEY] == "abort"
+    assert agent.messages[-2] == {"role": "user", "content": "[用户中断了本回合]", ORIGIN_KEY: "abort"}
+    assert agent.messages[-1] == {"role": "assistant", "content": "好的，已停止。", ORIGIN_KEY: "abort"}

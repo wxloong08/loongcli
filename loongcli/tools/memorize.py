@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from loongcli.tools.base import Tool
+from loongcli.memory.auto_extract import _NEGATIVE_CLAIM_RE
 from loongcli.memory.markdown_store import MarkdownMemoryStore, MEMORY_TYPES, is_unsafe_memory_name
 
 
@@ -71,6 +72,9 @@ class MemorizeTool(Tool):
                 return "错误：save 操作需要非空的 description 参数"
             if type not in MEMORY_TYPES:
                 return f"错误：无效的记忆类型 {type!r}，可选值：{' / '.join(MEMORY_TYPES)}"
+            # 与 auto_extract 闸 4 对齐：拦下「搜了没找到 → 不存在」式否定存在断言，防假阴性毒害后续会话
+            if type == "project" and _NEGATIVE_CLAIM_RE.search(f"{name} {description} {content}"):
+                return "错误：拒绝保存「未找到/不存在」式的否定存在断言——单次检索未命中不能证明事实不存在。"
             try:
                 saved_name = self.memory.save(
                     name=name, description=description.strip(),

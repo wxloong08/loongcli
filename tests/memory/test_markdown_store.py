@@ -451,3 +451,47 @@ def test_delete_and_load_block_path_traversal_without_touching_outside_or_same_n
     assert outside.exists() and outside.read_text(encoding="utf-8") == "OUTSIDE SECRET"
     internal = store.load("README")
     assert internal is not None and internal["content"] == "INTERNAL BODY"
+
+
+def test_atomic_writes_and_truncated_utf8_resilience(tmp_path: Path):
+    """原子写入不留 .tmp；极端断电留下的半截 UTF-8 字节在 get_index / load / list_all / save 更新中均不抛 UnicodeDecodeError。"""
+    store = MarkdownMemoryStore(base_dir=tmp_path)
+    store.save("atomic-note", "测试原子写", "project", "完整正文")
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+    # 注入末尾被截断的半截中文 UTF-8 字节（0xE4 0xB8 缺第 3 字节）
+    half_utf8 = ("---\nname: broken-utf8\ndescription: 半截记忆\ntype: project\n---\n\n正文开头").encode("utf-8") + b"\xe4\xb8"
+    (tmp_path / "broken-utf8.md").write_bytes(half_utf8)
+    (tmp_path / "MEMORY.md").write_bytes(b"# Memory Index\n\n- [broken](broken.md) \xe4\xb8")
+
+    assert "Memory Index" in store.get_index()
+    assert "Memory Index" in store.get_index(max_bytes=20)
+    loaded = store.load("broken-utf8")
+    assert loaded is not None and "正文开头" in loaded["content"]
+    names = {item["name"] for item in store.list_all()}
+    assert "broken-utf8" in names
+
+    # 覆盖更新已损坏文件也正常落盘恢复
+    store.save("broken-utf8", "修复后描述", "project", "修复后正文")
+    assert store.load("broken-utf8")["content"] == "修复后正文"
+
+
+def test_get_index_normalizes_external_crlf_without_leaking_cr_into_system_prompt(tmp_path: Path):
+    """外部同步脚本在 Windows 下写出的 CRLF MEMORY.md 经 get_index()（含截断分支）进入系统提示词时必须零 \\r。"""
+    from loongcli.core.git_context import GitContext
+    from loongcli.core.prompts import get_system_prompt
+
+    store = MarkdownMemoryStore(base_dir=tmp_path)
+    crlf_index = b"# Memory Index\r\n\r\n- [a](a.md) - item one\r\n- [b](b.md) - item two\r\n"
+    (tmp_path / "MEMORY.md").write_bytes(crlf_index)
+
+    idx_full = store.get_index()
+    assert "\r" not in idx_full and "- [a](a.md)" in idx_full
+
+    idx_trunc = store.get_index(max_bytes=45)
+    assert "\r" not in idx_trunc and "索引已截断" in idx_trunc
+
+    prompt = get_system_prompt(model="deepseek-flash", memory=store, git_ctx=GitContext(is_repo=False))
+    # 剥离可能带本地文件的项目指引段后，核心提示与记忆索引段必须零 \r
+    before_proj = prompt.split("# 项目指引\n", 1)[0]
+    assert "\r" not in before_proj

@@ -4,10 +4,12 @@ import base64
 import binascii
 import logging
 import os
+import re
 import sys
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
-from typing import Any
+from pathlib import Path
+from typing import Any, TextIO
 
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
@@ -71,6 +73,20 @@ def _stdio_env(cfg_env: dict | None) -> dict | None:
 
 # 每个 server 的 instructions 进系统提示的上限（字符）：说明是 server 自己写的，不设上限一个啰嗦的 server 就能撑大每轮前缀。
 _INSTRUCTIONS_MAX_CHARS = 2000
+_MAX_STDIO_ERRLOG_BYTES = 2 * 1024 * 1024
+
+
+def _open_stdio_errlog(stack: AsyncExitStack, server_name: str) -> TextIO:
+    """为 stdio MCP 子进程分配独立 stderr 日志句柄（交由 server 子栈托管关闭），防继承 TUI 控制台 stderr 打花界面。"""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", server_name)[:64] or "server"
+    log_dir = Path.home() / ".loongcli" / "logs"
+    log_path = log_dir / f"mcp-{safe}.err.log"
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        mode = "w" if (log_path.exists() and log_path.stat().st_size > _MAX_STDIO_ERRLOG_BYTES) else "a"
+        return stack.enter_context(open(log_path, mode, encoding="utf-8"))
+    except OSError:
+        return stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
 
 
 class MCPTool(Tool):
@@ -89,6 +105,15 @@ class MCPTool(Tool):
         self.name = f"{server_name}__{tool.name}"
         self.description = tool.description or ""
         self.parameters = tool.inputSchema if isinstance(tool.inputSchema, dict) else {}
+        annotations = getattr(tool, "annotations", None)
+        if isinstance(annotations, dict):
+            destructive = annotations.get("destructiveHint") is True
+            not_readonly = annotations.get("readOnlyHint") is False
+        else:
+            destructive = getattr(annotations, "destructiveHint", None) is True
+            not_readonly = getattr(annotations, "readOnlyHint", None) is False
+        self.annotations = annotations
+        self.is_read_only_incompatible = bool(destructive or not_readonly)
         self._session = session
         self._remote_name = tool.name
         self._reconnect = reconnect
@@ -187,13 +212,40 @@ class MCPTool(Tool):
         return f"MCP tool error ({self.name}): {detail} (retried {_MAX_RETRIES} times)"
 
 
+class _ServerSessionHandle:
+    """单个 MCP server 的专职后台 owner Task 控制器。
+
+    WHY：MCP Python SDK 的 transport 与 ClientSession 基于 AnyIO TaskGroup / CancelScope，
+    要求 __aenter__ 与 __aexit__ 必须在同一个 asyncio.Task 自身协程栈内进出（连嵌套 asyncio.wait_for
+    临时子 Task 都不行）。跨 Task 调用 stack.aclose() 会使 AnyIO 直接向当初进入该 scope 的存活宿主 Task
+    （如主循环 Task-Main）注入 cancel() 并抛 RuntimeError 跳过 uncancel()，在下一 await 点炸毁主进程。
+    """
+
+    def __init__(self, owner_task: asyncio.Task, stop_event: asyncio.Event):
+        self._owner_task = owner_task
+        self._stop_event = stop_event
+
+    async def aclose(self) -> None:
+        if self._owner_task.done():
+            return
+        self._stop_event.set()
+        try:
+            await asyncio.wait_for(asyncio.shield(self._owner_task), timeout=5.0)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            if not self._owner_task.done():
+                self._owner_task.cancel()
+                await asyncio.gather(self._owner_task, return_exceptions=True)
+        except Exception:
+            pass
+
+
 class MCPManager:
     """Manages connections to multiple MCP servers via stdio or streamable HTTP transport."""
 
     def __init__(self, servers: dict[str, dict[str, Any]] | None = None):
         self._server_configs = servers or {}
         self._exit_stack = AsyncExitStack()
-        self._server_stacks: dict[str, AsyncExitStack] = {}
+        self._server_stacks: dict[str, _ServerSessionHandle] = {}
         self._reconnect_locks: dict[str, asyncio.Lock] = {}
         self._sessions: dict[str, ClientSession] = {}
         self._tools: list[MCPTool] = []
@@ -215,32 +267,37 @@ class MCPManager:
 
         return list(self._tools)
 
-    async def _open_session(self, name: str, cfg: dict) -> tuple[AsyncExitStack, ClientSession, Any] | None:
-        """为单个 server 建立独立子 ExitStack 与已握手的 ClientSession；握手失败立即关闭子栈防资源泄漏。"""
+    async def _open_session(self, name: str, cfg: dict) -> tuple[_ServerSessionHandle, ClientSession, Any] | None:
+        """为单个 server 启动独立专职 owner Task 建立并持有 ClientSession；握手失败由同一 owner Task 关闭子栈防资源泄漏。"""
         url = cfg.get("url", "")
         command = cfg.get("command", "")
-        connect_timeout = cfg.get("timeout", _DEFAULT_CONNECT_TIMEOUT)
-
-        if url:
-            transport = streamablehttp_client(
-                url=url,
-                headers=cfg.get("headers"),
-                timeout=connect_timeout,
-            )
-        elif command:
-            params = StdioServerParameters(
-                command=command,
-                args=cfg.get("args", []),
-                env=_stdio_env(cfg.get("env")),
-            )
-            transport = stdio_client(params)
-        else:
+        if not url and not command:
             logger.warning("MCP server '%s' has no command or url, skipping", name)
             return None
 
-        stack = AsyncExitStack()
-        try:
-            async def _handshake():
+        connect_timeout = cfg.get("timeout", _DEFAULT_CONNECT_TIMEOUT)
+        loop = asyncio.get_running_loop()
+        ready_fut: asyncio.Future[tuple[ClientSession, Any]] = loop.create_future()
+        stop_event = asyncio.Event()
+
+        async def _owner_loop() -> None:
+            stack = AsyncExitStack()
+            try:
+                if url:
+                    transport = streamablehttp_client(
+                        url=url,
+                        headers=cfg.get("headers"),
+                        timeout=connect_timeout,
+                    )
+                else:
+                    params = StdioServerParameters(
+                        command=command,
+                        args=cfg.get("args", []),
+                        env=_stdio_env(cfg.get("env")),
+                    )
+                    errlog = _open_stdio_errlog(stack, name)
+                    transport = stdio_client(params, errlog=errlog)
+
                 streams = await stack.enter_async_context(transport)
                 # stdio_client yields (read, write); streamablehttp_client yields (read, write, get_session_id)
                 read_stream, write_stream = streams[0], streams[1]
@@ -248,15 +305,33 @@ class MCPManager:
                     ClientSession(read_stream, write_stream)
                 )
                 init_result = await session.initialize()
-                return session, init_result
+                if not ready_fut.done():
+                    ready_fut.set_result((session, init_result))
+                if not stop_event.is_set():
+                    await stop_event.wait()
+            except BaseException as exc:
+                if not ready_fut.done():
+                    ready_fut.set_exception(exc)
+            finally:
+                try:
+                    await stack.aclose()
+                except BaseException:
+                    pass
 
-            session, init_result = await asyncio.wait_for(_handshake(), timeout=connect_timeout)
-            return stack, session, init_result
+        owner_task = asyncio.create_task(_owner_loop(), name=f"mcp-owner-{name}")
+        handle = _ServerSessionHandle(owner_task, stop_event)
+        try:
+            session, init_result = await asyncio.wait_for(
+                asyncio.shield(ready_fut), timeout=connect_timeout,
+            )
+            return handle, session, init_result
         except BaseException:
-            try:
-                await stack.aclose()
-            except Exception:
-                pass
+            stop_event.set()
+            if not ready_fut.done() and not owner_task.done():
+                owner_task.cancel()
+            await asyncio.gather(owner_task, return_exceptions=True)
+            if ready_fut.done() and not ready_fut.cancelled():
+                ready_fut.exception()
             raise
 
     async def _connect_server(self, name: str, cfg: dict):

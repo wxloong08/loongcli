@@ -320,6 +320,9 @@ def test_app_js_tool_badge_reports_exit_plan_mode_errors():
         "  err: toolBadge('exit_plan_mode', '错误：当前不在规划模式中。', true),"
         "  exec_err: toolBadge('write_file', '⚠ 工具执行失败: disk full', true),"
         "  warn: toolBadge('exit_plan_mode', '⚠ 操作被禁止', true),"
+        "  cancel_plan: toolBadge('exit_plan_mode', '⚠ 用户取消了计划（草稿已标记为 abandoned），已退出规划模式。', true),"
+        "  url_fail: toolBadge('searxng__url_read', 'Failed to read URL: timeout', true),"
+        "  shell_benign_fail_word: toolBadge('shell', 'Failed to hit optional cache, fallback ok', true),"
         "  ok: toolBadge('exit_plan_mode', '计划已批准。', true),"
         "  pending: toolBadge('exit_plan_mode', '', false),"
         "}));"
@@ -329,5 +332,208 @@ def test_app_js_tool_badge_reports_exit_plan_mode_errors():
     assert res["err"] == ["error", "出错"]
     assert res["exec_err"] == ["error", "出错"]
     assert res["warn"] == ["warn", "被拦下"]
+    assert res["cancel_plan"] == ["warn", "提示"]
+    assert res["url_fail"] == ["error", "出错"]
+    assert res["shell_benign_fail_word"] is None
     assert res["ok"] == ["approve", "计划审批"]
     assert res["pending"] == ["approve", "计划审批"]
+
+
+def test_scan_sensitive_and_prepare_session_cover_reasoning():
+    """第 4 项：_reasoning 随离线回放保留，且导出前敏感串扫描必须覆盖思考过程。"""
+    data = {
+        "meta": {"session_id": "abc", "title": "排查"},
+        "messages": [
+            {"role": "user", "content": "查一下"},
+            {"role": "assistant", "content": "已完成", "_reasoning": "我先检查跳板 64.49.28.77 上的日志"},
+        ],
+        "archived_segments": [{
+            "archived_at": "2026-12-26T00:00:00Z",
+            "reason": "auto-compact",
+            "message_count": 1,
+            "messages": [
+                {"role": "assistant", "content": None, "_reasoning": "读取 C:\\Users\\wu\\secret.txt"},
+            ],
+        }],
+    }
+    prepared = replay.prepare_session(data)
+    assert prepared["messages"][1]["_reasoning"] == "我先检查跳板 64.49.28.77 上的日志"
+    assert prepared["archived_segments"][0]["messages"][0]["_reasoning"] == "读取 C:\\Users\\wu\\secret.txt"
+
+    findings = replay.scan_sensitive(prepared)
+    assert any(f.kind == "IP" and f.text == "64.49.28.77" and "思考过程" in f.where for f in findings)
+    assert any(f.kind == "路径" and "思考过程" in f.where for f in findings)
+
+
+def test_app_js_reasoning_details_and_delegate_interrupt_badges():
+    """第 4 & 7 项：app.js 渲染默认折叠的思考过程块，并对中断占位及 delegate/batch_delegate 失败超时标出一致徽章。"""
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from loongcli.core.subproc import isolated_console_kwargs
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+    app_js = Path(replay.__file__).resolve().parent / "static" / "app.js"
+    script = (
+        "const fs = require('fs');"
+        f"const src = fs.readFileSync({json.dumps(str(app_js))}, 'utf8');"
+        "const escM = src.match(/function esc\\(s\\)[\\s\\S]*?\\n\\}/);"
+        "const badgeM = src.match(/const BLOCK_REASONS = [\\s\\S]*?\\nfunction renderReasoningBlock[\\s\\S]*?\\n\\}/);"
+        "eval(escM[0] + '\\n' + badgeM[0]);"
+        "console.log(JSON.stringify({"
+        "  abort: toolBadge('shell', '[用户中断，该调用未执行完成]', true),"
+        "  crash: toolBadge('shell', '[上次会话异常中断，该工具调用未完成]', true),"
+        "  del_fail: toolBadge('delegate', '{\"status\": \"failed\", \"task_id\": \"t1\", \"result\": \"err\"}', true),"
+        "  del_to: toolBadge('delegate', '{\"status\": \"timeout\", \"task_id\": \"t1\", \"message\": \"timeout\"}', true),"
+        "  del_ok: toolBadge('delegate', '{\"status\": \"completed\", \"task_id\": \"t1\", \"result\": \"ok\"}', true),"
+        "  batch_fail: toolBadge('batch_delegate', '{\"completed\": 0, \"timed_out\": 0, \"failed\": 2}', true),"
+        "  batch_to: toolBadge('batch_delegate', '{\"completed\": 0, \"timed_out\": 2, \"failed\": 0}', true),"
+        "  batch_partial: toolBadge('batch_delegate', '{\"completed\": 1, \"timed_out\": 0, \"failed\": 1}', true),"
+        "  reasoning_html: renderReasoningBlock('先看报错<script>alert(1)</script>再定位根因'),"
+        "}));"
+    )
+    proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True, **isolated_console_kwargs())
+    res = json.loads(proc.stdout)
+    assert res["abort"] == ["warn", "已中断"]
+    assert res["crash"] == ["warn", "已中断"]
+    assert res["del_fail"] == ["error", "失败"]
+    assert res["del_to"] == ["error", "已超时"]
+    assert res["del_ok"] is None
+    assert res["batch_fail"] == ["error", "失败"]
+    assert res["batch_to"] == ["error", "已超时"]
+    assert res["batch_partial"] is None
+    html = res["reasoning_html"]
+    assert '<details class="tool-block reasoning-block">' in html
+    assert " open" not in html.split(">", 1)[0]
+    assert "思考过程（" in html and "字）" in html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+
+
+def test_prepare_session_redacts_multimodal_images_and_scan_detects_raw_images(session_file, tmp_path):
+    """2026-12-28 批次 3 第 12 项：prepare_session 默认把 user/tool 多模态消息里的 image_url 脱敏为 [图片已省略]，
+    防 loongimg:// 死链与截图 base64 外泄；未经脱敏的数据直调 scan_sensitive 可检出图片块，CLI 导出提示脱敏数量。"""
+    raw_msgs = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "看这张报错截图"},
+                {"type": "image_url", "image_url": {"url": "loongimg://deadbeef12345678.png"}},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": '{"path":"shot.png"}'}}],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": [
+                {"type": "text", "text": "[工具 read_file 返回的图片]"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,SECRET_BASE64_PAYLOAD"}},
+            ],
+        },
+    ]
+    raw_data = _session(*raw_msgs)
+
+    # 未脱敏直扫：能报出 2 处图片块
+    raw_findings = [f for f in replay.scan_sensitive(raw_data) if f.kind == "图片"]
+    assert len(raw_findings) == 2
+
+    # prepare_session 默认脱敏后：零 image_url、零死链、零 base64 泄漏
+    prepared = replay.prepare_session(raw_data)
+    serialized = json.dumps(prepared, ensure_ascii=False)
+    assert "loongimg://" not in serialized
+    assert "SECRET_BASE64_PAYLOAD" not in serialized
+    assert "[图片已省略]" in serialized
+    assert replay.scan_sensitive(prepared) == []
+
+    # CLI 导出输出清晰提示脱敏数量
+    f = session_file(*raw_msgs)
+    out = io.StringIO()
+    rc = replay.run_export_replay([str(f), "-o", str(tmp_path / "out_img")], stdin=_Stdin(), out=out)
+    assert rc == 0
+    assert "2 处图片块" in out.getvalue()
+    exported_js = (tmp_path / "out_img" / "replay-data.js").read_text(encoding="utf-8")
+    assert "loongimg://" not in exported_js and "SECRET_BASE64_PAYLOAD" not in exported_js
+
+
+def test_app_js_batch4_truncated_json_badges_block_reasons_and_multimodal_tool_result():
+    """2026-12-28 批次 4 第 13 & 14 项：Node 实跑 app.js 验证 60K 截断 JSON 回退、task_status/wait_tasks、
+    新增 BLOCK_REASONS / 硬错误前缀归类，以及 renderToolBlock 对多模态数组使用 contentText 可读渲染。"""
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from loongcli.core.subproc import isolated_console_kwargs
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+    app_js = Path(replay.__file__).resolve().parent / "static" / "app.js"
+    script = (
+        "const fs = require('fs');"
+        f"const src = fs.readFileSync({json.dumps(str(app_js))}, 'utf8');"
+        "const escM = src.match(/function esc\\(s\\)[\\s\\S]*?\\n\\}/);"
+        "const badgeM = src.match(/const BLOCK_REASONS = [\\s\\S]*?\\nfunction renderToolBlock[\\s\\S]*?\\n\\}/);"
+        "const ctM = src.match(/function contentText\\(content\\)[\\s\\S]*?\\n\\}/);"
+        "eval(escM[0] + '\\n' + ctM[0] + '\\n' + badgeM[0]);"
+        "const truncBatchFail = '{\\n  \"warning\": \"2/2 失败\",\\n  \"completed\": 0,\\n  \"timed_out\": 0,\\n  \"failed\": 2,\\n  \"results\": [{\"half';\n"
+        "const truncBatchTo = '{\\n  \"warning\": \"2/2 超时\",\\n  \"completed\": 0,\\n  \"timed_out\": 2,\\n  \"failed\": 0,\\n  \"results\": [{\"half';\n"
+        "const truncBatchPartial = '{\\n  \"warning\": \"1/2 失败\",\\n  \"completed\": 1,\\n  \"timed_out\": 0,\\n  \"failed\": 1,\\n  \"results\": [{\"status\":\"failed\",\"half';\n"
+        "const truncTaskStatus = '{\\n  \"task_id\": \"t1\",\\n  \"status\": \"failed\",\\n  \"prompt\": \"p\",\\n  \"result\": \"half';\n"
+        "const waitFail = JSON.stringify({results: [{task_id: 'a', status: 'failed'}, {task_id: 'b', status: 'not_found'}], timed_out: []});\n"
+        "const waitTo = JSON.stringify({results: [{task_id: 'a', status: 'running (timeout)'}], timed_out: ['a']});\n"
+        "const waitPartial = JSON.stringify({results: [{task_id: 'a', status: 'completed'}, {task_id: 'b', status: 'failed'}], timed_out: []});\n"
+        "const mmHtml = renderToolBlock({function: {name: 'read_file', arguments: '{\"path\":\"a.png\"}'}}, "
+        "{content: [{type: 'text', text: '截图说明'}, {type: 'image_url', image_url: {url: 'loongimg://abc.png'}}]});\n"
+        "console.log(JSON.stringify({"
+        "  trunc_bf: toolBadge('batch_delegate', truncBatchFail, true),"
+        "  trunc_bt: toolBadge('batch_delegate', truncBatchTo, true),"
+        "  trunc_bp: toolBadge('batch_delegate', truncBatchPartial, true),"
+        "  trunc_ts: toolBadge('task_status', truncTaskStatus, true),"
+        "  wt_fail: toolBadge('wait_tasks', waitFail, true),"
+        "  wt_to: toolBadge('wait_tasks', waitTo, true),"
+        "  wt_partial: toolBadge('wait_tasks', waitPartial, true),"
+        "  plan_block: toolBadge('write_file', '⚠ 规划模式下工具 write_file 不可用', true),"
+        "  limit_block: toolBadge('shell', '⚠ 已达本次任务工具调用上限（200次）', true),"
+        "  cmd_timeout: toolBadge('shell', '⚠ 命令超时（120秒）', true),"
+        "  bad_json: toolBadge('shell', '⚠ 工具参数不是合法 JSON，无法解析', true),"
+        "  loop_err: toolBadge('shell', '⚠ 检测到循环：shell 已用相同参数连续调用 3 次。', true),"
+        "  mm_html: mmHtml,"
+        "}));"
+    )
+    proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True, **isolated_console_kwargs())
+    res = json.loads(proc.stdout)
+    assert res["trunc_bf"] == ["error", "失败"]
+    assert res["trunc_bt"] == ["error", "已超时"]
+    assert res["trunc_bp"] is None
+    assert res["trunc_ts"] == ["error", "失败"]
+    assert res["wt_fail"] == ["error", "失败"]
+    assert res["wt_to"] == ["error", "已超时"]
+    assert res["wt_partial"] is None
+    assert res["plan_block"] == ["warn", "被拦下"]
+    assert res["limit_block"] == ["warn", "被拦下"]
+    assert res["cmd_timeout"] == ["error", "出错"]
+    assert res["bad_json"] == ["error", "出错"]
+    assert res["loop_err"] == ["error", "出错"]
+    assert "截图说明\n[图片]" in res["mm_html"]
+    assert "image_url" not in res["mm_html"]
+
+
+def test_scan_sensitive_ignores_json_escaped_python_decorators_and_trims_newline_escape():
+    """46853f65f07a 真机回归：JSON 参数里的 `\\n@pytest.mark.parametrize` 不误报为邮箱，`\\nalice@example.com` 不误吞前缀 n。"""
+    data = _session({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "c1",
+            "function": {
+                "name": "write_file",
+                "arguments": '{"path":"t.py","content":"import pytest\\n@pytest.mark.parametrize(\'x\', [1])\\ndef test_x(x): pass\\n# mail:\\nalice@example.com"}',
+            },
+        }],
+    })
+    emails = [f.text for f in replay.scan_sensitive(data) if f.kind == "邮箱"]
+    assert emails == ["alice@example.com"]

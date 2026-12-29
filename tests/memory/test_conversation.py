@@ -159,20 +159,19 @@ def test_posix_sessions_dir_stays_under_projects_root(monkeypatch, tmp_path):
     assert d == tmp_path / "projects" / "app" / "sessions"
 
 
-def test_update_meta_writes_immediately_and_survives_resume(tmp_path):
-    """update_meta 立刻落盘（/goal 暂停后可能直接退出、不再 save），resume 后 meta 里还在（todo 26.4 候选 8）。"""
+def test_resume_ignores_legacy_goal_meta(tmp_path):
+    """旧会话文件里遗留的 meta.goal 字段读取时应平滑忽略、不崩溃。"""
+    import json
     from loongcli.memory.conversation import ConversationStore
     store = ConversationStore(base_dir=tmp_path)
-    store.update_meta(goal={"plan_id": "p1"})          # 会话文件还不存在：只改内存
-    assert not store.session_path.exists()
-    store.save([{"role": "user", "content": "hi"}])
-    store.update_meta(goal={"plan_id": "p1", "status": "paused"})
+    store.save([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}])
+    data = json.loads(store.session_path.read_text(encoding="utf-8"))
+    data["meta"]["goal"] = {"plan_id": "p1", "description": "legacy", "status": "paused"}
+    store.session_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
     other = ConversationStore(base_dir=tmp_path)
-    other.resume(store.session_id)
-    assert other.meta["goal"] == {"plan_id": "p1", "status": "paused"}
-    store.update_meta(goal=None)
-    other.resume(store.session_id)
-    assert other.meta["goal"] is None
+    msgs = other.resume(store.session_id)
+    assert len(msgs) == 2 and msgs[0]["content"] == "hi"
 
 
 def test_title_has_no_memory_reminder(tmp_path):
@@ -191,3 +190,107 @@ def test_title_has_no_memory_reminder(tmp_path):
     assert [s["title"] for s in list_project_sessions("proj", projects_root=tmp_path)] == ["1+1 等于几？只回答数字。"]  # web
     from loongcli.memory.conversation import load_session
     assert load_session("proj", store.session_id, projects_root=tmp_path)["meta"]["title"] == "1+1 等于几？只回答数字。"  # web 详情
+
+
+def test_repair_dangling_tool_calls_and_resume_self_heals(tmp_path):
+    """强关窗口导致未闭合 tool_calls 或孤儿 tool 消息落盘时，resume() 读时自愈补齐占位并剔除孤儿，防止 HTTP 400。"""
+    import json
+    from loongcli.memory.conversation import ConversationStore, repair_dangling_tool_calls
+
+    broken = [
+        {"role": "system", "content": "sys"},
+        {"role": "tool", "tool_call_id": "orphan_head", "content": "bad"},
+        {"role": "user", "content": "跑两个工具"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "tc_ok", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                {"id": "tc_missing", "type": "function", "function": {"name": "shell", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "tc_ok", "content": "file ok"},
+        {"role": "tool", "tool_call_id": "orphan_mid", "content": "stray"},
+        {"role": "user", "content": "下一句"},
+        {"role": "tool", "tool_call_id": "orphan_tail", "content": "stray2"},
+    ]
+
+    fixed = repair_dangling_tool_calls(broken)
+    roles_and_ids = [(m["role"], m.get("tool_call_id"), m.get("_origin")) for m in fixed]
+    assert roles_and_ids == [
+        ("system", None, None),
+        ("user", None, None),
+        ("assistant", None, None),
+        ("tool", "tc_ok", None),
+        ("tool", "tc_missing", "abort"),
+        ("user", None, None),
+    ]
+    patched = next(m for m in fixed if m.get("tool_call_id") == "tc_missing")
+    assert patched["content"] == "[上次会话异常中断，该工具调用未完成]"
+
+    # 验证 resume() 在 raw messages 与未过期 compact_messages 两条路径均过一遍自愈
+    store = ConversationStore(base_dir=tmp_path / "sessions")
+    store.save(broken)
+    resumed_raw = ConversationStore(base_dir=tmp_path / "sessions").resume(store.session_id)
+    assert [m.get("tool_call_id") for m in resumed_raw if m["role"] == "tool"] == ["tc_ok", "tc_missing"]
+
+    store.save_compact(broken)
+    resumed_compact = ConversationStore(base_dir=tmp_path / "sessions").resume(store.session_id)
+    assert [m.get("tool_call_id") for m in resumed_compact if m["role"] == "tool"] == ["tc_ok", "tc_missing"]
+    assert json.loads(json.dumps(resumed_compact))
+
+
+def test_repair_strips_idless_tool_calls_and_tolerates_half_utf8_and_stale_running(tmp_path):
+    """畸形无 id tool_calls 清洗、半截多字节 UTF-8 读取容错、save_compact 损坏容错与恢复附件 RUNNING 降级。"""
+    from loongcli.core.attachments import ATTACHMENT_MARKER
+    from loongcli.memory.conversation import ConversationStore, repair_dangling_tool_calls
+
+    malformed = [
+        {"role": "user", "content": f"{ATTACHMENT_MARKER}\n\n## 子任务状态\n- [运行中] sub999: 后台跑着时被强杀"},
+        # 空壳无 id tool_calls 且无正文 → 整条剔除
+        {"role": "assistant", "content": None, "tool_calls": [{"type": "function", "function": {"name": "x"}}]},
+        # 既有无 id 畸形项、又有合法未闭合项 → 剔除无 id 项并为合法项补占位
+        {"role": "assistant", "content": "说明", "tool_calls": [
+            {"id": "", "type": "function", "function": {"name": "bad", "arguments": "{}"}},
+            {"id": "tc_good", "type": "function", "function": {"name": "shell", "arguments": "{}"}},
+        ]},
+    ]
+    healed = repair_dangling_tool_calls(malformed)
+    assistant_msgs = [m for m in healed if m["role"] == "assistant"]
+    assert len(assistant_msgs) == 1
+    assert [tc["id"] for tc in assistant_msgs[0]["tool_calls"]] == ["tc_good"]
+    assert [m["tool_call_id"] for m in healed if m["role"] == "tool"] == ["tc_good"]
+
+    sessions_dir = tmp_path / "sessions"
+    store = ConversationStore(base_dir=sessions_dir)
+    store.save(malformed)
+    resumed = ConversationStore(base_dir=sessions_dir).resume(store.session_id)
+    assert "[已中断（上次会话已结束）] sub999:" in resumed[0]["content"]
+    assert "[运行中]" not in resumed[0]["content"]
+
+    # 模拟强杀留下半截多字节 UTF-8（非法尾部字节 \xe4\xb8）：load / list_sessions / save_compact 均不得抛 UnicodeDecodeError
+    corrupt_path = sessions_dir / "badutf812345.json"
+    corrupt_path.write_bytes(b'{"meta": {"session_id": "badutf812345", "title": "\xe4\xb8')
+    bad_store = ConversationStore(base_dir=sessions_dir, session_id="badutf812345")
+    assert bad_store.load("badutf812345") is None
+    bad_store.save_compact([{"role": "user", "content": "x"}])  # 优雅空退不抛异常
+    listed_ids = [s["session_id"] for s in store.list_sessions()]
+    assert store.session_id in listed_ids and "badutf812345" not in listed_ids
+
+
+def test_repair_dangling_tool_calls_merges_consecutive_users_after_dropping_empty_assistant():
+    """删掉无有效 tool_calls 且无正文的空壳 assistant 后，原本前后的两条 user 必须合并，杜绝 resume 后连续 user 400。"""
+    from loongcli.core.messages import is_real_user
+    from loongcli.memory.conversation import repair_dangling_tool_calls
+
+    broken = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "第一句真实提问"},
+        {"role": "assistant", "content": None, "tool_calls": [{"type": "function", "function": {"name": "bad"}}]},
+        {"role": "user", "content": "[上次通知]", "_origin": "notify"},
+        {"role": "assistant", "content": "正常回复"},
+    ]
+    healed = repair_dangling_tool_calls(broken)
+    assert [m["role"] for m in healed] == ["system", "user", "assistant"]
+    assert "第一句真实提问" in healed[1]["content"] and "[上次通知]" in healed[1]["content"]
+    assert is_real_user(healed[1]) is True

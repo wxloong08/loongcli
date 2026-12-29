@@ -1,6 +1,7 @@
 from __future__ import annotations
 import json
 import logging
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -106,7 +107,10 @@ def plan_status(plan_store) -> str:
     return f"## 计划进度\n{text}"
 
 
-def task_status(task_manager) -> str:
+_RUNNING_TASK_LINE_RE = re.compile(r"^(\s*-\s*)\[运行中\](\s+[A-Za-z0-9_-]+\s*:)", re.MULTILINE)
+
+
+def task_status(task_manager, *, allow_running: bool = True) -> str:
     if not task_manager:
         return ""
     from loongcli.core.task import TaskStatus
@@ -115,13 +119,61 @@ def task_status(task_manager) -> str:
     if not running and not completed_recent:
         return ""
     lines = ["## 子任务状态"]
+    running_badge = "[运行中]" if allow_running else "[已中断（上次会话已结束）]"
     for t in running:
-        lines.append(f"- [运行中] {t.id}: {t.prompt[:80]}")
+        lines.append(f"- {running_badge} {t.id}: {t.prompt[:80]}")
     for t in completed_recent:
         result_text = t.result or ""
         result_preview = result_text[:120] + "..." if len(result_text) > 120 else result_text
         lines.append(f"- [已完成] {t.id}: {result_preview}")
     return "\n".join(lines)
+
+
+def format_interrupted_tasks(active_tasks: list[dict] | None) -> str:
+    """将退出胶囊里遗留的未完成任务列表渲染为已中断状态（跨进程恢复时使用）。"""
+    if not active_tasks:
+        return ""
+    lines = ["## 子任务状态"]
+    for item in active_tasks:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        lines.append(f"- [已中断（上次会话已结束）] {item['id']}: {str(item.get('prompt') or '')[:80]}")
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def downgrade_stale_running_tasks(
+    messages: list[dict],
+    active_task_ids: set[str] | None = None,
+) -> list[dict]:
+    """跨会话恢复或 Web UI 读取时，将恢复附件里非当前活跃内存的『[运行中]』自动降级为已中断。"""
+    if not messages:
+        return []
+    live_ids = active_task_ids or set()
+
+    def _replace_match(m: re.Match) -> str:
+        prefix, id_part = m.group(1), m.group(2)
+        tid = id_part.split(":", 1)[0].strip()
+        if tid in live_ids:
+            return m.group(0)
+        return f"{prefix}[已中断（上次会话已结束）]{id_part}"
+
+    out: list[dict] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if (
+            msg.get("role") == "user"
+            and isinstance(content, str)
+            and ATTACHMENT_MARKER in content
+            and "[运行中]" in content
+        ):
+            new_content = _RUNNING_TASK_LINE_RE.sub(_replace_match, content)
+            if new_content != content:
+                out.append({**msg, "content": new_content})
+                continue
+        out.append(msg)
+    return out
 
 
 def build_attachments(
@@ -131,6 +183,7 @@ def build_attachments(
     skill_registry=None,
     active_skill: str | None = None,
     file_budget: int | None = None,
+    allow_running_tasks: bool = True,
 ) -> list[dict]:
     sections: list[str] = []
 
@@ -147,7 +200,7 @@ def build_attachments(
     if plan_section:
         sections.append(plan_section)
 
-    task_section = task_status(task_manager)
+    task_section = task_status(task_manager, allow_running=allow_running_tasks)
     if task_section:
         sections.append(task_section)
 

@@ -422,6 +422,13 @@ class TestExtractSummary:
         raw = "<analysis>thinking...</analysis>\nthe actual summary"
         assert _extract_summary(raw) == "the actual summary"
 
+    def test_unclosed_summary_and_orphan_closing_analysis_cleaned(self):
+        """5374aa428535 真机回归：推理模型在 reasoning_content 里写 <analysis>、正文以 `。\\n</analysis>\\n<summary>` 起头且漏闭合 `</summary>` 时，不残留孤立标签。"""
+        raw = "。\n</analysis>\n\n<summary>\n1. **主要意图**\n真实摘要正文"
+        assert _extract_summary(raw) == "1. **主要意图**\n真实摘要正文"
+        raw_no_summary_tag = "前半截思考残片\n</analysis>\n纯文本摘要"
+        assert _extract_summary(raw_no_summary_tag) == "纯文本摘要"
+
 
 # --- Heavy tool result scenario ---
 
@@ -576,6 +583,10 @@ class TestCompactInstruction:
     def test_ends_with_no_tool_warning(self):
         assert "不要调用任何工具" in COMPACT_INSTRUCTION.split("\n")[-1]
 
+    def test_explicitly_excludes_internal_instruction_from_user_messages(self):
+        assert "不属于用户的请求" in COMPACT_INSTRUCTION
+        assert "不要收录本条系统总结指令" in COMPACT_INSTRUCTION
+
 
 # --- Compact Boundary ---
 
@@ -649,7 +660,7 @@ async def test_empty_summary_aborts_compact():
         await compactor.compact(msgs, mode="auto")
 
 
-# --- 单个长回合（goal 一次执行迭代）：2026-11-19 p4-1 上下文 236K、57 次超阈值、0 次压缩 ---
+# --- 单个长回合：2026-11-19 p4-1 上下文 236K、57 次超阈值、0 次压缩 ---
 
 def _long_single_turn(n_calls=50, result_size=2000, end_with_tool=True):
     msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "实施 P4：协调器与离线失败路径"}]
@@ -777,3 +788,183 @@ async def test_compact_recycles_excess_images_in_kept_region():
 
     result = await Compactor(llm=_mock_llm(), threshold=100).compact(msgs)
     assert count_images(result) == KEEP_RECENT_IMAGES
+
+
+@pytest.mark.asyncio
+async def test_compact_strips_plan_and_memory_reminders_from_pinned_user_and_summary_input():
+    """规划期发起、获批后长回合中途压缩：回钉任务原文与传给 _summarize 的副本均剥离 <system-reminder> 与记忆尾注，
+    防止压缩后状态穿越回只读规划模式，且不原地修改原始 messages。"""
+    from loongcli.core.messages import MEMORY_REMINDER, PLAN_MODE_REMINDER, is_real_user
+
+    captured_summary_inputs: list[list[dict]] = []
+
+    async def capture_stream(**kwargs):
+        captured_summary_inputs.append(kwargs["messages"])
+        chunk = MagicMock()
+        chunk.choices = [MagicMock()]
+        chunk.choices[0].delta.content = (
+            "<summary>用户要求重构认证模块并补齐单测；规划阶段已完成代码调研、方案确认并获批退出规划模式，"
+            "当前正在执行第 3 步代码修改与回归验证，尚未出现任何错误或阻塞项。</summary>"
+        )
+        chunk.choices[0].delta.tool_calls = None
+        chunk.choices[0].finish_reason = "stop"
+        chunk.usage = None
+        yield chunk
+
+    llm = MagicMock()
+    llm.model = "deepseek-flash"
+    llm.chat_stream = capture_stream
+
+    raw_task = "帮我重构 auth 模块并补齐单测"
+    first_user_with_reminders = raw_task + MEMORY_REMINDER + PLAN_MODE_REMINDER
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": first_user_with_reminders}]
+    for i in range(15):
+        msgs.append({
+            "role": "assistant",
+            "content": f"步骤 {i}",
+            "tool_calls": [{"id": f"tc{i}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+        })
+        msgs.append({"role": "tool", "tool_call_id": f"tc{i}", "content": f"res-{i}"})
+
+    result = await Compactor(llm=llm, threshold=100).compact(msgs)
+    _assert_valid_order(result)
+
+    # 1. 原 messages[1] 未被原地篡改（归档保真）
+    assert PLAN_MODE_REMINDER in msgs[1]["content"]
+
+    # 2. 压缩后顶部回钉的真实用户消息已彻底剥离规划只读提醒与记忆尾注
+    pinned_users = [m for m in result if is_real_user(m)]
+    assert len(pinned_users) == 1
+    assert pinned_users[0]["content"] == raw_task
+    assert "<system-reminder>" not in pinned_users[0]["content"]
+
+    # 3. 喂给摘要模型的历史副本中，真实用户消息同样不带瞬态提醒
+    assert captured_summary_inputs
+    sent_user = next(m for m in captured_summary_inputs[0] if m.get("role") == "user" and raw_task in str(m.get("content")))
+    assert sent_user["content"] == raw_task
+    assert "<system-reminder>" not in sent_user["content"]
+
+
+def test_fix_role_alternation_preserves_and_merges_reasoning():
+    """第 4 项：相邻 assistant 合并时保留/拼接 _reasoning，且真实回复合并 ACK 后不继承 _origin。"""
+    from loongcli.core.compact import _fix_role_alternation
+    from loongcli.core.messages import injected
+
+    prefix = [
+        {"role": "system", "content": "sys"},
+        injected("assistant", "好的，已了解。", "compact"),
+    ]
+    kept = [
+        {"role": "assistant", "content": "正文一", "_reasoning": "思考一"},
+        {"role": "assistant", "content": "正文二", "_reasoning": "思考二"},
+    ]
+    merged = _fix_role_alternation(prefix, kept)
+    asst = merged[-1]
+    assert asst["role"] == "assistant"
+    assert asst["_reasoning"] == "思考一\n\n思考二"
+    assert "_origin" not in asst
+
+
+# ── 2026-12-28 跨层审计批次 2：_estimate_tokens 计入 tool_calls 参数 & <=20 轮重度工具会话按 token 预算裁剪 ──
+
+
+def test_estimate_tokens_counts_large_tool_call_arguments():
+    from loongcli.core.compact import _estimate_tokens
+
+    big_arg = '{"path": "out.py", "content": "' + ("a" * 200_000) + '"}'
+    msgs = [
+        {"role": "user", "content": "写大文件"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "write_file", "arguments": big_arg}}],
+        },
+    ]
+    est = _estimate_tokens(msgs)
+    assert est >= 100_000, f"200KB tool_calls 参数不应被估为 0 token，实际 {est}"
+
+
+@pytest.mark.asyncio
+async def test_summarize_snips_by_token_budget_for_single_long_turn_under_20_turns():
+    """<= 20 轮（甚至单轮多步重度工具调用）超出模型窗口预算时，_summarize 必须按段裁剪至 budget 以下，而非 0 裁剪超窗 400。"""
+    from loongcli.core.compact import _estimate_tokens, model_context_window, SUMMARY_TOKEN_RESERVE
+
+    captured: list[list[dict]] = []
+
+    async def capture_stream(**kwargs):
+        captured.append(kwargs["messages"])
+        chunk = MagicMock()
+        chunk.choices = [MagicMock()]
+        chunk.choices[0].delta.content = (
+            "<summary>单轮重度工具调用会话已按 token 预算裁剪远古工具段并成功生成完整摘要，避免摘要请求超窗触发 400 熔断。</summary>"
+        )
+        chunk.choices[0].delta.tool_calls = None
+        chunk.choices[0].finish_reason = "stop"
+        chunk.usage = None
+        yield chunk
+
+    llm = MagicMock()
+    llm.model = "gpt-4o"  # 128K context window -> budget = 115,000 tokens
+    llm.chat_stream = capture_stream
+    compactor = Compactor(llm=llm, threshold=50_000)
+
+    # 仅 2 个用户轮次（远小于旧硬阈值 20 轮），但包含 12 段各 40KB 的 write_file tool_calls（合计 ~240K tokens > 115K budget）
+    msgs: list[dict] = [{"role": "system", "content": "sys"}, {"role": "user", "content": "批量生成模块"}]
+    for i in range(12):
+        big_args = '{"path": "m.py", "content": "' + ("x" * 40_000) + '"}'
+        msgs.append({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": f"tc_{i}", "type": "function", "function": {"name": "write_file", "arguments": big_args}}],
+        })
+        msgs.append({"role": "tool", "tool_call_id": f"tc_{i}", "content": "成功写入 m.py"})
+    msgs.append({"role": "user", "content": "继续收尾"})
+    msgs.append({"role": "assistant", "content": "好的"})
+
+    budget = model_context_window("gpt-4o") - SUMMARY_TOKEN_RESERVE
+    assert _estimate_tokens(msgs) > budget
+
+    await compactor.compact(msgs, pre_tokens=0)
+    assert captured
+    sent_to_summary = captured[0]
+    assert len(sent_to_summary) < len(msgs) + 1
+    assert _estimate_tokens(sent_to_summary) <= budget + 500
+    assert any("[snip]" in str(m.get("content", "")) for m in sent_to_summary)
+
+
+def test_extract_summary_anchors_outer_envelope_when_body_mentions_tags():
+    """狗粮自举对话讨论 <summary> / </summary> 标签时，必须锚定最外层首尾标签，不得被正文或 <analysis> 内的示例提前截断。"""
+    raw = (
+        "<analysis>梳理本轮修复：刚才在 compact.py 里讨论过 <summary>草稿示例</summary> 的边界。</analysis>\n"
+        "<summary>1. 主要意图：修复 _extract_summary 在正文引用 </summary> 标签时提前截断的缺陷。\n"
+        "2. 当前工作：已完成回归测试。</summary>"
+    )
+    extracted = _extract_summary(raw)
+    assert "正文引用 </summary> 标签时提前截断" in extracted
+    assert "2. 当前工作：已完成回归测试。" in extracted
+    assert "草稿示例" not in extracted
+
+
+@pytest.mark.asyncio
+async def test_summarize_appends_truncation_notice_when_finish_reason_is_length():
+    """当压缩摘要因 finish_reason='length' 被截断但已超 50 字符阈值时，末尾显式追加截断核对提醒。"""
+    from loongcli.core.compact import SUMMARY_TRUNCATED_NOTICE
+
+    llm = MagicMock()
+    llm.model = "deepseek-flash"
+    chunk = MagicMock()
+    chunk.choices = [MagicMock()]
+    chunk.choices[0].delta.content = (
+        "<summary>1. 主要意图：重构显示宽度模块并补充命令行选项，目前已完成前三步文件抽离与部分测试验证，后续步骤未写完"
+    )
+    chunk.choices[0].delta.tool_calls = None
+    chunk.choices[0].finish_reason = "length"
+    chunk.usage = None
+
+    async def mock_stream(**kwargs):
+        yield chunk
+
+    llm.chat_stream = mock_stream
+    compactor = Compactor(llm=llm, threshold=100)
+    result = await compactor.compact(_make_messages(15))
+    assert SUMMARY_TRUNCATED_NOTICE in result[1]["content"]

@@ -152,3 +152,27 @@ class TestMemorizeTool:
 
         r_op = await tool.execute(operation="explode", name="x")
         assert r_op.startswith("错误：") and "未知操作" in r_op
+
+    @pytest.mark.asyncio
+    async def test_save_rejects_negative_existence_claim_for_project(self, mem_tool):
+        tool, store = mem_tool
+        res = await tool.execute(
+            operation="save",
+            name="no-cache-aware",
+            description="grep 未找到 cache_aware",
+            type="project",
+            content="项目里不存在 cache_aware 模块",
+        )
+        assert res.startswith("错误：")
+        assert "否定存在断言" in res
+        assert store.list_all() == []
+
+        # feedback 类允许描述规则中的"不存在"字样（非项目存在性断言）
+        ok = await tool.execute(
+            operation="save",
+            name="rule-no-assume",
+            description="未找到不等于不存在",
+            type="feedback",
+            content="搜索未找到时不要假设不存在。Why: 容易假阴性。",
+        )
+        assert ok.startswith("已保存")

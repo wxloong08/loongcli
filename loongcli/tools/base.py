@@ -125,6 +125,46 @@ def _validate_object(
     return cleaned, None
 
 
+def _validate_anyof(
+    tool_name: str, branches: list[dict], val: object, path: str,
+) -> tuple[object, str | None]:
+    """多分支 anyOf 按实参运行时类型派发到对应分支 schema 校验。"""
+    actual = _type_label(val)
+    unwrapped = [(_unwrap_schema(b)[0], b) for b in branches if isinstance(b, dict)]
+    branch_types = {ub.get("type") for ub, _ in unwrapped if isinstance(ub.get("type"), str)}
+
+    matched: list[dict] = []
+    for ub, raw_b in unwrapped:
+        bt = ub.get("type")
+        if bt == actual:
+            matched.append(raw_b)
+        elif bt == "number" and actual == "integer" and "integer" not in branch_types:
+            matched.append(raw_b)
+
+    if len(matched) == 1:
+        return _validate_value(tool_name, matched[0], val, path)
+    if len(matched) > 1:
+        last_err: str | None = None
+        for b in matched:
+            coerced, err = _validate_value(tool_name, b, val, path)
+            if err is None:
+                return coerced, None
+            last_err = err
+        return None, last_err
+
+    # 无精确运行时类型匹配时（如字符串数字传入 anyOf[integer, array]），尝试各分支最小归一化
+    for _, raw_b in unwrapped:
+        coerced, err = _validate_value(tool_name, raw_b, val, path)
+        if err is None:
+            return coerced, None
+
+    expected_labels = list(dict.fromkeys(
+        str(ub.get("type")) for ub, _ in unwrapped if ub.get("type")
+    ))
+    expected_str = " / ".join(expected_labels) if expected_labels else "合法联合类型"
+    return None, f"错误：工具 {tool_name} 的参数 {path} 期望 {expected_str}，实际为 {actual}。"
+
+
 def _validate_value(
     tool_name: str, raw_schema: dict, val: object, path: str,
 ) -> tuple[object, str | None]:
@@ -135,86 +175,94 @@ def _validate_value(
             return None, None
         return None, f"错误：工具 {tool_name} 的参数 {path} 不能为 null。"
 
-    expected = schema.get("type")
-
-    if expected == "integer":
-        # Python 中 isinstance(True, int) 为 True，必须先拒 bool
-        if isinstance(val, bool):
-            return None, f"错误：工具 {tool_name} 的参数 {path} 期望整数（integer），实际为 boolean（{val!r}）。"
-        if isinstance(val, int):
-            val = val
-        elif isinstance(val, float):
-            if math.isfinite(val) and val.is_integer():
-                val = int(val)
-            else:
-                return None, f"错误：工具 {tool_name} 的参数 {path} 期望整数（integer），实际为 {val!r}。"
-        elif isinstance(val, str):
-            s = val.strip()
-            if _INT_STR_RE.match(s):
-                val = int(s)
-            else:
-                return None, f"错误：工具 {tool_name} 的参数 {path} 期望整数（integer），无法从字符串 {val!r} 转换。"
-        else:
-            return None, f"错误：工具 {tool_name} 的参数 {path} 期望整数（integer），实际为 {_type_label(val)}。"
-
-    elif expected == "number":
-        if isinstance(val, bool):
-            return None, f"错误：工具 {tool_name} 的参数 {path} 期望数字（number），实际为 boolean（{val!r}）。"
-        if isinstance(val, (int, float)):
-            if not math.isfinite(val):
-                return None, f"错误：工具 {tool_name} 的参数 {path} 期望有限数字（number），实际为 {val!r}。"
-        elif isinstance(val, str):
-            s = val.strip()
-            if not s or "_" in s:
-                return None, f"错误：工具 {tool_name} 的参数 {path} 期望数字（number），无法从字符串 {val!r} 转换。"
-            try:
-                num = float(s)
-            except ValueError:
-                return None, f"错误：工具 {tool_name} 的参数 {path} 期望数字（number），无法从字符串 {val!r} 转换。"
-            if not math.isfinite(num):
-                return None, f"错误：工具 {tool_name} 的参数 {path} 期望有限数字（number），无法从字符串 {val!r} 转换。"
-            val = int(s) if _INT_STR_RE.match(s) else num
-        else:
-            return None, f"错误：工具 {tool_name} 的参数 {path} 期望数字（number），实际为 {_type_label(val)}。"
-
-    elif expected == "boolean":
-        if isinstance(val, bool):
-            pass
-        elif isinstance(val, str):
-            low = val.strip().lower()
-            if low == "true":
-                val = True
-            elif low == "false":
-                val = False
-            else:
-                return None, f"错误：工具 {tool_name} 的参数 {path} 期望布尔值（boolean），无法从字符串 {val!r} 转换。"
-        else:
-            return None, f"错误：工具 {tool_name} 的参数 {path} 期望布尔值（boolean），实际为 {_type_label(val)}（{val!r}）。"
-
-    elif expected == "string":
-        if not isinstance(val, str):
-            return None, f"错误：工具 {tool_name} 的参数 {path} 期望字符串（string），实际为 {_type_label(val)}。"
-
-    elif expected == "array":
-        if not isinstance(val, list):
-            return None, f"错误：工具 {tool_name} 的参数 {path} 期望数组（array），实际为 {_type_label(val)}。"
-        items_schema = schema.get("items")
-        if isinstance(items_schema, dict):
-            new_list = []
-            for idx, item in enumerate(val):
-                coerced_item, err = _validate_value(tool_name, items_schema, item, f"{path}[{idx}]")
-                if err is not None:
-                    return None, err
-                new_list.append(coerced_item)
-            val = new_list
-
-    elif expected == "object":
-        if not isinstance(val, dict):
-            return None, f"错误：工具 {tool_name} 的参数 {path} 期望对象（object），实际为 {_type_label(val)}。"
-        coerced_obj, err = _validate_object(tool_name, schema, val, prefix=f"{path}.")
+    if isinstance(schema.get("anyOf"), list):
+        val, err = _validate_anyof(tool_name, schema["anyOf"], val, path)
         if err is not None:
             return None, err
-        val = coerced_obj
+    else:
+        expected = schema.get("type")
+
+        if expected == "null":
+            return None, f"错误：工具 {tool_name} 的参数 {path} 期望 null，实际为 {_type_label(val)}。"
+
+        elif expected == "integer":
+            # Python 中 isinstance(True, int) 为 True，必须先拒 bool
+            if isinstance(val, bool):
+                return None, f"错误：工具 {tool_name} 的参数 {path} 期望整数（integer），实际为 boolean（{val!r}）。"
+            if isinstance(val, int):
+                val = val
+            elif isinstance(val, float):
+                if math.isfinite(val) and val.is_integer():
+                    val = int(val)
+                else:
+                    return None, f"错误：工具 {tool_name} 的参数 {path} 期望整数（integer），实际为 {val!r}。"
+            elif isinstance(val, str):
+                s = val.strip()
+                if _INT_STR_RE.match(s):
+                    val = int(s)
+                else:
+                    return None, f"错误：工具 {tool_name} 的参数 {path} 期望整数（integer），无法从字符串 {val!r} 转换。"
+            else:
+                return None, f"错误：工具 {tool_name} 的参数 {path} 期望整数（integer），实际为 {_type_label(val)}。"
+
+        elif expected == "number":
+            if isinstance(val, bool):
+                return None, f"错误：工具 {tool_name} 的参数 {path} 期望数字（number），实际为 boolean（{val!r}）。"
+            if isinstance(val, (int, float)):
+                if not math.isfinite(val):
+                    return None, f"错误：工具 {tool_name} 的参数 {path} 期望有限数字（number），实际为 {val!r}。"
+            elif isinstance(val, str):
+                s = val.strip()
+                if not s or "_" in s:
+                    return None, f"错误：工具 {tool_name} 的参数 {path} 期望数字（number），无法从字符串 {val!r} 转换。"
+                try:
+                    num = float(s)
+                except ValueError:
+                    return None, f"错误：工具 {tool_name} 的参数 {path} 期望数字（number），无法从字符串 {val!r} 转换。"
+                if not math.isfinite(num):
+                    return None, f"错误：工具 {tool_name} 的参数 {path} 期望有限数字（number），无法从字符串 {val!r} 转换。"
+                val = int(s) if _INT_STR_RE.match(s) else num
+            else:
+                return None, f"错误：工具 {tool_name} 的参数 {path} 期望数字（number），实际为 {_type_label(val)}。"
+
+        elif expected == "boolean":
+            if isinstance(val, bool):
+                pass
+            elif isinstance(val, str):
+                low = val.strip().lower()
+                if low == "true":
+                    val = True
+                elif low == "false":
+                    val = False
+                else:
+                    return None, f"错误：工具 {tool_name} 的参数 {path} 期望布尔值（boolean），无法从字符串 {val!r} 转换。"
+            else:
+                return None, f"错误：工具 {tool_name} 的参数 {path} 期望布尔值（boolean），实际为 {_type_label(val)}（{val!r}）。"
+
+        elif expected == "string":
+            if not isinstance(val, str):
+                return None, f"错误：工具 {tool_name} 的参数 {path} 期望字符串（string），实际为 {_type_label(val)}。"
+
+        elif expected == "array":
+            if not isinstance(val, list):
+                return None, f"错误：工具 {tool_name} 的参数 {path} 期望数组（array），实际为 {_type_label(val)}。"
+            items_schema = schema.get("items")
+            if isinstance(items_schema, dict):
+                new_list = []
+                for idx, item in enumerate(val):
+                    coerced_item, err = _validate_value(tool_name, items_schema, item, f"{path}[{idx}]")
+                    if err is not None:
+                        return None, err
+                    new_list.append(coerced_item)
+                val = new_list
+
+        elif expected == "object":
+            if not isinstance(val, dict):
+                return None, f"错误：工具 {tool_name} 的参数 {path} 期望对象（object），实际为 {_type_label(val)}。"
+            coerced_obj, err = _validate_object(tool_name, schema, val, prefix=f"{path}.")
+            if err is not None:
+                return None, err
+            val = coerced_obj
 
     enum_vals = schema.get("enum")
     if isinstance(enum_vals, list) and enum_vals:
@@ -226,17 +274,23 @@ def _validate_value(
 
 
 def _unwrap_schema(schema: dict) -> tuple[dict, bool]:
-    """解包 MCP/JSON Schema 常见的单非空分支 nullable（type: [T, 'null'] 或 anyOf: [{type: T}, {type: 'null'}]）。
-    多非空分支联合类型去掉单类型约束、保留其余字段，避免误拦合法联合值。"""
+    """解包 MCP/JSON Schema 常见的 nullable 与联合类型（type: [T, ...] 或 anyOf: [...]）。
+
+    单非空分支直接解包为该分支 schema；多非空分支保留为 {"anyOf": non_null, ...}，
+    由 _validate_anyof 按实参运行时类型派发到对应分支 schema 校验。
+    """
     t = schema.get("type")
     if t == "null":
         return schema, True
     if isinstance(t, list):
         allows_null = "null" in t
         non_null = [x for x in t if x != "null"]
+        rest = {k: v for k, v in schema.items() if k != "type"}
         if len(non_null) == 1:
-            return {**schema, "type": non_null[0]}, allows_null
-        return {k: v for k, v in schema.items() if k != "type"}, allows_null
+            return {**rest, "type": non_null[0]}, allows_null
+        if len(non_null) > 1:
+            return {**rest, "anyOf": [{"type": x} for x in non_null]}, allows_null
+        return ({"type": "null", **rest} if allows_null else rest), allows_null
     if isinstance(schema.get("anyOf"), list):
         branches = [b for b in schema["anyOf"] if isinstance(b, dict)]
         allows_null = any(b.get("type") == "null" for b in branches)
@@ -244,7 +298,9 @@ def _unwrap_schema(schema: dict) -> tuple[dict, bool]:
         rest = {k: v for k, v in schema.items() if k != "anyOf"}
         if len(non_null) == 1:
             return {**rest, **non_null[0]}, allows_null
-        return rest, allows_null
+        if len(non_null) > 1:
+            return {**rest, "anyOf": non_null}, allows_null
+        return ({"type": "null", **rest} if allows_null else rest), allows_null
     return schema, False
 
 

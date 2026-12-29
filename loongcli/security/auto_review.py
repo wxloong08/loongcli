@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,51 +93,108 @@ def _parse(raw: str) -> ReviewResult | None:
     )
 
 
+class ReferencedScripts(dict):
+    """命令引用的项目内真实脚本映射（{展示路径: 截断后正文}），附带截断前全文 SHA-256 与超限未展示清单。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.full_hashes: dict[str, str] = {}
+        self.omitted: list[str] = []
+
+
 def referenced_scripts(tool_name: str, args: dict, project_root: Path | None,
-                       cwd: Path | None = None) -> dict[str, str] | None:
+                       cwd: Path | None = None) -> ReferencedScripts | None:
     """shell 命令里出现的、项目目录内真实存在的脚本文件 → {路径: 内容（截断）}。
 
-    只读项目内文件：项目外路径（如 /tmp）读不到也不去读——heredoc 写到临时目录的脚本，其内容本就在命令文本里。"""
+    只读项目内文件：项目外路径（如 /tmp）读不到也不去读——heredoc 写到临时目录的脚本，其内容本就在命令文本里。
+    全部命中的项目内真实脚本均计算截断前全文 SHA-256 供缓存键防 TOCTOU；超出 MAX_SCRIPTS 的路径记入 omitted。"""
     if tool_name != "shell":
         return None
     command = str(args.get("command", ""))
-    base = Path(cwd) if cwd else Path.cwd()
+    base = (Path(cwd) if cwd else Path.cwd()).resolve()
     root = (project_root or base).resolve()
-    found: dict[str, str] = {}
+    found = ReferencedScripts()
+    seen_resolved: set[str] = set()
     for token in _SCRIPT_RE.findall(command):
-        if len(found) >= MAX_SCRIPTS:
-            break
         path = Path(token)
         path = (path if path.is_absolute() else base / path)
         try:
-            path = path.resolve()
-            if not path.is_relative_to(root) or not path.is_file():
+            resolved = path.resolve()
+            if not resolved.is_relative_to(root) or not resolved.is_file():
                 continue
-            text = path.read_text(encoding="utf-8", errors="replace")
+            raw_bytes = resolved.read_bytes()
         except OSError:
             continue
-        found.setdefault(token, _clip(text, MAX_SCRIPT_CHARS))
-    return found or None
+        norm_key = os.path.normcase(str(resolved))
+        found.full_hashes[norm_key] = hashlib.sha256(raw_bytes).hexdigest()
+        if norm_key in seen_resolved:
+            continue
+        seen_resolved.add(norm_key)
+        if len(found) < MAX_SCRIPTS:
+            text = raw_bytes.decode("utf-8", errors="replace")
+            found.setdefault(token, _clip(text, MAX_SCRIPT_CHARS))
+        else:
+            found.omitted.append(token)
+    return found if (found or found.omitted) else None
 
 
 class AutoReviewer:
     def __init__(self, llm, timeout: float = REVIEW_TIMEOUT_S):
         self.llm = llm
         self.timeout = timeout
-        # 会话内缓存：同一工具 + 同一完整参数在允许时直接复用；若上次被拦下，仅在 goal 未变时复用
+        # 会话内缓存：同一工具 + 同一完整参数 + 同一 cwd + 同一脚本全文哈希在允许时直接复用；若上次被拦下，仅在 goal 未变时复用
         #（多轮对话中首轮可能要求「只读代码先出方案」，次轮用户回复「确认」后 goal 更新，不能被旧拦下结果永久锁死）。
         # 审核失败的结果不缓存——超时是暂时的，不能让一次网络抖动永久拦住一条命令
         self._cache: dict[str, tuple[str, ReviewResult]] = {}
 
     @staticmethod
-    def _key(tool_name: str, args: dict) -> str:
-        return json.dumps([tool_name, args], ensure_ascii=False, sort_keys=True, default=str)
+    def _normalize_cwd(cwd: str) -> str:
+        if not cwd:
+            return ""
+        try:
+            return os.path.normcase(str(Path(cwd).resolve()))
+        except OSError:
+            return os.path.normcase(os.path.normpath(cwd))
+
+    @staticmethod
+    def _files_fingerprint(files: dict[str, str] | None) -> dict[str, str]:
+        if not files:
+            return {}
+        full_hashes = getattr(files, "full_hashes", None)
+        if isinstance(full_hashes, dict) and full_hashes:
+            return dict(sorted(full_hashes.items()))
+        return {
+            str(k): hashlib.sha256(str(v).encode("utf-8", errors="replace")).hexdigest()
+            for k, v in sorted(files.items(), key=lambda kv: str(kv[0]))
+        }
+
+    @classmethod
+    def _key(
+        cls,
+        tool_name: str,
+        args: dict,
+        *,
+        cwd: str = "",
+        files: dict[str, str] | None = None,
+    ) -> str:
+        return json.dumps(
+            [tool_name, args, cls._normalize_cwd(cwd), cls._files_fingerprint(files)],
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
 
     def build_prompt(self, tool_name: str, args: dict, *, goal: str = "", step: str = "",
                      cwd: str = "", files: dict[str, str] | None = None) -> str:
+        omitted = list(getattr(files, "omitted", None) or ())
         file_block = ""
-        if files:
-            parts = [f"命令里运行的脚本 {path}：\n{content}" for path, content in files.items()]
+        if files or omitted:
+            parts = [f"命令里运行的脚本 {path}：\n{content}" for path, content in (files or {}).items()]
+            if omitted:
+                parts.append(
+                    f"⚠ 命令还涉及未展示内容的项目内脚本：{', '.join(omitted)}"
+                    f"（超出 {MAX_SCRIPTS} 个脚本展示上限，存在未展示脚本盲区，拿不准时请拦下）"
+                )
             file_block = "\n" + "\n\n".join(parts) + "\n"
         return _PROMPT.format(
             goal=goal or "（无）", step=step or "（无）", cwd=cwd or "（未知）",
@@ -144,11 +203,13 @@ class AutoReviewer:
 
     async def review(self, tool_name: str, args: dict, *, goal: str = "", step: str = "",
                      cwd: str = "", files: dict[str, str] | None = None) -> ReviewResult:
-        key = self._key(tool_name, args)
+        has_omitted = bool(getattr(files, "omitted", None))
+        key = self._key(tool_name, args, cwd=cwd, files=files)
         hit = self._cache.get(key)
         if hit is not None and (hit[1].allowed or hit[0] == goal):
-            res = hit[1]
-            return ReviewResult(res.allowed, res.category, res.reason, cached=True)
+            if not (has_omitted and hit[1].allowed):
+                res = hit[1]
+                return ReviewResult(res.allowed, res.category, res.reason, cached=True)
 
         prompt = self.build_prompt(tool_name, args, goal=goal, step=step, cwd=cwd, files=files)
         try:
@@ -168,5 +229,7 @@ class AutoReviewer:
         result = _parse(raw)
         if result is None:
             return ReviewResult(False, "审核失败", "审核输出无法解析，按拦下处理", failed=True)
-        self._cache[key] = (goal, result)
+        # 存在未展示脚本盲区时，不把 allowed=True 写入永久缓存，防后续重跑盲放未审脚本
+        if not (has_omitted and result.allowed):
+            self._cache[key] = (goal, result)
         return result

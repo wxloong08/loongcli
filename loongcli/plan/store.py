@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import os
 import uuid
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta, timezone
@@ -11,7 +12,9 @@ from loongcli.memory.conversation import _path_to_slug, _projects_root
 STEP_STATUSES = ("pending", "in_progress", "completed", "skipped")
 # 常驻/重挂用的紧凑版里方案只给开头这么多字：重挂整段预算 2000 字，要先保住步骤
 APPROACH_BRIEF_CHARS = 600
-PLAN_STATUSES = ("active", "completed", "abandoned")
+PLAN_STATUSES = ("draft", "active", "completed", "abandoned")
+# 超过这么多小时仍处于 draft 的孤儿草稿（如硬关窗口遗留），读时自动标为 abandoned 落盘
+STALE_DRAFT_HOURS = 24
 # 超过这么多天没更新的活跃计划不再注入系统提示（状态不变，plan get 仍可查）——todo 28.2，2026-12-03
 STALE_PLAN_DAYS = 14
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -77,7 +80,7 @@ class Plan:
         return done, len(self.steps)
 
     def closure_problems(self) -> list[str]:
-        """能否关闭（plan complete）：每步要么已完成且证据齐全，要么已跳过且写了理由。返回问题清单，空 = 可关闭。"""
+        """能否关闭（plan complete）：每步要么已完成，要么已跳过且写了理由。返回问题清单，空 = 可关闭。"""
         problems = []
         for s in self.steps:
             if s.status == "skipped":
@@ -85,9 +88,6 @@ class Plan:
                     problems.append(f"步骤 {s.number} 标了跳过但没写理由")
             elif s.status != "completed":
                 problems.append(f"步骤 {s.number} 未完成（{s.status}）：{s.description[:60]}")
-            elif s.missing_evidence():
-                nums = "、".join(str(i + 1) for i in s.missing_evidence())
-                problems.append(f"步骤 {s.number} 判据 {nums} 没有证据")
         return problems
 
     def format_summary(self, show_evidence: bool = False) -> str:
@@ -151,8 +151,14 @@ class Plan:
 
     @classmethod
     def from_dict(cls, data: dict) -> Plan:
-        steps = [PlanStep(**s) for s in data.pop("steps", [])]
-        return cls(steps=steps, **data)
+        if not isinstance(data, dict):
+            raise TypeError("Plan data must be a JSON object")
+        raw = dict(data)
+        raw_steps = raw.pop("steps", [])
+        if not isinstance(raw_steps, list):
+            raise TypeError("Plan steps must be a list")
+        steps = [PlanStep(**s) for s in raw_steps]
+        return cls(steps=steps, **raw)
 
 
 def _project_plans_dir(project_dir: Path | None = None) -> Path:
@@ -175,18 +181,21 @@ class PlanStore:
         return self.base_dir / f"{plan_id}.json"
 
     def save(self, plan: Plan):
+        from loongcli.core.fs import atomic_write_text
         plan.touch()
-        self._path(plan.id).write_text(
-            json.dumps(plan.to_dict(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        target = self._path(plan.id)
+        text = json.dumps(plan.to_dict(), ensure_ascii=False, indent=2)
+        atomic_write_text(target, text)
 
     def load(self, plan_id: str) -> Plan | None:
         path = self._path(plan_id)
         if not path.exists():
             return None
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return Plan.from_dict(data)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return Plan.from_dict(data)
+        except (json.JSONDecodeError, OSError, KeyError, TypeError):
+            return None
 
     def delete(self, plan_id: str) -> bool:
         path = self._path(plan_id)
@@ -195,7 +204,33 @@ class PlanStore:
             return True
         return False
 
+    def cleanup_stale_drafts(self, max_age_hours: float = STALE_DRAFT_HOURS) -> int:
+        """孤儿草稿读时自愈：超过 max_age_hours 仍处于 draft 的计划自动标为 abandoned 并落盘。"""
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+        cleaned = 0
+        for f in list(self.base_dir.glob("*.json")):
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+                plan = Plan.from_dict(data)
+            except (json.JSONDecodeError, OSError, KeyError, TypeError):
+                continue
+            if plan.status != "draft":
+                continue
+            updated = _parse_updated(plan)
+            if updated is None:
+                try:
+                    created = datetime.fromisoformat(plan.created_at)
+                    updated = created if created.tzinfo else created.replace(tzinfo=timezone.utc)
+                except (TypeError, ValueError):
+                    updated = None
+            if updated is not None and updated < cutoff:
+                plan.status = "abandoned"
+                self.save(plan)
+                cleaned += 1
+        return cleaned
+
     def list_plans(self, status: str | None = None) -> list[Plan]:
+        self.cleanup_stale_drafts()
         plans = []
         for f in sorted(self.base_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
             try:
@@ -203,7 +238,7 @@ class PlanStore:
                 plan = Plan.from_dict(data)
                 if status is None or plan.status == status:
                     plans.append(plan)
-            except (json.JSONDecodeError, KeyError, TypeError):
+            except (json.JSONDecodeError, OSError, KeyError, TypeError):
                 continue
         return plans
 
@@ -228,7 +263,7 @@ class PlanStore:
         """注入系统提示的计划：活跃、近期动过、不重复。
 
         - 超过 STALE_PLAN_DAYS 没更新的不注入（状态不改，plan get 仍查得到）——几个月前的计划不该被当成「继续推进」的工作；
-        - 标题和步骤完全相同的只注入最新一个（/goal 规划重试会重复创建同一个计划）。
+        - 标题和步骤完全相同的只注入最新一个（规划重试会重复创建同一个计划）。
         """
         cutoff = datetime.now(timezone.utc) - timedelta(days=STALE_PLAN_DAYS)
         picked, seen = [], set()

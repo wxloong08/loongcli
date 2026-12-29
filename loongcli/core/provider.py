@@ -87,10 +87,18 @@ class ModelRouter:
         self,
         providers: dict[str, ProviderConfig],
         roles: dict[str, RoleBinding],
+        cost_tracker=None,
     ):
         self._providers = providers
         self._roles = roles
         self._clients: dict[str, LLMClient] = {}
+        self._cost_tracker = cost_tracker
+
+    def bind_cost_tracker(self, cost_tracker) -> None:
+        """绑定全会话共享 CostTracker，使各角色非流式 chat()（如 utility 审核/提取）自动按角色记账。"""
+        self._cost_tracker = cost_tracker
+        for role, client in self._clients.items():
+            client.bind_cost_tracker(cost_tracker, role)
 
     def client(self, role: str = "main") -> "LLMClient":
         """Get or create an LLMClient for the given role."""
@@ -114,6 +122,8 @@ class ModelRouter:
             reasoning_effort=binding.reasoning_effort,
             provider_type=provider.provider_type,
             vision=binding.vision,
+            cost_tracker=self._cost_tracker,
+            cost_role=role,
         )
         self._clients[role] = client
         return client

@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from loongcli.core.subproc import WindowsJob, isolated_console_kwargs
 from loongcli.lsp.client import JsonRpcClient
 from loongcli.lsp.protocol import file_uri
 
@@ -103,6 +104,10 @@ class LSPServerManager:
             client = self._clients[lang]
             if not client.alive:
                 logger.info("LSP server for %s is dead, restarting", lang)
+                job = getattr(client, "_job", None)
+                if job is not None:
+                    job.close()
+                    client._job = None
                 del self._clients[lang]
             else:
                 await self._ensure_doc_open(client, file_path)
@@ -116,6 +121,10 @@ class LSPServerManager:
     def get_client_for_language(self, language: str) -> JsonRpcClient | None:
         client = self._clients.get(language)
         if client and not client.alive:
+            job = getattr(client, "_job", None)
+            if job is not None:
+                job.close()
+                client._job = None
             del self._clients[language]
             return None
         return client
@@ -136,14 +145,22 @@ class LSPServerManager:
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    **isolated_console_kwargs(),
                 )
-                if sys.platform == "win32":
-                    kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
                 process = await asyncio.create_subprocess_exec(*cmd, **kwargs)
-                client = JsonRpcClient(process)
-                client.on_notification(self._handle_notification)
-                await client.start()
-                await self._initialize(client)
+                job = (
+                    WindowsJob.create_and_assign(process.pid)
+                    if sys.platform == "win32" and isinstance(getattr(process, "pid", None), int)
+                    else None
+                )
+                client = JsonRpcClient(process, job=job)
+                try:
+                    client.on_notification(self._handle_notification)
+                    await client.start()
+                    await self._initialize(client)
+                except BaseException:
+                    await client.shutdown()
+                    raise
                 self._clients[language] = client
                 logger.info("Started LSP server for %s: %s", language, cmd)
                 return client

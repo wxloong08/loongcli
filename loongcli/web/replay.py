@@ -37,7 +37,9 @@ _PATTERNS: list[tuple[str, re.Pattern, bool]] = [
     ("密钥", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"), True),
     ("密钥", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*"), True),
     ("密钥", re.compile(r"(?i)\b(?:api[_-]?key|secret|token|password|passwd)\b[\"']?\s*[:=]\s*[\"']?[^\s\"',;]{8,}"), True),
-    ("邮箱", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), False),
+    ("邮箱", re.compile(
+        r"(?<!\\)(?:(?<=\\[nrt])[A-Za-z0-9._%+-]+|(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+)@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+    ), False),
     ("IP", re.compile(r"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])"), False),
     ("手机号", re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), False),
     # 盘符后面必须真跟着名字（防「s:\-」这种）；路径到空白、引号、反引号、中文标点为止——中文字本身允许（文件名里常有）
@@ -63,6 +65,32 @@ def _mask(s: str) -> str:
     return f"{s[:4]}…（{len(s)} 字符）"
 
 
+def _iter_session_message_lists(data: dict):
+    yield "messages", data.get("messages") or []
+    for i, seg in enumerate(data.get("archived_segments") or []):
+        yield f"archived_segments[{i}]", seg.get("messages") or []
+    yield "compact_messages", data.get("compact_messages") or []
+
+
+def _count_image_blocks(data: dict) -> int:
+    count = 0
+    for _, msgs in _iter_session_message_lists(data):
+        for m in msgs:
+            content = m.get("content") if isinstance(m, dict) else None
+            if isinstance(content, list):
+                count += sum(1 for p in content if isinstance(p, dict) and p.get("type") == "image_url")
+    return count
+
+
+def _image_block_label(url: str) -> str:
+    if url.startswith("data:"):
+        head = url.split(",", 1)[0][:32]
+        return f"{head},…（内联 base64 图片，{len(url)} 字符）"
+    if url.startswith("loongimg://"):
+        return f"{url}（本地图片缓存引用，离线页无法加载）"
+    return url[:80] + ("…" if len(url) > 80 else "")
+
+
 def _texts(data: dict):
     """遍历回放页会显示的所有文字，产出 (位置, 文字)。"""
     title = (data.get("meta") or {}).get("title")
@@ -70,11 +98,7 @@ def _texts(data: dict):
         yield "标题", title
     if data.get("replay_note"):
         yield "页首说明", data["replay_note"]
-    lists = [("messages", data.get("messages") or [])]
-    lists += [(f"archived_segments[{i}]", seg.get("messages") or [])
-              for i, seg in enumerate(data.get("archived_segments") or [])]
-    lists.append(("compact_messages", data.get("compact_messages") or []))
-    for name, msgs in lists:
+    for name, msgs in _iter_session_message_lists(data):
         names = {}
         for i, m in enumerate(msgs):
             where = f"{name}[{i}]"
@@ -88,6 +112,9 @@ def _texts(data: dict):
                 where += f" {m.get('role', '?')}"
             if content:
                 yield where, str(content)
+            reasoning = m.get("_reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                yield f"{where} 思考过程", reasoning
             for tc in m.get("tool_calls") or []:
                 fn = tc.get("function") or {}
                 names[tc.get("id")] = fn.get("name", "?")
@@ -96,7 +123,7 @@ def _texts(data: dict):
 
 
 def scan_sensitive(data: dict) -> list[Finding]:
-    """找出疑似敏感串，同一个串只报一次（记第一次出现的位置），按类别排序。"""
+    """找出疑似敏感串（及未脱敏的原始 image_url 块），同一个串只报一次（记第一次出现的位置），按类别排序。"""
     seen: dict[tuple[str, str], Finding] = {}
     for where, text in _texts(data):
         for kind, pattern, masked in _PATTERNS:
@@ -109,12 +136,49 @@ def scan_sensitive(data: dict) -> list[Finding]:
                 key = (kind, hit)
                 if key not in seen:
                     seen[key] = Finding(kind, _mask(hit) if masked else hit, where)
+    # 若传入未经 prepare_session 脱敏的原始数据，显式报出 image_url 块（可能含截图隐私或死链）
+    for name, msgs in _iter_session_message_lists(data):
+        names = {}
+        for i, m in enumerate(msgs):
+            if not isinstance(m, dict):
+                continue
+            for tc in m.get("tool_calls") or []:
+                fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                names[tc.get("id")] = fn.get("name", "?")
+            content = m.get("content")
+            if not isinstance(content, list):
+                continue
+            where = f"{name}[{i}]"
+            if m.get("role") == "tool":
+                where += f" 工具 {names.get(m.get('tool_call_id'), '?')} 的结果"
+            else:
+                where += f" {m.get('role', '?')}"
+            for p in content:
+                if isinstance(p, dict) and p.get("type") == "image_url":
+                    url = str((p.get("image_url") or {}).get("url") or "")
+                    label = _image_block_label(url or "image_url")
+                    key = ("图片", label)
+                    if key not in seen:
+                        seen[key] = Finding("图片", label, where)
     order = {k: i for i, (k, _, _) in enumerate(_PATTERNS)}
+    order["图片"] = len(order)
     return sorted(seen.values(), key=lambda f: (order[f.kind], f.text))
 
 
+def _redact_image_blocks(content):
+    if not isinstance(content, list):
+        return content
+    return [
+        {"type": "text", "text": "[图片已省略]"}
+        if isinstance(p, dict) and p.get("type") == "image_url"
+        else p
+        for p in content
+    ]
+
+
 def prepare_session(data: dict, include_system: bool = False) -> dict:
-    """回放页要显示的数据：默认去掉 system 消息（装着 LOONG.md、记忆索引），去掉用户消息末尾的记忆提醒行。"""
+    """回放页要显示的数据：默认去掉 system 消息（装着 LOONG.md、记忆索引），去掉用户消息末尾的记忆提醒行，
+    并将多模态消息中的 image_url 块脱敏替换为 `[图片已省略]` 文本块，防止 loongimg:// 死链与未审查截图隐私外泄。"""
     from loongcli.core.messages import strip_reminder_from_content
     out = copy.deepcopy(data)
 
@@ -125,12 +189,15 @@ def prepare_session(data: dict, include_system: bool = False) -> dict:
                 continue
             if m.get("role") == "user":
                 m["content"] = strip_reminder_from_content(m.get("content"))
+            if isinstance(m.get("content"), list):
+                m["content"] = _redact_image_blocks(m["content"])
             kept.append(m)
         return kept
 
-    out["messages"] = clean(out.get("messages"))
+    from loongcli.core.attachments import downgrade_stale_running_tasks
+    out["messages"] = downgrade_stale_running_tasks(clean(out.get("messages")))
     if "compact_messages" in out:
-        out["compact_messages"] = clean(out["compact_messages"])
+        out["compact_messages"] = downgrade_stale_running_tasks(clean(out["compact_messages"]))
     for seg in out.get("archived_segments") or []:
         seg["messages"] = clean(seg.get("messages"))
     return out
@@ -231,10 +298,13 @@ def run_export_replay(argv: list[str], stdin=None, out=None) -> int:
         print(str(e), file=out)
         return 1
 
+    omitted_images = _count_image_blocks(raw)
     data = prepare_session(raw, include_system=args.include_system)
     data.setdefault("meta", {})["title"] = args.title.strip() if args.title and args.title.strip() else display_title(data)
     if note_text and note_text.strip():
         data["replay_note"] = note_text.strip()       # 放进会公开的数据里：下面的扫描一并覆盖它
+    if omitted_images:
+        print(f"多模态脱敏：已将 {omitted_images} 处图片块自动替换为 [图片已省略]（防死链与截图隐私外泄）。", file=out)
     findings = scan_sensitive(data)
     if findings:
         print(f"导出前扫描：发现 {len(findings)} 处疑似敏感内容（回放页会原样显示它们）：", file=out)

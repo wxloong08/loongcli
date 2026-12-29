@@ -157,7 +157,7 @@ async def test_agent_max_iterations():
     done_events = [e for e in events if isinstance(e, AgentDone)]
     assert len(done_events) == 1
     assert "迭代上限" in done_events[0].content
-    # /goal 靠它区分「被上限截停」和「模型自己停下」（todo 26.4 候选 7）
+    # 区分「被上限截停」和「模型自己停下」
     assert agent.run_hit_limit is True
 
 
@@ -347,30 +347,41 @@ def _img_user_msg():
 
 @pytest.mark.asyncio
 async def test_image_rejected_without_vision():
-    """vision=False 的模型收到图片 → 明确拒绝，且不发起任何 LLM 请求。"""
+    """vision=False 的模型：新传 images 在入口明确拒绝且不发请求；历史旧消息含图则在出站副本降级，不锁死会话。"""
+    from unittest.mock import AsyncMock
+    from loongcli.core.messages import NO_VISION_HISTORY_IMAGE_PLACEHOLDER, has_images
+
     llm = LLMClient(api_key="test", vision=False)
-    created = {"v": False}
+    sent_payloads: list[list[dict]] = []
 
-    async def _agen():
-        for c in _make_text_chunks(["hi"]):
-            yield c
+    async def fake_create(**kwargs):
+        sent_payloads.append(kwargs["messages"])
 
-    def mock_stream(**kwargs):
-        created["v"] = True
+        async def _agen():
+            for c in _make_text_chunks(["hi"]):
+                yield c
         return _agen()
 
-    llm.chat_stream = mock_stream
+    llm.client = AsyncMock()
+    llm.client.chat.completions.create = AsyncMock(side_effect=fake_create)
 
     agent = AgentLoop(llm=llm, tool_registry=ToolRegistry(), permission_checker=PermissionChecker())
-    agent.messages.append(_img_user_msg())  # 模拟 Step 4 的图片入口
+    # 1. 本轮新传图：立即拒绝，chat_stream 不发请求，也不向 messages 留孤立 user
+    rej_events = [e async for e in agent.run_stream("看新图", images=["nonexistent.png"])]
+    done_rej = [e for e in rej_events if isinstance(e, AgentDone)]
+    assert done_rej and done_rej[0].failed and "视觉" in done_rej[0].content
+    assert sent_payloads == []
+    assert agent.messages == []
 
-    events = []
-    async for e in agent.run_stream("继续"):
-        events.append(e)
-
-    done = [e for e in events if isinstance(e, AgentDone)]
-    assert done and "视觉" in done[0].content
-    assert created["v"] is False  # chat_stream 未被调用
+    # 2. 历史旧消息含图（如 /model 切换后）：不锁死会话，出站副本降级为文本占位，原历史图片保留
+    agent.messages.append(_img_user_msg())
+    agent.messages.append({"role": "assistant", "content": "看过了"})
+    ok_events = [e async for e in agent.run_stream("继续")]
+    done_ok = [e for e in ok_events if isinstance(e, AgentDone)]
+    assert done_ok and not done_ok[0].failed and done_ok[0].content == "hi"
+    assert len(sent_payloads) == 1 and not has_images(sent_payloads[0])
+    assert NO_VISION_HISTORY_IMAGE_PLACEHOLDER in str(sent_payloads[0])
+    assert has_images(agent.messages) is True
 
 
 @pytest.mark.asyncio
@@ -421,8 +432,8 @@ async def test_run_stream_builds_image_message(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_read_file_image_injected_as_user_message(tmp_path):
-    """read_file 读图（vision 开）：tool 消息占位，图片以紧随其后的 user 消息注入。"""
+async def test_read_file_image_injected_as_tool_multimodal(tmp_path):
+    """read_file 读图（vision 开）：直走 role: "tool" 多模态内容列表，严禁插假 user 消息。"""
     from loongcli.core.agent import IMAGE_READ_PLACEHOLDER
     from loongcli.tools.read_file import ReadFileTool
 
@@ -449,17 +460,20 @@ async def test_read_file_image_injected_as_user_message(tmp_path):
     async for e in agent.run_stream("看看这张图"):
         events.append(e)
 
-    # ToolCallResult 事件展示占位文本，而非原始 sentinel JSON
+    # ToolCallResult 事件展示短占位文本，而非原始 sentinel JSON
     results = [e for e in events if isinstance(e, ToolCallResult)]
     assert results[0].result == IMAGE_READ_PLACEHOLDER.format(n=1)
 
-    # 消息序列：tool(占位) → user(图片引用块)，注入在 tool 结果之后
-    tool_idx = next(i for i, m in enumerate(agent.messages) if m.get("role") == "tool")
-    assert "见下一条消息" in agent.messages[tool_idx]["content"]
-    inject = agent.messages[tool_idx + 1]
-    assert inject["role"] == "user"
-    assert str(p) in inject["content"][0]["text"]
-    assert inject["content"][1]["image_url"]["url"].startswith("loongimg://")
+    # 绝不插入假 role: "user" 消息：全历史仅最初 1 条 user
+    user_msgs = [m for m in agent.messages if m.get("role") == "user"]
+    assert len(user_msgs) == 1
+
+    # 图片块直接放在 role: "tool" 的 content 列表中
+    tool_msg = next(m for m in agent.messages if m.get("role") == "tool")
+    assert isinstance(tool_msg["content"], list)
+    assert str(p) in tool_msg["content"][0]["text"]
+    assert tool_msg["content"][1]["type"] == "image_url"
+    assert tool_msg["content"][1]["image_url"]["url"].startswith("loongimg://")
 
 
 @pytest.mark.asyncio
@@ -1185,9 +1199,9 @@ async def test_plan_approval_auto_edits_sets_flag():
 
 
 @pytest.mark.asyncio
-async def test_exhausted_tools_withdrawn_and_force_stop():
-    """撞单轮工具上限后：工具被收走（请求不带 tools）；模型仍硬发调用 → 两振强制终止，
-    不陪它耗到 max_iterations（真机：单轮膨胀到 97 万 prompt tokens 的事故回归）。"""
+async def test_exhausted_tools_keep_tools_and_force_stop():
+    """撞单轮工具上限后：保持 tools 与 messages[0] 逐字节不变（保 KV 缓存），
+    仅尾部注入 <system-reminder>；模型仍硬发调用 → 执行层拒绝并立即安全终止。"""
     llm = LLMClient(api_key="test")
     limit = 3
 
@@ -1216,9 +1230,9 @@ async def test_exhausted_tools_withdrawn_and_force_stop():
 
     done = [e for e in events if isinstance(e, AgentDone)]
     assert done and "强制结束" in done[0].content
-    # 撞限后的迭代请求必须不带 tools（收走），且两振后终止——远小于 max_iterations
-    assert tools_seen[-1] is None and tools_seen[-2] is None
-    assert llm_rounds <= limit + 4
+    # 撞限后的收尾请求仍保持 tools 与前几轮逐字节一致（绝不删 tools 破缓存）
+    assert all(t == tools_seen[0] for t in tools_seen) and tools_seen[0] is not None
+    assert llm_rounds == limit + 1
     # 每个 tool_call_id 都有响应（协议完整，不留悬空调用）
     tc_ids = {tc["id"] for m in agent.messages if m.get("role") == "assistant" for tc in (m.get("tool_calls") or [])}
     answered = {m.get("tool_call_id") for m in agent.messages if m.get("role") == "tool"}
@@ -1395,12 +1409,14 @@ def test_abort_turn_repairs_dangling_tool_calls():
     assert {m["tool_call_id"] for m in tool_msgs} == {"c1", "c2"}
     c2 = next(m for m in tool_msgs if m["tool_call_id"] == "c2")
     assert "中断" in c2["content"]
-    assert agent.messages[-1]["role"] == "user"
-    assert "中断" in agent.messages[-1]["content"]
+    assert agent.messages[-2]["role"] == "user"
+    assert "中断" in agent.messages[-2]["content"]
+    assert agent.messages[-1]["role"] == "assistant"
+    assert agent.messages[-1]["content"] == "好的，已停止。"
 
 
 def test_abort_turn_already_complete_tool_results():
-    # 结果齐全时不补占位,只追加中断标记
+    # 结果齐全时不补占位,追加配对的 user+assistant 中断标记
     agent = _loop_agent()
     agent.messages.append({"role": "user", "content": "hi"})
     agent.messages.append({
@@ -1410,8 +1426,9 @@ def test_abort_turn_already_complete_tool_results():
     agent.messages.append({"role": "tool", "tool_call_id": "c1", "content": "ok"})
     n = len(agent.messages)
     agent.abort_turn()
-    assert len(agent.messages) == n + 1
-    assert agent.messages[-1]["role"] == "user"
+    assert len(agent.messages) == n + 2
+    assert agent.messages[-2]["role"] == "user"
+    assert agent.messages[-1]["role"] == "assistant"
 
 
 def test_abort_turn_without_tool_calls_only_marks():
@@ -1420,8 +1437,9 @@ def test_abort_turn_without_tool_calls_only_marks():
     agent.messages.append({"role": "assistant", "content": "写到一半..."})
     n = len(agent.messages)
     agent.abort_turn()
-    assert len(agent.messages) == n + 1
-    assert agent.messages[-1]["role"] == "user"
+    assert len(agent.messages) == n + 2
+    assert agent.messages[-2]["role"] == "user"
+    assert agent.messages[-1]["role"] == "assistant"
 
 
 # --- B2 回归：provider 不回报 usage 时，压缩/collapse 触发依据不塌成 0 ---
@@ -1569,8 +1587,8 @@ async def test_plan_mode_allows_read_only_shell_command():
 
 
 @pytest.mark.asyncio
-async def test_goal_planning_turn_without_write_tools_is_read_only():
-    """/goal 规划传入的工具集没有写工具 → shell 只读。"""
+async def test_read_only_allowed_tools_restricts_shell():
+    """传入的工具集没有写工具 → shell 只读。"""
     ran, results = await _run_shell_once("pip install requests", allowed_tools={"read_file", "shell", "plan"})
     assert ran == [] and "只读命令" in results[0]
     ran, _ = await _run_shell_once("pip show requests", allowed_tools={"read_file", "shell", "plan"})
@@ -1786,3 +1804,644 @@ async def test_turn_gap_notifications_injected_before_first_llm_call_without_con
     injected_notifs = [m for m in agent.messages if m.get("_origin") == "notify"]
     assert len(injected_notifs) == 2
     assert all(is_injected(m) and not is_real_user(m) for m in injected_notifs)
+
+
+# ── bb5ba35988f0 审计回归：连续同类错误止损、零正文盲跑护栏、零延迟进度流与 delegate 错误对齐 ──
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role_name", ["main", "subagent"])
+async def test_consecutive_same_error_streak_injects_stop_loss_and_resets_on_success(role_name):
+    """第 1 项：同工具变参连续 >=3 次返回同类错误（即使穿插其他成功工具）在 tool 结果末尾附加止损提醒，
+    成功执行 1 次即清零，主代理与 SubAgent 均生效，且不改写 messages[0] 与 tools。"""
+    from loongcli.tools.routing import AgentRole
+
+    class _VaryingShell(Tool):
+        name = "shell"
+        description = "shell"
+        parameters = {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}
+
+        async def execute(self, command: str) -> str:
+            if command.startswith("ok"):
+                return "all good"
+            return (
+                "错误：无法启动本地 shell 进程（C:\\Program Files\\Git\\bin\\bash.exe）："
+                "[WinError 5] 拒绝访问。，命令尚未进入 shell 执行"
+            )
+
+    class _HelperTool(Tool):
+        name = "read_file"
+        description = "read"
+        parameters = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+
+        async def execute(self, path: str) -> str:
+            return f"content of {path}"
+
+    script = [
+        _make_tool_call_chunks("s1", "shell", {"command": "echo retry1"}),
+        _make_tool_call_chunks("r1", "read_file", {"path": "a.py"}),
+        _make_tool_call_chunks("s2", "shell", {"command": "echo retry2"}),
+        _make_tool_call_chunks("s3", "shell", {"command": "true"}),
+        _make_tool_call_chunks("s4", "shell", {"command": "ok_now"}),
+        _make_tool_call_chunks("s5", "shell", {"command": "fail_after_reset"}),
+        _make_text_chunks(["已汇报阻塞"]),
+    ]
+    req_heads: list[tuple] = []
+    llm = LLMClient(api_key="test")
+
+    async def mock_stream(**kwargs):
+        req_heads.append((kwargs["messages"][0], kwargs.get("tools")))
+        for c in script.pop(0):
+            yield c
+
+    llm.chat_stream = mock_stream
+    reg = ToolRegistry()
+    reg.register(_VaryingShell())
+    reg.register(_HelperTool())
+    role = AgentRole.MAIN if role_name == "main" else AgentRole.SUBAGENT
+    agent = AgentLoop(
+        llm=llm,
+        tool_registry=reg,
+        permission_checker=PermissionChecker(),
+        system_prompt="STATIC_SYS",
+        role=role,
+        interactive=(role == AgentRole.MAIN),
+    )
+    from loongcli.security.permissions import PermissionMode
+    agent.permission_checker = PermissionChecker(PermissionMode.SKIP)
+
+    ui_results: list[ToolCallResult] = []
+    async for ev in agent.run_stream("测试连续同类错误"):
+        if isinstance(ev, ToolCallResult):
+            ui_results.append(ev)
+
+    by_id = {m["tool_call_id"]: m["content"] for m in agent.messages if m.get("role") == "tool"}
+    assert "<system-reminder>" not in by_id["s1"]
+    assert "<system-reminder>" not in by_id["s2"]
+    assert "<system-reminder>" in by_id["s3"] and "连续 3 次" in by_id["s3"]
+    # TUI 展示的 ToolCallResult 不混入内部 <system-reminder>
+    assert all("<system-reminder>" not in ev.result for ev in ui_results)
+    # 成功 1 次（s4）清零，再错 1 次（s5）计数重新从 1 开始不触发提醒
+    assert "<system-reminder>" not in by_id["s4"]
+    assert "<system-reminder>" not in by_id["s5"]
+    # KV 缓存不变性：messages[0] 与 tools 逐字节恒定
+    assert all(h == req_heads[0] for h in req_heads)
+
+
+@pytest.mark.asyncio
+async def test_main_agent_silent_zero_prose_guard_triggers_once_per_cycle_without_mutating_history():
+    """连续 12 轮无正文且有错（或 25 轮无错）时，MAIN / COORDINATOR / SUBAGENT 均通过请求副本尾部提醒一次，
+    文案按角色适配（子代理/协调者要求收敛返回父代理而非向用户汇报），不写回 self.messages，输出正文即重置。"""
+    from loongcli.core.agent import SILENT_ITER_WITH_ERROR_THRESHOLD
+    from loongcli.tools.routing import AgentRole
+
+    class _ProbeTool(Tool):
+        name = "probe"
+        description = "probe"
+        parameters = {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}
+
+        async def execute(self, n: int) -> str:
+            return "错误：连接超时" if n == 1 else f"ok:{n}"
+
+    async def _run(role: AgentRole, total_tool_rounds: int, prose_at: int | None = None):
+        reg = ToolRegistry()
+        reg.register(_ProbeTool())
+        llm = LLMClient(api_key="test")
+        seen_reminders: list[tuple[int, str]] = []
+        seen_heads: list[tuple] = []
+        round_no = 0
+
+        async def mock_stream(**kwargs):
+            nonlocal round_no
+            round_no += 1
+            msgs = kwargs["messages"]
+            seen_heads.append((msgs[0], kwargs.get("tools")))
+            tail_text = str(msgs[-1].get("content", ""))
+            if "长程盲跑核查" in tail_text:
+                seen_reminders.append((round_no, tail_text))
+            if round_no <= total_tool_rounds:
+                if prose_at == round_no:
+                    for c in _make_text_chunks(["阶段进度更新"]):
+                        yield c
+                for c in _make_tool_call_chunks(f"c{round_no}", "probe", {"n": round_no}):
+                    yield c
+            else:
+                for c in _make_text_chunks(["最终汇报"]):
+                    yield c
+
+        llm.chat_stream = mock_stream
+        agent = AgentLoop(
+            llm=llm,
+            tool_registry=reg,
+            permission_checker=PermissionChecker(),
+            system_prompt="SYS_SILENT",
+            role=role,
+            max_iterations=50,
+            max_tool_calls=50,
+            interactive=(role == AgentRole.MAIN),
+        )
+        _ = [e async for e in agent.run_stream("开始排查")]
+        return agent, seen_reminders, seen_heads
+
+    # 主代理：14 轮无正文且第 1 轮出错 → 第 13 跳触发 1 次，文案面向用户汇报
+    agent_main, rem_main, heads_main = await _run(AgentRole.MAIN, SILENT_ITER_WITH_ERROR_THRESHOLD + 2)
+    assert [r[0] for r in rem_main] == [SILENT_ITER_WITH_ERROR_THRESHOLD + 1]
+    assert "向用户汇报" in rem_main[0][1]
+    assert all("长程盲跑核查" not in str(m.get("content", "")) for m in agent_main.messages)
+    assert all(h == heads_main[0] for h in heads_main)
+
+    # 主代理中途第 10 轮输出一次非空正文 → 计数重置
+    _, rem_reset, _ = await _run(AgentRole.MAIN, SILENT_ITER_WITH_ERROR_THRESHOLD + 2, prose_at=10)
+    assert rem_reset == []
+
+    # Coordinator 与 SubAgent 同样触发盲跑护栏，且文案适配为返回父代理（不含“向用户汇报”）
+    for sub_role in (AgentRole.COORDINATOR, AgentRole.SUBAGENT):
+        sub_agent, rem_sub, heads_sub = await _run(sub_role, SILENT_ITER_WITH_ERROR_THRESHOLD + 2)
+        assert [r[0] for r in rem_sub] == [SILENT_ITER_WITH_ERROR_THRESHOLD + 1], sub_role
+        assert "返回父代理" in rem_sub[0][1] and "向用户汇报" not in rem_sub[0][1]
+        assert all("长程盲跑核查" not in str(m.get("content", "")) for m in sub_agent.messages)
+        assert all(h == heads_sub[0] for h in heads_sub)
+
+
+@pytest.mark.asyncio
+async def test_exec_tool_stream_zero_polling_delay_and_preserves_progress_order():
+    """第 6 项：supports_progress 工具完成即刻唤醒，彻底消除 300ms 轮询空等税并保持进度事件顺序。"""
+    import time
+
+    class _FastProgressTool(Tool):
+        name = "fast_prog"
+        description = "fast"
+        parameters = {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}
+        supports_progress = True
+
+        def __init__(self):
+            self._progress_callback = None
+
+        async def execute(self, n: int) -> str:
+            if self._progress_callback:
+                self._progress_callback(f"p1-{n}")
+                self._progress_callback(f"p2-{n}")
+            return f"done-{n}"
+
+    reg = ToolRegistry()
+    reg.register(_FastProgressTool())
+    agent = AgentLoop(
+        llm=LLMClient(api_key="test"),
+        tool_registry=reg,
+        permission_checker=PermissionChecker(),
+    )
+
+    t0 = time.monotonic()
+    for i in range(10):
+        evts = [ev async for ev in agent._exec_tool_stream("fast_prog", {"n": i})]
+        assert evts == [
+            ("__progress__", f"p1-{i}"),
+            ("__progress__", f"p2-{i}"),
+            ("__result__", f"done-{i}"),
+        ]
+    elapsed = time.monotonic() - t0
+    # 旧实现 10 次固定白等约 3.0s；哨兵唤醒后应远低于 0.5s
+    assert elapsed < 0.5, f"仍存在轮询空等税：10 次快速调用耗时 {elapsed:.3f}s"
+
+
+def test_is_tool_error_result_aligns_delegate_and_interrupt_states():
+    """第 7 项：遥测错误判定与 TUI / Web UI 对齐，识别 delegate/batch_delegate 失败、超时与中断占位。"""
+    from loongcli.core.agent import _is_tool_error_result
+
+    assert _is_tool_error_result("delegate", '{"status": "failed", "task_id": "t1", "result": "boom"}', False) is True
+    assert _is_tool_error_result("delegate", '{"status": "timeout", "task_id": "t1", "message": "超时"}', False) is True
+    assert _is_tool_error_result("delegate", '{"status": "completed", "task_id": "t1", "result": "ok"}', False) is False
+
+    assert _is_tool_error_result("batch_delegate", '{"completed": 0, "timed_out": 0, "failed": 2, "results": []}', False) is True
+    assert _is_tool_error_result("batch_delegate", '{"completed": 0, "timed_out": 2, "failed": 0, "results": []}', False) is True
+    assert _is_tool_error_result("batch_delegate", '{"completed": 1, "timed_out": 0, "failed": 1, "results": []}', False) is False
+
+    assert _is_tool_error_result("shell", "[用户中断，该调用未执行完成]", False) is True
+    assert _is_tool_error_result("shell", "[上次会话异常中断，该工具调用未完成]", False) is True
+
+
+# ── 2026-12-28 跨层审计批次 2：角色交替不变量、第 0 轮早退回滚与 vision=False 历史旧图降级 ──
+
+
+@pytest.mark.asyncio
+async def test_first_iter_llm_error_and_empty_response_do_not_leave_dangling_user():
+    """第 0 轮 LLM 异常或连续空响应早退时回滚未应答输入，下一轮发往 API 绝不产生连续 user。"""
+    from unittest.mock import AsyncMock
+
+    llm = LLMClient(api_key="test", max_retries=1)
+    wire_calls: list[list[dict]] = []
+    attempt = 0
+
+    async def fake_create(**kwargs):
+        nonlocal attempt
+        attempt += 1
+        wire_calls.append(kwargs["messages"])
+        if attempt == 1:
+            raise RuntimeError("503 Service Unavailable")
+        if attempt in (2, 3):
+            async def _empty():
+                for c in _make_text_chunks([""]):
+                    yield c
+            return _empty()
+
+        async def _ok():
+            for c in _make_text_chunks(["恢复正常"]):
+                yield c
+        return _ok()
+
+    llm.client = AsyncMock()
+    llm.client.chat.completions.create = AsyncMock(side_effect=fake_create)
+    agent = AgentLoop(llm=llm, tool_registry=ToolRegistry(), permission_checker=PermissionChecker(), system_prompt="sys")
+
+    ev1 = [e async for e in agent.run_stream("第一次报错提问")]
+    assert any(isinstance(e, AgentDone) and e.failed for e in ev1)
+    assert [m["role"] for m in agent.messages] == ["system"]
+
+    ev2 = [e async for e in agent.run_stream("第二次空响应提问")]
+    assert any(isinstance(e, AgentDone) and e.failed for e in ev2)
+    assert [m["role"] for m in agent.messages] == ["system"]
+
+    ev3 = [e async for e in agent.run_stream("第三次正常提问")]
+    assert any(isinstance(e, AgentDone) and not e.failed and e.content == "恢复正常" for e in ev3)
+    sent = wire_calls[-1]
+    assert [m["role"] for m in sent] == ["system", "user"]
+    assert sent[1]["content"] == "第三次正常提问"
+
+
+@pytest.mark.asyncio
+async def test_switching_to_non_vision_model_degrades_history_images_without_locking_session(tmp_path):
+    """含图历史后切换到 vision=False 模型：不再在入口锁死会话，出站副本降级旧 image_url，原历史保留图片且本轮新传图仍拒。"""
+    from unittest.mock import AsyncMock
+    from loongcli.core.messages import NO_VISION_HISTORY_IMAGE_PLACEHOLDER, has_images
+
+    p = tmp_path / "shot.png"
+    p.write_bytes(b"\x89PNG\r\n\x1a\ndata")
+
+    llm = LLMClient(api_key="test", vision=True)
+    wire_calls: list[list[dict]] = []
+
+    async def fake_create(**kwargs):
+        wire_calls.append(kwargs["messages"])
+
+        async def _ok():
+            for c in _make_text_chunks(["ok"]):
+                yield c
+        return _ok()
+
+    llm.client = AsyncMock()
+    llm.client.chat.completions.create = AsyncMock(side_effect=fake_create)
+    agent = AgentLoop(llm=llm, tool_registry=ToolRegistry(), permission_checker=PermissionChecker(), system_prompt="sys")
+
+    # 第 1 轮 vision=True 发图成功
+    _ = [e async for e in agent.run_stream("看这张截图", images=[str(p)])]
+    assert has_images(agent.messages) is True
+
+    # 模拟 /model 切换到 vision=False 的纯文本模型
+    llm.switch("deepseek-v4-pro", vision=False)
+
+    # 本轮新传图仍在入口被明确拒绝，且不污染 messages
+    msg_len_before = len(agent.messages)
+    ev_rej = [e async for e in agent.run_stream("再发一张新图", images=[str(p)])]
+    assert any(isinstance(e, AgentDone) and e.failed for e in ev_rej)
+    assert len(agent.messages) == msg_len_before
+
+    # 纯文本继续对话：不再锁死会话，出站副本中历史 image_url 已降级为文本块，原 agent.messages 中的图片引用毫发无损
+    ev_text = [e async for e in agent.run_stream("按刚才的结论继续写代码")]
+    assert any(isinstance(e, AgentDone) and not e.failed for e in ev_text)
+    sent = wire_calls[-1]
+    assert not has_images(sent)
+    assert any(
+        isinstance(m.get("content"), list)
+        and any(b.get("text") == NO_VISION_HISTORY_IMAGE_PLACEHOLDER for b in m["content"] if isinstance(b, dict))
+        for m in sent
+    )
+    assert has_images(agent.messages) is True
+
+
+@pytest.mark.asyncio
+async def test_multiple_queued_inputs_and_abort_never_send_consecutive_users():
+    """abort_turn 后提问及多条排队插话注入，出站给严格端点时绝不出现相邻 role=='user'。"""
+    from unittest.mock import AsyncMock
+
+    llm = LLMClient(api_key="test")
+    wire_calls: list[list[dict]] = []
+
+    async def fake_create(**kwargs):
+        wire_calls.append(kwargs["messages"])
+
+        async def _ok():
+            for c in _make_text_chunks(["收到"]):
+                yield c
+        return _ok()
+
+    llm.client = AsyncMock()
+    llm.client.chat.completions.create = AsyncMock(side_effect=fake_create)
+    agent = AgentLoop(llm=llm, tool_registry=ToolRegistry(), permission_checker=PermissionChecker(), system_prompt="sys")
+
+    agent.messages.append({"role": "user", "content": "未答完的上轮问题"})
+    agent.abort_turn()
+    agent.queue_user_input("插话一")
+    agent.queue_user_input("插话二")
+
+    _ = [e async for e in agent.run_stream("正式提问")]
+    sent = wire_calls[-1]
+    for prev, cur in zip(sent, sent[1:]):
+        assert not (prev.get("role") == "user" and cur.get("role") == "user"), sent
+    merged_tail = sent[-1]["content"]
+    assert "正式提问" in merged_tail and "插话一" in merged_tail and "插话二" in merged_tail
+
+
+@pytest.mark.asyncio
+async def test_readonly_shell_probe_does_not_reset_non_readonly_shell_error_streak():
+    """2026-12-28 批次 4 第 15 项：穿插 `ls` / `git status` 等只读探测成功不得重置非只读 shell 的错误连击；
+    只有非只读 shell 自身成功才清零 `shell:rw`。"""
+    from loongcli.security.permissions import PermissionMode
+
+    class _MixedShell(Tool):
+        name = "shell"
+        description = "shell"
+        parameters = {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}
+
+        async def execute(self, command: str) -> str:
+            if command in ("ls -la", "git status"):
+                return "README.md"
+            if command == "python ok.py":
+                return "ok"
+            return "⚠ 命令超时（120秒）\n[... 进程已终止]"
+
+    script = [
+        _make_tool_call_chunks("rw1", "shell", {"command": "python hang1.py"}),
+        _make_tool_call_chunks("ro1", "shell", {"command": "ls -la"}),
+        _make_tool_call_chunks("rw2", "shell", {"command": "python hang2.py"}),
+        _make_tool_call_chunks("ro2", "shell", {"command": "git status"}),
+        _make_tool_call_chunks("rw3", "shell", {"command": "python hang3.py"}),
+        _make_tool_call_chunks("rw_ok", "shell", {"command": "python ok.py"}),
+        _make_tool_call_chunks("rw4", "shell", {"command": "python hang4.py"}),
+        _make_text_chunks(["汇报超时"]),
+    ]
+    llm = LLMClient(api_key="test")
+
+    async def mock_stream(**kwargs):
+        for c in script.pop(0):
+            yield c
+
+    llm.chat_stream = mock_stream
+    reg = ToolRegistry()
+    reg.register(_MixedShell())
+    agent = AgentLoop(
+        llm=llm,
+        tool_registry=reg,
+        permission_checker=PermissionChecker(PermissionMode.SKIP),
+        system_prompt="sys",
+    )
+    _ = [e async for e in agent.run_stream("执行脚本")]
+
+    by_id = {m["tool_call_id"]: m["content"] for m in agent.messages if m.get("role") == "tool"}
+    assert "<system-reminder>" not in by_id["rw1"]
+    assert "<system-reminder>" not in by_id["rw2"]
+    assert "<system-reminder>" in by_id["rw3"] and "工具 `shell` 已连续 3 次" in by_id["rw3"]
+    assert "<system-reminder>" not in by_id["rw4"]
+
+
+@pytest.mark.asyncio
+async def test_silent_run_guard_does_not_repeat_every_12_rounds_and_resets_on_plan_step_progress(tmp_path):
+    """fb654911eb8a 回归：(1) 早期单次已恢复错误在同一静默周期至多提醒 1 次，不在 iter 24/36 重复打穿 KV 缓存；
+    (2) 正常通过 plan(update_step) 推进计划步骤时重置静默计数，不误发盲跑提醒。"""
+    from loongcli.plan.store import PlanStore
+    from loongcli.tools.plan_tool import PlanTool
+
+    class _ProbeTool(Tool):
+        name = "probe"
+        description = "probe"
+        parameters = {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}
+
+        async def execute(self, n: int) -> str:
+            return "错误：unzip not found" if n == 1 else f"ok:{n}"
+
+    # 1. 第 1 轮单次报错后连续跑 38 轮成功无正文：仅在第 13 跳提醒 1 次，绝不在第 25 / 37 跳重复注入
+    reg1 = ToolRegistry()
+    reg1.register(_ProbeTool())
+    llm1 = LLMClient(api_key="test")
+    reminders_40: list[int] = []
+    rno = 0
+
+    async def stream_40(**kwargs):
+        nonlocal rno
+        rno += 1
+        if "长程盲跑核查" in str(kwargs["messages"][-1].get("content", "")):
+            reminders_40.append(rno)
+        if rno <= 38:
+            for c in _make_tool_call_chunks(f"c{rno}", "probe", {"n": rno}):
+                yield c
+        else:
+            for c in _make_text_chunks(["全部完成"]):
+                yield c
+
+    llm1.chat_stream = stream_40
+    agent1 = AgentLoop(
+        llm=llm1, tool_registry=reg1, permission_checker=PermissionChecker(),
+        system_prompt="SYS", max_iterations=60, max_tool_calls=60,
+    )
+    _ = [e async for e in agent1.run_stream("长程部署")]
+    assert reminders_40 == [13]
+
+    # 2. 按计划定期调用 plan(update_step) 打卡推进 30 轮（无错误、无中间正文）：0 次盲跑提醒
+    store = PlanStore(base_dir=tmp_path / "plans")
+    ptool = PlanTool(store)
+    await ptool.execute(operation="create", title="部署计划", steps=["步1", "步2", "步3"])
+    pid = store.list_plans()[0].id
+
+    reg2 = ToolRegistry()
+    reg2.register(_ProbeTool())
+    reg2.register(ptool)
+    llm2 = LLMClient(api_key="test")
+    reminders_plan: list[int] = []
+    pno = 0
+
+    async def stream_plan(**kwargs):
+        nonlocal pno
+        pno += 1
+        if "长程盲跑核查" in str(kwargs["messages"][-1].get("content", "")):
+            reminders_plan.append(pno)
+        if pno in (10, 20):
+            step_idx = 1 if pno == 10 else 2
+            for c in _make_tool_call_chunks(
+                f"p{pno}", "plan",
+                {"operation": "update_step", "plan_id": pid, "step": step_idx, "step_status": "completed"},
+            ):
+                yield c
+        elif pno <= 28:
+            for c in _make_tool_call_chunks(f"p{pno}", "probe", {"n": pno + 1}):
+                yield c
+        else:
+            for c in _make_text_chunks(["部署完毕"]):
+                yield c
+
+    llm2.chat_stream = stream_plan
+    agent2 = AgentLoop(
+        llm=llm2, tool_registry=reg2, permission_checker=PermissionChecker(),
+        system_prompt="SYS", max_iterations=60, max_tool_calls=60,
+    )
+    agent2.plan_store = store
+    ptool.bind_agent(agent2)
+    _ = [e async for e in agent2.run_stream("按计划执行")]
+    assert reminders_plan == []
+
+
+@pytest.mark.asyncio
+async def test_review_context_falls_back_to_active_plan_and_clears_closed_active_plan_id(tmp_path):
+    """普通模式下 plan(create) 未走 exit_plan_mode 时，_review_context 仍能提取当前待执行步骤；
+    计划关闭（abandon / complete）后 _active_plan_id 自动清空，已放弃计划的剩余步骤不泄漏。"""
+    from loongcli.plan.store import PlanStore
+    from loongcli.tools.plan_tool import PlanTool
+
+    store = PlanStore(base_dir=tmp_path / "plans")
+    ptool = PlanTool(store)
+    agent = AgentLoop(
+        llm=LLMClient(api_key="test"),
+        tool_registry=ToolRegistry(),
+        permission_checker=PermissionChecker(),
+        system_prompt="sys",
+    )
+    agent.plan_store = store
+    agent.messages.append({"role": "user", "content": "部署夏威夷节点"})
+    ptool.bind_agent(agent)
+
+    await ptool.execute(operation="create", title="部署", steps=["只读摸底", "安装二进制"])
+    pid = store.list_plans()[0].id
+    assert agent._active_plan_id is None  # 保持「未审批草稿可被二次 create 覆盖」的语义
+    _, step_text = agent._review_context()
+    assert step_text == "1. 只读摸底"
+
+    await ptool.execute(operation="update_step", plan_id=pid, step=1, step_status="completed")
+    _, step_text2 = agent._review_context()
+    assert step_text2 == "2. 安装二进制"
+
+    # 模拟经 exit_plan_mode 绑定的 _active_plan_id 被 abandon 关闭后立即清理且不泄漏剩余步骤
+    agent._active_plan_id = pid
+    await ptool.execute(operation="abandon", plan_id=pid)
+    assert agent._active_plan_id is None
+    _, step_after_abandon = agent._review_context()
+    assert step_after_abandon == ""
+
+
+@pytest.mark.asyncio
+async def test_benign_readonly_shell_bare_exit_code_does_not_trigger_error_streak():
+    """e2b5663e12db 回归：连续多次不同目录的只读探测命令（find/ls 2>/dev/null）返回无错误正文的裸退出码时，
+    不误触发连续同类错误止损警告，也不冲掉已有的非只读 shell 错误连击。"""
+    from loongcli.security.permissions import PermissionMode
+
+    class _ProbeShell(Tool):
+        name = "shell"
+        description = "shell"
+        parameters = {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}
+
+        async def execute(self, command: str) -> str:
+            if command.startswith(("find ", "ls -d ")):
+                return "[exit code: 1 — 一般错误]\n"
+            return "[exit code: 1 — 一般错误]\nPermissionError: write denied"
+
+    script = [
+        _make_tool_call_chunks("f1", "shell", {"command": "find /d -maxdepth 3 -iname '*tsubasa*' 2>/dev/null"}),
+        _make_tool_call_chunks("f2", "shell", {"command": "find /c/Users -maxdepth 3 -iname '*tsubasa*' 2>/dev/null"}),
+        _make_tool_call_chunks("f3", "shell", {"command": "find /d -maxdepth 3 -iname '*yamabiko*' 2>/dev/null"}),
+        _make_tool_call_chunks("f4", "shell", {"command": "ls -d /d/Apps /d/program/tsubasa 2>/dev/null"}),
+        # 非只读错误连击中穿插裸退出码只读探测，也不得清空非只读连击
+        _make_tool_call_chunks("w1", "shell", {"command": "python write1.py"}),
+        _make_tool_call_chunks("w2", "shell", {"command": "python write2.py"}),
+        _make_tool_call_chunks("f5", "shell", {"command": "find /d -maxdepth 2 -iname '*slugger*' 2>/dev/null"}),
+        _make_tool_call_chunks("w3", "shell", {"command": "python write3.py"}),
+        _make_text_chunks(["完成探测"]),
+    ]
+    llm = LLMClient(api_key="test")
+
+    async def mock_stream(**kwargs):
+        for c in script.pop(0):
+            yield c
+
+    llm.chat_stream = mock_stream
+    reg = ToolRegistry()
+    reg.register(_ProbeShell())
+    agent = AgentLoop(
+        llm=llm, tool_registry=reg,
+        permission_checker=PermissionChecker(PermissionMode.SKIP),
+        system_prompt="sys",
+    )
+    _ = [e async for e in agent.run_stream("搜索本机客户端")]
+
+    by_id = {m["tool_call_id"]: m["content"] for m in agent.messages if m.get("role") == "tool"}
+    for fid in ("f1", "f2", "f3", "f4", "f5"):
+        assert "<system-reminder>" not in by_id[fid], fid
+    assert "<system-reminder>" in by_id["w3"] and "连续 3 次" in by_id["w3"]
+
+
+@pytest.mark.asyncio
+async def test_unknown_tool_reported_accurately_in_plan_mode_and_turn_telemetry_counts_align(tmp_path):
+    """e2b5663e12db & fb654911eb8a 回归：
+    (1) 规划模式下调未注册幻觉工具（seerxng__placeholder）报「错误：未知工具」，不误报「审批通过后自动恢复」；
+    (2) turn(end) 遥测同时准确记录 tool_calls（放行预算数）、tool_execs（等于 tool_exec 条数）与 blocked_calls。"""
+    from loongcli.core.telemetry import EventLogger
+    from loongcli.memory.conversation import ConversationStore
+    from loongcli.security.permissions import PermissionMode
+
+    class _DummyRead(Tool):
+        name = "read_file"
+        description = "read"
+        parameters = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+
+        async def execute(self, path: str) -> str:
+            return "content"
+
+    class _DummyWrite(Tool):
+        name = "write_file"
+        description = "write"
+        parameters = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+
+        async def execute(self, path: str) -> str:
+            return "成功写入"
+
+    conv = ConversationStore(base_dir=tmp_path / "sessions")
+    telemetry = EventLogger.for_session(conv)
+    reg = ToolRegistry()
+    reg.register(_DummyRead())
+    reg.register(_DummyWrite())
+
+    script = [
+        _make_tool_call_chunks("u1", "seerxng__placeholder", {"x": "1"}),
+        _make_tool_call_chunks("w1", "write_file", {"path": "a.txt"}),
+        _make_tool_call_chunks("r1", "read_file", {"path": "a.txt"}),
+        _make_text_chunks(["只读检查完成"]),
+    ]
+    llm = LLMClient(api_key="test")
+
+    async def mock_stream(**kwargs):
+        for c in script.pop(0):
+            yield c
+
+    llm.chat_stream = mock_stream
+    agent = AgentLoop(
+        llm=llm, tool_registry=reg,
+        permission_checker=PermissionChecker(PermissionMode.SKIP),
+        system_prompt="sys",
+        services=AgentServices(conversation_store=conv, telemetry=telemetry),
+    )
+    agent.enter_plan_mode()
+    _ = [e async for e in agent.run_stream("规划检查")]
+
+    by_id = {m["tool_call_id"]: m["content"] for m in agent.messages if m.get("role") == "tool"}
+    assert by_id["u1"].startswith("错误：未知工具") and "seerxng__placeholder" in by_id["u1"]
+    assert "审批通过后所有工具自动恢复" not in by_id["u1"]
+    assert "规划模式下工具 write_file 不可用" in by_id["w1"]
+    assert by_id["r1"] == "content"
+
+    events = [
+        json.loads(line)
+        for line in (conv.base_dir / f"{conv.session_id}.events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    tool_exec_events = [e for e in events if e.get("type") == "tool_exec"]
+    turn_end = next(e for e in events if e.get("type") == "turn" and e.get("phase") == "end")
+    assert len(tool_exec_events) == 3
+    assert turn_end["tool_calls"] == 1
+    assert turn_end["blocked_calls"] == 2
+    assert turn_end["tool_execs"] == len(tool_exec_events) == 3

@@ -16,13 +16,15 @@ scrollback 不对付。」`update()` 自适应节流（目标 ~20fps，渲染慢
 """
 from __future__ import annotations
 
+import asyncio
 import io
 import re
 import time
+from typing import Callable
 
 from rich.console import Console
 from rich.live import Live
-from rich.markdown import CodeBlock, Heading, HorizontalRule, Markdown
+from rich.markdown import CodeBlock, Heading, HorizontalRule, Markdown, Paragraph, TableDataElement
 from rich.padding import Padding
 from rich.text import Text
 
@@ -41,6 +43,69 @@ def strip_variation_selectors(text: str) -> str:
     return text.translate(_VS_STRIP)
 
 
+# 裸 ⚠（U+26A0）在 Rich 中计为 1 格宽，但 Windows Terminal 实际字形接近 2 格宽：
+# 紧邻字符会被右半边盖住（⚠门槛 / ⚠3.10 / ⚠命令超时），单空格也会被吃掉紧贴下字（⚠ permissions）。
+# 仅在 TUI 终端展示层做安全间距兜底（剥掉紧随变体选择符并补齐至 2 个空格，行尾/串尾不补）：
+# Rich 宽度记账与光标步进保持一致，不破坏表格对齐与折行，且幂等可重复调用。
+_WARN_UNSAFE_RE = re.compile(r"⚠[\ufe0e\ufe0f]?(?: (?! )|(?=[^ \r\n]))")
+_WARN_VS_RE = re.compile(r"⚠[\ufe0e\ufe0f]+")
+_WARN_SPAN_RE = re.compile(r"⚠[\ufe0e\ufe0f]*( *)")
+
+
+def safe_warning_display(text: str) -> str:
+    """TUI 展示层专用：为裸 ⚠ 补齐防盖字安全间距（幂等，不修改存储/模型原始文本）。"""
+    if "⚠" not in text:
+        return text
+    out = _WARN_UNSAFE_RE.sub("⚠  ", text)
+    return _WARN_VS_RE.sub("⚠", out)
+
+
+def safe_warning_rich_text(text: Text) -> Text:
+    """保留 Rich Text 原有样式 span，对其中的 ⚠ 做防盖字安全间距处理（幂等）。"""
+    plain = text.plain
+    if "⚠" not in plain:
+        return text
+    out = Text(
+        style=text.style,
+        justify=text.justify,
+        overflow=text.overflow,
+        no_wrap=text.no_wrap,
+        end=text.end,
+        tab_size=text.tab_size,
+    )
+    pos = 0
+    for m in _WARN_SPAN_RE.finditer(plain):
+        if m.start() > pos:
+            out.append_text(text[pos:m.start()])
+        out.append_text(text[m.start():m.start() + 1])
+        spaces = m.group(1) or ""
+        after = plain[m.end():]
+        if after and after[0] not in ("\r", "\n"):
+            out.append("  " if len(spaces) < 2 else spaces)
+        elif spaces:
+            out.append(spaces)
+        pos = m.end()
+    if pos < len(plain):
+        out.append_text(text[pos:])
+    return out
+
+
+class _SafeParagraph(Paragraph):
+    """段落展示前对 ⚠ 做安全间距处理（先于 Rich 折行计算，避免盖字或折行错位）。"""
+
+    def __rich_console__(self, console, options):
+        self.text = safe_warning_rich_text(self.text)
+        yield from super().__rich_console__(console, options)
+
+
+class _SafeTableData(TableDataElement):
+    """表格单元格定稿前对 ⚠ 做安全间距处理（先于列宽计算，保持表格对齐）。"""
+
+    def on_leave(self, context) -> None:
+        self.content = safe_warning_rich_text(self.content)
+        super().on_leave(context)
+
+
 class _LeftHeading(Heading):
     """所有级别标题一律左对齐、不画盒子。
 
@@ -50,7 +115,7 @@ class _LeftHeading(Heading):
     """
 
     def __rich_console__(self, console, options):
-        text = self.text
+        text = safe_warning_rich_text(self.text)
         text.justify = "left"
         if self.tag in ("h1", "h2"):
             yield Text("")  # 大标题前留一空行，替代原 Panel 的视觉分隔
@@ -69,13 +134,21 @@ class _FitCodeBlock(CodeBlock):
 
     def __rich_console__(self, console, options):
         from loongcli.tui.cards import code_block
-        yield code_block(str(self.text).rstrip(), self.lexer_name, self.theme)
+        yield code_block(safe_warning_display(str(self.text).rstrip()), self.lexer_name, self.theme)
 
 
 class LeftMarkdown(Markdown):
     """标题左对齐、不画满宽元素的 Markdown（用于流式渲染、历史回放、计划展示）。"""
-    elements = {**Markdown.elements, "heading_open": _LeftHeading, "hr": _ShortRule,
-                "fence": _FitCodeBlock, "code_block": _FitCodeBlock}
+    elements = {
+        **Markdown.elements,
+        "paragraph_open": _SafeParagraph,
+        "heading_open": _LeftHeading,
+        "th_open": _SafeTableData,
+        "td_open": _SafeTableData,
+        "hr": _ShortRule,
+        "fence": _FitCodeBlock,
+        "code_block": _FitCodeBlock,
+    }
 
 
 _LIST_ITEM = re.compile(r"^ {0,3}([-*+]|\d{1,9}[.)])(\s|$)")
@@ -244,7 +317,14 @@ class StreamView:
     不给则退回 Rich Live（非交互、测试）。
     """
 
-    def __init__(self, console: Console, left_pad: int = 2, live_target=None):
+    def __init__(
+        self,
+        console: Console,
+        left_pad: int = 2,
+        live_target=None,
+        heartbeat_cb: Callable[[], None] | None = None,
+        heartbeat_interval: float = 0.125,
+    ):
         self.console = console
         self.left_pad = left_pad
         self._md: MarkdownStream | None = None
@@ -253,6 +333,9 @@ class StreamView:
         self.current_status = None   # 当前挂着的状态对象（调用方据此判断「还是不是同一个思考状态」）
         self._buf = ""  # 当前正文块累积文本（本块结束即冲刷进 scrollback）
         self._live_target = live_target
+        self._heartbeat_cb = heartbeat_cb
+        self._heartbeat_interval = heartbeat_interval
+        self._heartbeat_task: asyncio.Task | None = None
 
     # ── assistant 正文 ──
     def append_text(self, delta: str) -> None:
@@ -277,6 +360,45 @@ class StreamView:
         return bool(self._buf.strip())
 
     # ── 状态 spinner ──
+    def _start_heartbeat(self) -> None:
+        """为运行中的状态行（思考/耗时工具）启动独立异步心跳，确保动画与已运行秒数持续刷新。"""
+        if self._heartbeat_cb is None:
+            return
+        if self._heartbeat_task is not None and not self._heartbeat_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _beat() -> None:
+            try:
+                while self._spinner_shown:
+                    await asyncio.sleep(self._heartbeat_interval)
+                    if not self._spinner_shown:
+                        break
+                    self._heartbeat_cb()
+            except asyncio.CancelledError:
+                pass
+
+        self._heartbeat_task = loop.create_task(_beat())
+
+    def _stop_heartbeat(self) -> None:
+        if self._heartbeat_task is not None:
+            if not self._heartbeat_task.done():
+                self._heartbeat_task.cancel()
+            self._heartbeat_task = None
+
+    def refresh_status(self) -> None:
+        """状态对象内部内容变化（如 shell 最新输出行更新）时立即请求一次重绘。"""
+        if self._live_target is not None:
+            if self._heartbeat_cb is not None:
+                self._heartbeat_cb()
+            elif self._spinner_shown and self.current_status is not None:
+                self._live_target(self.current_status, status=True)
+        elif self._spinner is not None:
+            self._spinner.refresh()
+
     def status(self, renderable) -> None:
         """显示/更新单行状态。会先冲刷未结束的正文块（状态意味着正文已暂停/结束）。"""
         self.flush_text()
@@ -285,6 +407,7 @@ class StreamView:
             # 状态行上下的空行由输入框加：上方要不要空行得看滚动区末尾是不是已经空着（只有输入框知道）
             self._live_target(renderable, status=True)
             self._spinner_shown = True
+            self._start_heartbeat()
             return
         if self._spinner is None:
             # transient：spinner 停止即擦除，不把空帧固化成空行（同 MarkdownStream）
@@ -298,6 +421,7 @@ class StreamView:
 
     def _stop_spinner(self) -> None:
         self.current_status = None
+        self._stop_heartbeat()
         if self._spinner_shown:
             self._live_target(None)
             self._spinner_shown = False

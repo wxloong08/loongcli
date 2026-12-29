@@ -214,3 +214,111 @@ class TestHookConsoleIsolation:
         assert seen["stdin"] == asyncio.subprocess.PIPE  # 不继承父进程 stdin
         for k, v in isolated_console_kwargs().items():
             assert seen.get(k) == v
+
+
+class TestHookProcessTreeLifecycle:
+    """bb5ba35988f0 回归（第 8 项）：Hook 超时与取消均须整树回收且不因孙进程占管道而挂死。"""
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        import os
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            h = k32.OpenProcess(0x1000, False, pid)
+            if not h:
+                return False
+            code = wintypes.DWORD()
+            ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            k32.CloseHandle(h)
+            return bool(ok) and code.value == 259
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    @pytest.mark.asyncio
+    async def test_hook_timeout_kills_grandchild_holding_pipes_without_hanging(self, tmp_path):
+        import asyncio
+        import time
+
+        pid_file = tmp_path / "child.pid"
+        script = tmp_path / "spawn_timeout.py"
+        script.write_text(
+            "import pathlib, subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+
+        m = HookManager()
+        m.add(HookEvent.PRE_TOOL_USE, HookConfig(
+            matcher="*",
+            command=f'"{sys.executable}" "{script}"',
+            timeout=1.0,
+        ))
+
+        t0 = time.monotonic()
+        res = await m.run(HookEvent.PRE_TOOL_USE, {}, tool_name="shell")
+        elapsed = time.monotonic() - t0
+
+        assert "timed out" in res.output.lower()
+        assert elapsed < 6.0, f"Hook 超时后不应因孙进程占管道挂死，耗时 {elapsed:.2f}s"
+        assert pid_file.exists()
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        for _ in range(20):
+            if not self._pid_alive(child_pid):
+                break
+            await asyncio.sleep(0.1)
+        assert not self._pid_alive(child_pid), f"Hook 超时后孙进程 {child_pid} 未被整树回收"
+
+    @pytest.mark.asyncio
+    async def test_hook_cancel_kills_grandchild_and_propagates_cancelled_error(self, tmp_path):
+        import asyncio
+        import time
+
+        pid_file = tmp_path / "cancel_child.pid"
+        script = tmp_path / "spawn_cancel.py"
+        script.write_text(
+            "import pathlib, subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+
+        m = HookManager()
+        m.add(HookEvent.PRE_TOOL_USE, HookConfig(
+            matcher="*",
+            command=f'"{sys.executable}" "{script}"',
+            timeout=30.0,
+        ))
+
+        task = asyncio.create_task(m.run(HookEvent.PRE_TOOL_USE, {}, tool_name="shell"))
+        for _ in range(100):
+            if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip().isdigit():
+                break
+            await asyncio.sleep(0.05)
+        assert pid_file.exists(), "测试脚本未写出孙进程 PID"
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+        t0 = time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert time.monotonic() - t0 < 5.0
+
+        for _ in range(20):
+            if not self._pid_alive(child_pid):
+                break
+            await asyncio.sleep(0.1)
+        assert not self._pid_alive(child_pid), f"Hook 取消后孙进程 {child_pid} 仍存活"

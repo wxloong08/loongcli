@@ -157,6 +157,48 @@ def test_added_read_only_inspectors(cmd):
 
 
 @pytest.mark.parametrize("cmd", [
+    "rg -n PlanTool loongcli",
+    "rg --files -g '*.py'",
+    "find . -name '*.py' -maxdepth 3",
+    "Select-String -Path loongcli/*.py -Pattern 'def '",
+    "Get-ChildItem -Recurse -Filter *.py",
+    "Get-Content README.md -TotalCount 20",
+    "rg -n 'AgentLoop' loongcli | sort | head -20",
+    "find src -type f | sort | uniq -c | sort -rn",
+    "Get-ChildItem -Recurse | Select-Object -First 10 FullName, Length",
+    "Get-ChildItem | Sort-Object Length -Descending | Select-Object -First 5",
+    "Select-String -Path loongcli/*.py -Pattern 'class ' | Measure-Object -Line",
+])
+def test_extended_read_only_search_and_pipelines_allowed(cmd):
+    """第三刀：常用只读检索命令与安全只读管道组合均放行，不再与提示词自相矛盾。"""
+    checker = PermissionChecker(PermissionMode.DEFAULT)
+    assert checker.is_read_only_command(cmd), cmd
+    assert checker.check_tool("shell", {"command": cmd})[0] == Decision.ALLOW, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "rg --pre sh pattern src",
+    "rg --pre=sh pattern src",
+    "find . -name '*.tmp' -delete",
+    "find . -exec rm {} ;",
+    "find . -execdir sh -c id ;",
+    "find . -fprint out.txt",
+    "sort -o out.txt file.txt",
+    "sort -uo out.txt file.txt",
+    "sort --compress-program=sh file.txt",
+    "uniq in.txt out.txt",
+    "uniq -c in.txt out.txt",
+    "Get-ChildItem | Select-Object @{Name='x';Expression={Remove-Item $_}}",
+    "Select-String -Path .env -Pattern KEY",
+    "Get-Content .env",
+])
+def test_extended_search_write_or_exec_flags_still_blocked(cmd):
+    """新增只读检索命令中的写文件、执行外部程序、脚本块与敏感路径参数必须继续拦截。"""
+    checker = PermissionChecker(PermissionMode.DEFAULT)
+    assert not checker.is_read_only_command(cmd), cmd
+
+
+@pytest.mark.parametrize("cmd", [
     "diff a b > out.txt",            # 重定向照拦
     "du -sh . | sort -o out.txt",    # sort -o 会写文件，sort 不在表里
     "xxd -r dump bin",               # xxd -r 还原写文件
@@ -820,7 +862,7 @@ class TestReadOnlyFalseNegatives:
         "C:/Python313/python.exe -m pip list",
         '"C:\Python313\python.exe" -m pip show httpx',
         "pip --version", "py -0p", "py -0",
-        "ls -la ~/.loongcli 2>/dev/null | head -5",        # 丢弃报错不是写文件
+        "ls -la ~/nonexistent_probe_dir 2>/dev/null | head -5",  # 丢弃报错不是写文件（.loongcli 本身已收紧为敏感目录）
         "pip show pyinstaller httpx 2>&1 | grep -E Name",
         "git log -1 >nul",
     ])
@@ -926,3 +968,179 @@ def test_web_fetch_unparseable_url_never_whitelisted():
 def test_web_fetch_skip_mode_allows_and_search_never_confirms():
     assert PermissionChecker(PermissionMode.SKIP).check_tool("web_fetch", {"url": "https://a.com"})[0] == Decision.ALLOW
     assert PermissionChecker(PermissionMode.DEFAULT).check_tool("web_search", {"query": "x"})[0] == Decision.ALLOW
+
+
+# ── 2026-12-26 受控只读 sed -n 放行与危险参数/子句拦截 + Shell 报错适配 ──
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed -n '1,80p' loongcli/core/agent.py",
+    'sed -n "10p" loongcli/web/static/app.js',
+    "sed -n '$p' README.md",
+    "sed -n '1,20p; 40,60p; 61q' loongcli/core/compact.py",
+    "sed -n '/class AgentLoop/,/def run_stream/p' loongcli/core/agent.py",
+    "sed -n -e '1,15p' -e '30,45p' loongcli/plan/store.py",
+    "sed --quiet '1,50p' loongcli/tui/app.py",
+    "sed --silent -E 's/^def //p' loongcli/core/messages.py",
+    "git log -n 20 --oneline | sed -n '1,5p'",
+])
+def test_readonly_sed_n_allowed(cmd):
+    checker = PermissionChecker(PermissionMode.DEFAULT)
+    assert checker.is_read_only_command(cmd), cmd
+    assert checker.check_tool("shell", {"command": cmd})[0] == Decision.ALLOW, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "sed '1,10p' README.md",                     # 缺少 -n / --quiet / --silent
+    "sed 's/a/b/g' README.md",
+    "sed -i 's/a/b/g' README.md",
+    "sed -ni '1,10p' README.md",
+    "sed --in-place '1,10p' README.md",
+    "sed --in-place=.bak '1,10p' README.md",
+    "sed -n -f script.sed README.md",
+    "sed -nf script.sed README.md",
+    "sed -n --file=script.sed README.md",
+    "sed -n '1,10w out.txt' README.md",
+    "sed -n '1,10W out.txt' README.md",
+    "sed -n '1e id' README.md",
+    "sed -n '1,10p; e whoami' README.md",
+    "sed -n 's/foo/bar/e' README.md",
+    "sed -n 's/foo/bar/w out.txt' README.md",
+    "sed -n '1,10p' .env",                       # 敏感文件仍拦
+])
+def test_unsafe_sed_variants_blocked(cmd):
+    checker = PermissionChecker(PermissionMode.DEFAULT)
+    assert not checker.is_read_only_command(cmd), cmd
+    assert checker.check_tool("shell", {"command": cmd})[0] == Decision.CONFIRM, cmd
+
+
+def test_read_only_shell_rejection_adapts_to_current_shell():
+    from loongcli.core.agent import _read_only_shell_rejection
+
+    posix_msg = _read_only_shell_rejection(is_posix=True)
+    assert "sed -n '1,80p'" in posix_msg
+    for ps_cmd in ("Select-String", "Get-ChildItem", "Select-Object"):
+        assert ps_cmd not in posix_msg
+
+    ps_msg = _read_only_shell_rejection(is_posix=False)
+    assert "Select-String" in ps_msg and "Get-ChildItem" in ps_msg
+    assert "Get-Process" in ps_msg and "netstat -ano" in ps_msg and "reg query" in ps_msg
+    assert "tasklist" in posix_msg and "netstat -ano" in posix_msg and "reg query" in posix_msg
+
+
+@pytest.mark.parametrize("cmd", [
+    'tasklist | grep -i -E "v2rayN|xray|sing-box|tsubasa" ; echo "---"; netstat -ano | grep -i listening | head -80',
+    "netstat -ano",
+    "netstat -ano -p tcp",
+    "tasklist",
+    'tasklist /FI "IMAGENAME eq yamabiko.exe" /NH',
+    'strings -el "/c/Users/wu/Desktop/SingBox加速代理 - 启动.lnk"',
+    "ps -W",
+    "ps aux",
+    "Get-Process | Select-Object Name, Id",
+    "Get-NetTCPConnection -State Listen",
+])
+def test_readonly_process_port_and_strings_diagnostics_allowed(cmd):
+    """e2b5663e12db 回归：本机进程、监听端口与二进制可读串只读检查在规划模式下免确认放行。"""
+    checker = PermissionChecker(PermissionMode.DEFAULT)
+    assert checker.is_read_only_command(cmd), cmd
+    assert checker.check_tool("shell", {"command": cmd})[0] == Decision.ALLOW, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "tasklist /S 10.0.0.5 /U admin /P secret",
+    "tasklist -s remote-pc",
+    "tasklist /s:remote-pc",
+    "netstat -ano 5",
+    "netstat 2",
+    "netstat -tulnp -c",
+    "netstat --continuous",
+    "strings @evil.rsp",
+    "Get-Process | Select-Object @{Name='x';Expression={Remove-Item foo}}",
+])
+def test_unsafe_or_infinite_diagnostic_variants_blocked(cmd):
+    """远程连接/凭据外发（tasklist /S /U /P）、持续轮询挂死（netstat 5 / -c）及 @file/脚本块一律拦截。"""
+    checker = PermissionChecker(PermissionMode.DEFAULT)
+    assert not checker.is_read_only_command(cmd), cmd
+    assert checker.check_tool("shell", {"command": cmd})[0] == Decision.CONFIRM, cmd
+
+
+# ── 2026-12-28 跨层审计批次 1：敏感路径归一化、.loongcli 目录收紧与 _DEVNULL_REDIRECT_RE 边界 ──
+
+
+class TestSensitivePathNormalizationAndDevnullBoundary:
+    def test_unnormalized_sensitive_write_and_whitelist_blocked(self):
+        checker = PermissionChecker(PermissionMode.DEFAULT)
+        for p in (
+            ".git/./hooks/pre-commit",
+            ".git/./config",
+            "sub/../.git/config",
+            "sub/../.git/hooks/post-merge",
+            ".env.",
+            ".env ",
+            ".env. .",
+            "~/.loongcli/./config.json",
+            "~/.loongcli/sessions/a.json",
+        ):
+            decision, _ = checker.check_tool("write_file", {"path": p})
+            assert decision == Decision.CONFIRM, p
+            # 敏感路径永不产生会话白名单 key（record_approval 后第二次仍须确认）
+            checker.record_approval("write_file", {"path": p})
+            assert checker.check_tool("write_file", {"path": p})[0] == Decision.CONFIRM, p
+
+    def test_unnormalized_sensitive_read_blocked(self):
+        checker = PermissionChecker(PermissionMode.DEFAULT)
+        for p in (
+            ".env.",
+            ".env ",
+            "dir/./.env.",
+            ".git/./config",
+            ".git/./hooks/pre-push",
+            "~/.loongcli/./config.json",
+            "~/.loongcli",
+        ):
+            decision, _ = checker.check_tool("read_file", {"path": p})
+            assert decision == Decision.CONFIRM, p
+
+    @pytest.mark.parametrize("cmd", [
+        "rg api_key ~/.loongcli",
+        'rg api_key "~/.loongcli"',
+        "ls -la ~/.loongcli",
+        "cat ~/.loongcli/./config.json",
+        "cat .git/./config",
+        "cat .env.",
+        'cat ".env "',
+        "grep SECRET --file=.env.",
+    ])
+    def test_shell_parent_loongcli_dir_and_unnormalized_tokens_blocked(self, cmd):
+        checker = PermissionChecker(PermissionMode.DEFAULT)
+        assert checker.check_tool("shell", {"command": cmd})[0] == Decision.CONFIRM, cmd
+        assert not checker.is_read_only_command(cmd), cmd
+
+    @pytest.mark.parametrize("cmd", [
+        "echo payload > nul-evil.py",
+        "echo payload >nul-evil.py",
+        "cat README.md > /dev/null-x.sh",
+        "cat README.md >/dev/null.bak",
+        "ls > nul.txt",
+        "echo hi 2> /dev/null_leak.log",
+    ])
+    def test_devnull_prefix_filenames_not_stripped_as_harmless_redirect(self, cmd):
+        checker = PermissionChecker(PermissionMode.DEFAULT)
+        decision, reason = checker.check_tool("shell", {"command": cmd})
+        assert decision == Decision.CONFIRM, (cmd, reason)
+        assert "重定向" in reason, (cmd, reason)
+        assert not checker.is_read_only_command(cmd), cmd
+
+    @pytest.mark.parametrize("cmd", [
+        "git status 2>/dev/null",
+        "git log -1 >nul",
+        "git log -1 >nul 2>&1",
+        "ls 2>/dev/null; pwd",
+        "ls 2>/dev/null|head -5",
+        "ls >nul&&pwd",
+    ])
+    def test_legitimate_devnull_redirects_still_allowed(self, cmd):
+        checker = PermissionChecker(PermissionMode.DEFAULT)
+        assert checker.check_tool("shell", {"command": cmd})[0] == Decision.ALLOW, cmd
+        assert checker.is_read_only_command(cmd), cmd

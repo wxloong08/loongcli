@@ -6,8 +6,11 @@ import math
 from typing import TYPE_CHECKING
 
 from loongcli.tools.base import Tool, ToolRegistry
-from loongcli.tools.routing import AgentRole, filter_tools, COORDINATOR_ALLOWED
-from loongcli.core.task import TaskManager, TaskStatus as TS, BATCH_RESULT_BUDGET
+from loongcli.tools.routing import (
+    AgentRole, filter_tools, COORDINATOR_ALLOWED,
+    PLAN_READ_ONLY_DELEGATE, SUBAGENT_READ_ONLY_TOOLS,
+)
+from loongcli.core.task import TaskManager, TaskStatus as TS, BATCH_RESULT_BUDGET, salvage_partial_task
 from loongcli.core.agent import AgentLoop, AgentServices
 from loongcli.core.compact import Compactor, model_context_window, SUMMARY_TOKEN_RESERVE
 from loongcli.security.permissions import PermissionChecker
@@ -119,6 +122,7 @@ class AgentTool(Tool):
         sub_llm: LLMClient | None = None,
         telemetry=None,
         hook_manager=None,
+        cost_tracker=None,
     ):
         self._task_manager = task_manager
         self._llm = llm
@@ -130,6 +134,7 @@ class AgentTool(Tool):
         self._telemetry = telemetry
         # 用户 hook 同样约束子代理的工具调用——hook 当安全闸用时子代理不能是旁路
         self._hook_manager = hook_manager
+        self._cost_tracker = cost_tracker
         # 委派树父任务：主 agent 的 delegate 为 None（派出的是根任务）；
         # 协调者的克隆在协调者任务创建后被回填为该任务 id（见 execute）
         self._parent_task_id: str | None = None
@@ -159,13 +164,16 @@ class AgentTool(Tool):
         ):
             return f"错误：timeout 必须大于 0（当前值：{timeout}）"
 
+        read_only = PLAN_READ_ONLY_DELEGATE.get()
         if coordinator:
+            if read_only:
+                return "⚠ 规划模式下仅支持只读调研子代理，不支持 coordinator 模式。"
             sub_registry = self._build_coordinator_registry()
             system_prompt = COORDINATOR_SYSTEM_PROMPT
             role = AgentRole.COORDINATOR
             max_iter = 80
         else:
-            sub_registry = self._build_sub_registry(tools)
+            sub_registry = self._build_sub_registry(tools, read_only=read_only)
             system_prompt = SUBAGENT_SYSTEM_PROMPT
             role = AgentRole.SUBAGENT
             max_iter = 30
@@ -177,7 +185,7 @@ class AgentTool(Tool):
         # 一致后，30 轮迭代实际够不着阈值 = 子代理跑完整个子任务不中途压缩，只在
         # 极端巨型子任务时留一个安全阀（那次压缩仍归档进 trace，父代理可捞回）。
         sub_threshold = max(0, model_context_window(self._sub_llm.model) - SUMMARY_TOKEN_RESERVE)
-        compactor = Compactor(llm=self._sub_llm, threshold=sub_threshold)
+        compactor = Compactor(llm=self._sub_llm, threshold=sub_threshold, cost_tracker=self._cost_tracker)
 
         # 继承父级的权限检查器（同 mode + 会话学习到的白名单），而非一律 SKIP：
         # 子代理绝不能绕过主 agent 所受的确认层，否则 delegate/提示注入就成了提权路径。
@@ -197,6 +205,9 @@ class AgentTool(Tool):
                 hook_manager=self._hook_manager,
             ),
         )
+        sub_agent.cost_tracker = self._cost_tracker
+        if read_only:
+            sub_agent._force_read_only = True
 
         task = await self._task_manager.create_and_run(
             prompt=prompt,
@@ -226,12 +237,31 @@ class AgentTool(Tool):
                 asyncio.shield(task._async_task),
                 timeout=wait_seconds,
             )
+        except asyncio.CancelledError:
+            # 父协程被取消（如用户按 Esc）：必须连带终止子代理并等待收尾，杜绝 shield 后僵尸子代理改文件/占槽位
+            self._task_manager.stop(task.id, "父任务已取消")
+            if task._async_task and not task._async_task.done():
+                try:
+                    await asyncio.shield(asyncio.gather(task._async_task, return_exceptions=True))
+                except (asyncio.CancelledError, Exception):
+                    pass
+            raise
         except asyncio.TimeoutError:
             if mode == "sync":
+                self._task_manager.stop(task.id, f"同步等待超时（{wait_seconds}s）")
+                if task._async_task and not task._async_task.done():
+                    await asyncio.gather(task._async_task, return_exceptions=True)
+                task.status = TS.TIMEOUT
+                task.result = salvage_partial_task(
+                    task, reason=f"同步等待超时（{wait_seconds}s），已停止后台子任务",
+                )
+                self._task_manager._persist_trace(task)
+                self._task_manager.dismiss_notifications((task.id,))
                 return json.dumps({
                     "status": "timeout",
                     "task_id": task.id,
-                    "message": f"任务未在 {wait_seconds}s 内完成",
+                    "message": f"任务未在 {wait_seconds}s 内完成，已停止子任务",
+                    "result": self._task_manager.consume_result(task, BATCH_RESULT_BUDGET),
                 }, ensure_ascii=False)
             # auto: convert to background
             return (
@@ -246,8 +276,10 @@ class AgentTool(Tool):
             "result": self._task_manager.consume_result(task, BATCH_RESULT_BUDGET),
         }, ensure_ascii=False)
 
-    def _build_sub_registry(self, allowed_tools: list[str] | None) -> ToolRegistry:
+    def _build_sub_registry(self, allowed_tools: list[str] | None, *, read_only: bool = False) -> ToolRegistry:
         visible = filter_tools(self._parent_registry._tools, AgentRole.SUBAGENT)
+        if read_only:
+            visible = {n: t for n, t in visible.items() if n in SUBAGENT_READ_ONLY_TOOLS}
         sub_registry = ToolRegistry()
         for name, tool in visible.items():
             if allowed_tools is not None and name not in allowed_tools:
@@ -272,6 +304,7 @@ class AgentTool(Tool):
                     sub_llm=self._sub_llm,
                     telemetry=self._telemetry,
                     hook_manager=self._hook_manager,
+                    cost_tracker=self._cost_tracker,
                 )
             sub_registry.register(tool)
         return sub_registry
